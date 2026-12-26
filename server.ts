@@ -1,0 +1,2888 @@
+import 'dotenv/config';
+import express from 'express';
+import crypto from 'crypto';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const DATAMART_BASE_URL = 'https://api.datamartgh.shop/api/developer';
+const DATAMART_PURCHASE_URL = 'https://api.datamartgh.shop/api/purchase';
+const DATAMART_CHECKERS_URL = 'https://api.datamartgh.shop/api/checkers';
+const DATAMART_WITHDRAWALS_PATH = '/api/developer/v1/withdrawals';
+const DATAMART_WITHDRAWALS_URL = `https://api.datamartgh.shop${DATAMART_WITHDRAWALS_PATH}`;
+const PAYSTACK_BASE_URL = 'https://api.paystack.co';
+const PORT = Number(process.env.PORT) || 3000;
+
+const WITHDRAWAL_NETWORK_MAP: Record<string, 'MTN' | 'TELECEL' | 'AIRTELTIGO'> = {
+  MTN: 'MTN',
+  YELLO: 'MTN',
+  TELECEL: 'TELECEL',
+  VOD: 'TELECEL',
+  VODAFONE: 'TELECEL',
+  AIRTELTIGO: 'AIRTELTIGO',
+  ATIGO: 'AIRTELTIGO',
+  AIR: 'AIRTELTIGO',
+  AT: 'AIRTELTIGO',
+  ATL: 'AIRTELTIGO',
+  TIGO: 'AIRTELTIGO',
+  AT_PREMIUM: 'AIRTELTIGO',
+};
+
+const NETWORK_CODE_MAP: Record<string, string> = {
+  MTN: 'YELLO',
+  YELLO: 'YELLO',
+  TELECEL: 'TELECEL',
+  Telecel: 'TELECEL',
+  ATigo: 'AT_PREMIUM',
+  ATIGO: 'AT_PREMIUM',
+  AT_PREMIUM: 'AT_PREMIUM',
+};
+
+/* ---------- Independent Service Availability Monitor (MTN / Telecel / AT) ---------- */
+
+type ServiceNetworkKey = 'MTN' | 'ATigo' | 'Telecel';
+type ServiceAvailabilityState = 'operational' | 'maintenance' | 'degraded' | 'unknown';
+
+interface NetworkServiceStatus {
+  network: ServiceNetworkKey;
+  label: string;
+  apiCode: 'YELLO' | 'AT_PREMIUM' | 'TELECEL';
+  status: ServiceAvailabilityState;
+  purchasable: boolean;
+  message: string;
+  detail?: string;
+  lastCheckedAt: string | null;
+  lastHealthyAt: string | null;
+  lastStatusChangeAt: string | null;
+  latencyMs: number | null;
+  source: 'monitor' | 'purchase' | 'startup';
+  packageCount: number | null;
+  consecutiveFailures: number;
+}
+
+const SERVICE_MONITOR_TIMEOUT_MS = 10_000;
+const SERVICE_POLL_INTERVAL_MS = 60_000;
+const SERVICE_REFRESH_COOLDOWN_MS = 5_000;
+
+const MONITORED_NETWORKS: {
+  key: ServiceNetworkKey;
+  label: string;
+  apiCode: 'YELLO' | 'AT_PREMIUM' | 'TELECEL';
+}[] = [
+  { key: 'MTN', label: 'MTN', apiCode: 'YELLO' },
+  { key: 'Telecel', label: 'Telecel', apiCode: 'TELECEL' },
+  { key: 'ATigo', label: 'AirtelTigo (AT)', apiCode: 'AT_PREMIUM' },
+];
+
+const CONFIRMED_MAINTENANCE_CODES = new Set([
+  'SERVICE_MAINTENANCE',
+  'UNDER_MAINTENANCE',
+  'NETWORK_MAINTENANCE',
+  'NETWORK_DISABLED',
+  'NETWORK_UNAVAILABLE',
+  'MAINTENANCE_MODE',
+  'SERVICE_UNAVAILABLE',
+  'SERVICE_DISABLED',
+  'TEMPORARILY_UNAVAILABLE',
+  'OUT_OF_STOCK',
+]);
+
+const NON_MAINTENANCE_CODES = new Set([
+  'VERIFY_UNAVAILABLE',
+  'MISSING_API_KEY',
+  'RATE_LIMIT_EXCEEDED',
+  'INSUFFICIENT_BALANCE',
+  'INVALID_API_KEY',
+  'UNAUTHORIZED',
+  'INVALID_PHONE',
+  'INVALID_NETWORK',
+  'NETWORK_MISMATCH',
+  'INVALID_CAPACITY',
+  'REQUEST_IN_PROGRESS',
+  'DUPLICATE_REQUEST',
+  'ORDER_NOT_FOUND',
+]);
+
+const CONFIRMED_MAINTENANCE_MESSAGE_RE =
+  /\b(under\s+maintenance|maintenance\s+mode|currently\s+in\s+maintenance|network\s+maintenance|service\s+maintenance|temporarily\s+unavailable|temporarily\s+disabled|service\s+is\s+disabled|network\s+is\s+disabled|currently\s+disabled|currently\s+paused|service\s+paused|orders?\s+paused|scheduled\s+maintenance|down\s+for\s+maintenance|out\s+of\s+stock)\b/i;
+
+function createInitialNetworkStatus(
+  key: ServiceNetworkKey,
+  label: string,
+  apiCode: 'YELLO' | 'AT_PREMIUM' | 'TELECEL'
+): NetworkServiceStatus {
+  return {
+    network: key,
+    label,
+    apiCode,
+    status: 'unknown',
+    purchasable: true,
+    message: 'Checking availability...',
+    lastCheckedAt: null,
+    lastHealthyAt: null,
+    lastStatusChangeAt: null,
+    latencyMs: null,
+    source: 'startup',
+    packageCount: null,
+    consecutiveFailures: 0,
+  };
+}
+
+const serviceAvailability: Record<ServiceNetworkKey, NetworkServiceStatus> = {
+  MTN: createInitialNetworkStatus('MTN', 'MTN', 'YELLO'),
+  Telecel: createInitialNetworkStatus('Telecel', 'Telecel', 'TELECEL'),
+  ATigo: createInitialNetworkStatus('ATigo', 'AirtelTigo (AT)', 'AT_PREMIUM'),
+};
+
+let lastManualRefreshAt = 0;
+let activeRefreshPromise: Promise<void> | null = null;
+
+function sanitizeDetailText(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  return cleaned.length > 0 ? cleaned.slice(0, 220) : fallback;
+}
+
+/**
+ * Strictly distinguishes CONFIRMED maintenance responses from transient
+ * network errors, timeouts, rate limits, malformed payloads, or generic 5xx errors.
+ * Returns null whenever maintenance is NOT explicitly confirmed.
+ */
+function detectConfirmedMaintenance(
+  httpStatus: number,
+  data: Record<string, unknown> | null | undefined,
+  apiCode?: string
+): { detail: string } | null {
+  if (!data || typeof data !== 'object') return null;
+
+  const code = typeof data.code === 'string' ? data.code.trim().toUpperCase() : '';
+  if (code && NON_MAINTENANCE_CODES.has(code)) return null;
+
+  // Generic HTTP 500/502/504/429 without an explicit maintenance code/flag are NOT maintenance
+  const nestedData =
+    data.data && typeof data.data === 'object' && !Array.isArray(data.data)
+      ? (data.data as Record<string, unknown>)
+      : null;
+
+  const networkSpecificObj =
+    apiCode && nestedData && nestedData[apiCode] && typeof nestedData[apiCode] === 'object' && !Array.isArray(nestedData[apiCode])
+      ? (nestedData[apiCode] as Record<string, unknown>)
+      : null;
+
+  const flagTargets = [data, nestedData, networkSpecificObj].filter(
+    (obj): obj is Record<string, unknown> => Boolean(obj)
+  );
+
+  for (const obj of flagTargets) {
+    if (
+      obj.maintenance === true ||
+      obj.underMaintenance === true ||
+      obj.isUnderMaintenance === true ||
+      obj.serviceAvailable === false ||
+      obj.available === false
+    ) {
+      const msg = obj.message ?? obj.reason ?? obj.error ?? data.message;
+      return {
+        detail: sanitizeDetailText(msg, 'Network reported temporarily under maintenance by DataMart.'),
+      };
+    }
+  }
+
+  const rawMessage = [
+    typeof data.message === 'string' ? data.message : '',
+    typeof data.error === 'string' ? data.error : '',
+    typeof data.reason === 'string' ? data.reason : '',
+    typeof networkSpecificObj?.message === 'string' ? networkSpecificObj.message : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  if (rawMessage.toLowerCase().includes('unexpected response from datamart')) {
+    return null;
+  }
+
+  if (code && CONFIRMED_MAINTENANCE_CODES.has(code)) {
+    // Only trust SERVICE_UNAVAILABLE when paired with a valid non-timeout response
+    if (code === 'SERVICE_UNAVAILABLE' && httpStatus === 503 && !CONFIRMED_MAINTENANCE_MESSAGE_RE.test(rawMessage)) {
+      return null;
+    }
+    return {
+      detail: sanitizeDetailText(rawMessage, 'Network reported temporarily under maintenance by DataMart.'),
+    };
+  }
+
+  const structuredResponse =
+    httpStatus === 400 ||
+    httpStatus === 403 ||
+    httpStatus === 422 ||
+    httpStatus === 423 ||
+    httpStatus === 503 ||
+    data.status === 'error';
+
+  if (structuredResponse && CONFIRMED_MAINTENANCE_MESSAGE_RE.test(rawMessage)) {
+    return {
+      detail: sanitizeDetailText(rawMessage, 'Network reported temporarily under maintenance by DataMart.'),
+    };
+  }
+
+  return null;
+}
+
+function markNetworkMaintenance(
+  network: ServiceNetworkKey,
+  detail: string,
+  source: 'monitor' | 'purchase',
+  latencyMs: number | null = null
+): void {
+  const prev = serviceAvailability[network];
+  const now = new Date().toISOString();
+  serviceAvailability[network] = {
+    ...prev,
+    status: 'maintenance',
+    purchasable: false,
+    message: 'Temporarily Under Maintenance',
+    detail,
+    lastCheckedAt: now,
+    lastStatusChangeAt: prev.status === 'maintenance' ? prev.lastStatusChangeAt : now,
+    latencyMs: latencyMs ?? prev.latencyMs,
+    source,
+    consecutiveFailures: 0,
+  };
+}
+
+function markNetworkOperational(
+  network: ServiceNetworkKey,
+  source: 'monitor' | 'purchase',
+  packageCount: number | null,
+  latencyMs: number | null
+): void {
+  const prev = serviceAvailability[network];
+  const now = new Date().toISOString();
+  serviceAvailability[network] = {
+    ...prev,
+    status: 'operational',
+    purchasable: true,
+    message: 'Operational',
+    detail: undefined,
+    lastCheckedAt: now,
+    lastHealthyAt: now,
+    lastStatusChangeAt: prev.status === 'operational' ? prev.lastStatusChangeAt : now,
+    latencyMs: latencyMs ?? prev.latencyMs,
+    source,
+    packageCount: packageCount ?? prev.packageCount,
+    consecutiveFailures: 0,
+  };
+}
+
+function markNetworkDegraded(
+  network: ServiceNetworkKey,
+  message: string,
+  detail: string,
+  latencyMs: number | null
+): void {
+  const prev = serviceAvailability[network];
+  const now = new Date().toISOString();
+  // CRITICAL: never assume a failed/timed-out request means confirmed maintenance.
+  // Keep purchasable=true unless maintenance was explicitly confirmed earlier.
+  const keepBlocked = prev.status === 'maintenance';
+  serviceAvailability[network] = {
+    ...prev,
+    status: keepBlocked ? 'maintenance' : 'degraded',
+    purchasable: !keepBlocked,
+    message: keepBlocked ? prev.message : message,
+    detail: keepBlocked ? prev.detail : detail,
+    lastCheckedAt: now,
+    lastStatusChangeAt:
+      keepBlocked || prev.status === 'degraded' ? prev.lastStatusChangeAt : now,
+    latencyMs: latencyMs ?? prev.latencyMs,
+    source: 'monitor',
+    consecutiveFailures: prev.consecutiveFailures + 1,
+  };
+}
+
+function recordNetworkPurchaseOutcome(
+  network: ServiceNetworkKey,
+  httpStatus: number,
+  data: Record<string, unknown> | null | undefined
+): void {
+  if (!data || typeof data !== 'object') return;
+  const apiCode = serviceAvailability[network].apiCode;
+
+  if (httpStatus >= 200 && httpStatus < 300 && data.status === 'success') {
+    markNetworkOperational(network, 'purchase', null, null);
+    return;
+  }
+
+  const confirmed = detectConfirmedMaintenance(httpStatus, data, apiCode);
+  if (confirmed) {
+    markNetworkMaintenance(network, confirmed.detail, 'purchase', null);
+  }
+}
+
+function extractPackageArrayForNetwork(
+  rawData: unknown,
+  apiCode: string
+): unknown[] | null {
+  if (Array.isArray(rawData)) {
+    return rawData;
+  }
+  if (rawData && typeof rawData === 'object') {
+    const record = rawData as Record<string, unknown>;
+    if (Array.isArray(record[apiCode])) return record[apiCode] as unknown[];
+    const upperKeys = Object.keys(record).filter((k) => k.toUpperCase() === apiCode);
+    if (upperKeys.length > 0 && Array.isArray(record[upperKeys[0]])) {
+      return record[upperKeys[0]] as unknown[];
+    }
+    // Check alias keys only for the matching network
+    const aliases =
+      apiCode === 'YELLO'
+        ? ['MTN']
+        : apiCode === 'AT_PREMIUM'
+        ? ['ATIGO', 'AT']
+        : ['TELECEL'];
+    for (const alias of aliases) {
+      const match = Object.keys(record).find((k) => k.toUpperCase() === alias);
+      if (match && Array.isArray(record[match])) return record[match] as unknown[];
+    }
+  }
+  return null;
+}
+
+async function probeSingleNetwork(entry: {
+  key: ServiceNetworkKey;
+  label: string;
+  apiCode: 'YELLO' | 'AT_PREMIUM' | 'TELECEL';
+}): Promise<void> {
+  const apiKey = getApiKey();
+  const nowIso = new Date().toISOString();
+
+  if (!apiKey) {
+    const prev = serviceAvailability[entry.key];
+    serviceAvailability[entry.key] = {
+      ...prev,
+      status: 'operational',
+      purchasable: true,
+      message: 'Operational (preview mode)',
+      detail: 'Add DATAMART_API_KEY in Secrets to enable live DataMart monitoring.',
+      lastCheckedAt: nowIso,
+      lastHealthyAt: prev.lastHealthyAt ?? nowIso,
+      lastStatusChangeAt: prev.lastStatusChangeAt ?? nowIso,
+      latencyMs: null,
+      source: 'startup',
+      consecutiveFailures: 0,
+    };
+    return;
+  }
+
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), SERVICE_MONITOR_TIMEOUT_MS);
+
+  try {
+    const apiSecret = process.env.DATAMART_API_SECRET?.trim();
+    const headers: Record<string, string> = {
+      'X-API-Key': apiKey,
+      ...(apiSecret ? { 'X-API-Secret': apiSecret } : {}),
+      Accept: 'application/json',
+    };
+
+    const url = `${DATAMART_BASE_URL}/data-packages?network=${encodeURIComponent(entry.apiCode)}`;
+    const response = await fetch(url, {
+      method: 'GET',
+      headers,
+      signal: controller.signal,
+    });
+    const latencyMs = Date.now() - startedAt;
+
+    const text = await response.text();
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      parsed = text ? (JSON.parse(text) as Record<string, unknown>) : null;
+    } catch {
+      markNetworkDegraded(
+        entry.key,
+        'Connection issue checking status',
+        'Received an unreadable response from DataMart. Not confirmed maintenance; orders remain open.',
+        latencyMs
+      );
+      return;
+    }
+
+    // 1. Check explicitly confirmed maintenance first (works for both 4xx/503 and structured 200 responses)
+    const confirmed = detectConfirmedMaintenance(response.status, parsed, entry.apiCode);
+    if (confirmed) {
+      markNetworkMaintenance(entry.key, confirmed.detail, 'monitor', latencyMs);
+      return;
+    }
+
+    // 2. Handle rate limits, auth issues, or generic 5xx without assuming maintenance
+    if (response.status === 429) {
+      markNetworkDegraded(
+        entry.key,
+        'Status check rate-limited',
+        'Temporary rate limit while checking DataMart. Not confirmed maintenance.',
+        latencyMs
+      );
+      return;
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      markNetworkDegraded(
+        entry.key,
+        'API authentication issue',
+        'Could not authenticate status check with DataMart. Verify API credentials.',
+        latencyMs
+      );
+      return;
+    }
+
+    if (!response.ok || !parsed) {
+      markNetworkDegraded(
+        entry.key,
+        'Temporary API error',
+        `DataMart returned HTTP ${response.status} without a maintenance notice. Not confirmed maintenance.`,
+        latencyMs
+      );
+      return;
+    }
+
+    // 3. Evaluate structured success payload independently for this network
+    if (String(parsed.status ?? '').toLowerCase() === 'success') {
+      const items = extractPackageArrayForNetwork(parsed.data, entry.apiCode);
+      if (items && items.length > 0) {
+        markNetworkOperational(entry.key, 'monitor', items.length, latencyMs);
+        return;
+      }
+      markNetworkDegraded(
+        entry.key,
+        'No packages returned',
+        'DataMart returned no active packages without a maintenance flag. Monitoring will re-check automatically.',
+        latencyMs
+      );
+      return;
+    }
+
+    markNetworkDegraded(
+      entry.key,
+      'Status check inconclusive',
+      sanitizeDetailText(
+        parsed.message,
+        'Unexpected DataMart response without a maintenance flag. Not confirmed maintenance.'
+      ),
+      latencyMs
+    );
+  } catch (err) {
+    const latencyMs = Date.now() - startedAt;
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    markNetworkDegraded(
+      entry.key,
+      isAbort ? 'Status check timed out' : 'Temporary connection error',
+      isAbort
+        ? 'Request timed out contacting DataMart. Not confirmed maintenance; orders remain open.'
+        : 'Temporary network error contacting DataMart. Not confirmed maintenance; orders remain open.',
+      latencyMs
+    );
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function checkAllNetworksAvailability(): Promise<void> {
+  if (activeRefreshPromise) return activeRefreshPromise;
+  activeRefreshPromise = (async () => {
+    try {
+      await Promise.allSettled(MONITORED_NETWORKS.map((entry) => probeSingleNetwork(entry)));
+    } finally {
+      activeRefreshPromise = null;
+    }
+  })();
+  return activeRefreshPromise;
+}
+
+function getServiceAvailabilitySnapshot() {
+  const list = Object.values(serviceAvailability);
+  const maintenanceCount = list.filter((n) => n.status === 'maintenance').length;
+  const degradedCount = list.filter((n) => n.status === 'degraded').length;
+  const overall: 'operational' | 'partial_maintenance' | 'all_maintenance' | 'degraded' =
+    maintenanceCount === list.length
+      ? 'all_maintenance'
+      : maintenanceCount > 0
+      ? 'partial_maintenance'
+      : degradedCount > 0
+      ? 'degraded'
+      : 'operational';
+
+  return {
+    overall,
+    apiConfigured: getApiKey() !== null,
+    pollIntervalMs: SERVICE_POLL_INTERVAL_MS,
+    networks: {
+      MTN: serviceAvailability.MTN,
+      Telecel: serviceAvailability.Telecel,
+      ATigo: serviceAvailability.ATigo,
+    },
+  };
+}
+
+function getNetworkMaintenanceBlockResponse(network: ServiceNetworkKey) {
+  const entry = serviceAvailability[network];
+  if (entry.status !== 'maintenance') return null;
+  return {
+    status: 'error' as const,
+    code: 'NETWORK_UNDER_MAINTENANCE',
+    network,
+    message: `${entry.label} is Temporarily Under Maintenance. Please try again later or select another available network.`,
+    detail: entry.detail,
+  };
+}
+
+const app = express();
+app.use(
+  express.json({
+    limit: '1mb',
+    verify: (req, _res, buf) => {
+      (req as express.Request & { rawBody?: string }).rawBody = buf.toString('utf8');
+    },
+  })
+);
+
+function getApiKey(): string | null {
+  const key = process.env.DATAMART_API_KEY?.trim();
+  return key && key.length > 0 && key !== 'MY_DATAMART_API_KEY' ? key : null;
+}
+
+function getSigningSecret(): string | null {
+  const secret = process.env.DATAMART_SIGNING_SECRET?.trim();
+  return secret && secret.length > 0 && secret !== 'MY_DATAMART_SIGNING_SECRET' ? secret : null;
+}
+
+function getWebhookSecret(): string | null {
+  const secret = process.env.DATAMART_WEBHOOK_SECRET?.trim();
+  return secret && secret.length > 0 && secret !== 'MY_DATAMART_WEBHOOK_SECRET' ? secret : null;
+}
+
+function getPaystackSecretKey(): string | null {
+  const key = process.env.PAYSTACK_SECRET_KEY?.trim();
+  return key && key.length > 0 && key !== 'MY_PAYSTACK_SECRET_KEY' ? key : null;
+}
+
+function getPaystackMode(): 'test' | 'live' | null {
+  const key = getPaystackSecretKey();
+  if (!key) return null;
+  if (key.startsWith('sk_live_')) return 'live';
+  if (key.startsWith('sk_test_')) return 'test';
+  return 'test';
+}
+
+const paystackWebhookEvents: {
+  reference: string;
+  event: string;
+  amount: number;
+  currency: string;
+  paidAt: string;
+  receivedAt: string;
+}[] = [];
+
+const ALLOWED_WEBHOOK_EVENTS = new Set([
+  'order.created',
+  'order.processing',
+  'order.waiting',
+  'order.completed',
+  'order.failed',
+  'order.refunded',
+]);
+
+interface StoredWebhookEvent {
+  id: string;
+  event: string;
+  timestamp: string;
+  receivedAt: string;
+  data: {
+    orderId: string;
+    orderReference: string;
+    transactionId: string;
+    phone: string;
+    network: string;
+    capacity: number;
+    price: number;
+    status: string;
+    createdAt?: string;
+    updatedAt?: string;
+  };
+}
+
+const webhookEvents: StoredWebhookEvent[] = [];
+
+function sanitizeGhPhone(raw: unknown): string {
+  if (typeof raw !== 'string' && typeof raw !== 'number') return '';
+  return String(raw).replace(/\D/g, '');
+}
+
+function normalizeGhPhone(raw: unknown): string {
+  const cleaned = sanitizeGhPhone(raw);
+  if (cleaned.startsWith('233') && cleaned.length === 12) return `0${cleaned.slice(3)}`;
+  if (cleaned.length === 9) return `0${cleaned}`;
+  return cleaned;
+}
+
+async function callDatamart(
+  endpointOrUrl: string,
+  method: 'GET' | 'POST',
+  body?: unknown,
+  extraHeaders?: Record<string, string>
+): Promise<{ status: number; data: Record<string, unknown> }> {
+  const apiKey = getApiKey();
+  if (!apiKey) {
+    return {
+      status: 503,
+      data: {
+        status: 'error',
+        code: 'MISSING_API_KEY',
+        message:
+          'DATAMART_API_KEY is not configured yet. Add it in AI Studio Secrets and restart the preview.',
+      },
+    };
+  }
+
+  const url = endpointOrUrl.startsWith('http')
+    ? endpointOrUrl
+    : `${DATAMART_BASE_URL}${endpointOrUrl}`;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 30000);
+
+  try {
+    const apiSecret = process.env.DATAMART_API_SECRET?.trim();
+    const headers: Record<string, string> = {
+      'X-API-Key': apiKey,
+      ...(apiSecret ? { 'X-API-Secret': apiSecret } : {}),
+      Accept: 'application/json',
+      ...(extraHeaders ?? {}),
+    };
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+
+    const response = await fetch(url, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: controller.signal,
+    });
+
+    const text = await response.text();
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    } catch {
+      parsed = {
+        status: 'error',
+        message: 'Unexpected response from DataMart API.',
+      };
+    }
+
+    return { status: response.status, data: parsed };
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    return {
+      status: 503,
+      data: {
+        status: 'error',
+        code: 'VERIFY_UNAVAILABLE',
+        message: isAbort
+          ? 'DataMart request timed out. Safely retry with the same idempotency key.'
+          : 'Unable to reach DataMart API right now. Please retry.',
+      },
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+// POST /api/verify-number — single MTN number verification
+app.post('/api/verify-number', async (req, res) => {
+  const normalized = normalizeGhPhone(req.body?.phoneNumber);
+
+  if (!/^0\d{9}$/.test(normalized)) {
+    res.status(400).json({
+      status: 'error',
+      code: 'INVALID_PHONE',
+      message: 'Enter a valid 10-digit Ghanaian MTN phone number (e.g. 0551234567).',
+    });
+    return;
+  }
+
+  const result = await callDatamart('/verify-number', 'POST', {
+    phoneNumber: normalized,
+  });
+
+  res.status(result.status).json(result.data);
+});
+
+// POST /api/verify-number/bulk — bulk number pre-check (up to 100 items)
+app.post('/api/verify-number/bulk', async (req, res) => {
+  const rawNumbers = req.body?.numbers;
+  if (!Array.isArray(rawNumbers) || rawNumbers.length === 0) {
+    res.status(400).json({
+      status: 'error',
+      code: 'INVALID_INPUT',
+      message: 'Provide a non-empty array of numbers to verify.',
+    });
+    return;
+  }
+
+  if (rawNumbers.length > 100) {
+    res.status(400).json({
+      status: 'error',
+      code: 'LIMIT_EXCEEDED',
+      message: 'You can verify at most 100 numbers per request.',
+    });
+    return;
+  }
+
+  const sanitizedItems = rawNumbers
+    .map((item) => {
+      if (typeof item === 'string' || typeof item === 'number') {
+        return String(item).trim();
+      }
+      if (item && typeof item === 'object') {
+        const record = item as Record<string, unknown>;
+        if (typeof record.number === 'string') return { number: record.number.trim() };
+        if (typeof record._beneficiary_number === 'string') {
+          return { _beneficiary_number: record._beneficiary_number.trim() };
+        }
+      }
+      return '';
+    })
+    .filter((entry) => entry !== '');
+
+  if (sanitizedItems.length === 0) {
+    res.status(400).json({
+      status: 'error',
+      code: 'INVALID_INPUT',
+      message: 'No valid numbers found to verify.',
+    });
+    return;
+  }
+
+  const result = await callDatamart('/verify-number/bulk', 'POST', {
+    numbers: sanitizedItems,
+  });
+
+  res.status(result.status).json(result.data);
+});
+
+// POST /api/purchase — single data bundle purchase with X-Idempotency-Key
+app.post('/api/purchase', async (req, res) => {
+  const normalizedPhone = normalizeGhPhone(req.body?.phoneNumber);
+  if (!/^0\d{9}$/.test(normalizedPhone)) {
+    res.status(400).json({
+      status: 'error',
+      code: 'INVALID_PHONE',
+      message: 'Enter a valid 10-digit Ghanaian phone number (e.g. 0551234567).',
+    });
+    return;
+  }
+
+  const mappedNetwork = NETWORK_CODE_MAP[String(req.body?.network ?? '').trim()];
+  if (!mappedNetwork) {
+    res.status(400).json({
+      status: 'error',
+      code: 'INVALID_NETWORK',
+      message: 'Unsupported network. Use MTN (YELLO), Telecel (TELECEL), or ATigo (AT_PREMIUM).',
+    });
+    return;
+  }
+
+  const displayNetwork = toDisplayNetwork(mappedNetwork);
+  if (displayNetwork) {
+    const blocked = getNetworkMaintenanceBlockResponse(displayNetwork);
+    if (blocked) {
+      res.status(503).json(blocked);
+      return;
+    }
+  }
+
+  const capacityNum = Number(req.body?.capacity);
+  if (!Number.isFinite(capacityNum) || capacityNum <= 0 || capacityNum > 500) {
+    res.status(400).json({
+      status: 'error',
+      code: 'INVALID_CAPACITY',
+      message: 'Enter a valid bundle size in GB.',
+    });
+    return;
+  }
+
+  const clientKey =
+    typeof req.headers['x-idempotency-key'] === 'string' &&
+    req.headers['x-idempotency-key'].trim().length >= 8
+      ? req.headers['x-idempotency-key'].trim()
+      : crypto.randomUUID();
+
+  const payload = {
+    phoneNumber: normalizedPhone,
+    network: mappedNetwork,
+    capacity: String(capacityNum),
+    gateway: 'wallet',
+  };
+
+  let result = await callDatamart(DATAMART_PURCHASE_URL, 'POST', payload, {
+    'X-Idempotency-Key': clientKey,
+  });
+
+  // Fallback safely only on 404 (route not matched) using identical idempotency key
+  if (result.status === 404) {
+    result = await callDatamart('/purchase', 'POST', payload, {
+      'X-Idempotency-Key': clientKey,
+    });
+  }
+
+  if (displayNetwork) {
+    recordNetworkPurchaseOutcome(displayNetwork, result.status, result.data);
+  }
+
+  res.status(result.status).json(result.data);
+});
+
+// POST /api/bulk-purchase — batch data orders (up to 50 orders) with one X-Idempotency-Key
+app.post('/api/bulk-purchase', async (req, res) => {
+  const rawOrders = req.body?.orders;
+  if (!Array.isArray(rawOrders) || rawOrders.length === 0) {
+    res.status(400).json({
+      status: 'error',
+      code: 'INVALID_INPUT',
+      message: 'Provide a non-empty orders array for bulk purchase.',
+    });
+    return;
+  }
+
+  if (rawOrders.length > 50) {
+    res.status(400).json({
+      status: 'error',
+      code: 'LIMIT_EXCEEDED',
+      message: 'Maximum 50 orders per bulk purchase request.',
+    });
+    return;
+  }
+
+  const sanitizedOrders: {
+    phoneNumber: string;
+    network: string;
+    capacity: string;
+    ref?: string;
+  }[] = [];
+
+  for (let i = 0; i < rawOrders.length; i++) {
+    const item = rawOrders[i] as Record<string, unknown>;
+    const normalizedPhone = normalizeGhPhone(item?.phoneNumber);
+    const mappedNetwork = NETWORK_CODE_MAP[String(item?.network ?? '').trim()];
+    const capacityNum = Number(item?.capacity);
+
+    if (!/^0\d{9}$/.test(normalizedPhone)) {
+      res.status(400).json({
+        status: 'error',
+        code: 'INVALID_PHONE',
+        message: `Order #${i + 1} has an invalid phone number.`,
+      });
+      return;
+    }
+
+    if (!mappedNetwork) {
+      res.status(400).json({
+        status: 'error',
+        code: 'INVALID_NETWORK',
+        message: `Order #${i + 1} has an unsupported network.`,
+      });
+      return;
+    }
+
+    if (!Number.isFinite(capacityNum) || capacityNum <= 0 || capacityNum > 500) {
+      res.status(400).json({
+        status: 'error',
+        code: 'INVALID_CAPACITY',
+        message: `Order #${i + 1} has an invalid capacity in GB.`,
+      });
+      return;
+    }
+
+    const orderPayload: {
+      phoneNumber: string;
+      network: string;
+      capacity: string;
+      ref?: string;
+    } = {
+      phoneNumber: normalizedPhone,
+      network: mappedNetwork,
+      capacity: String(capacityNum),
+    };
+
+    if (typeof item?.ref === 'string' && item.ref.trim().length > 0) {
+      orderPayload.ref = item.ref.trim().slice(0, 64);
+    }
+
+    sanitizedOrders.push(orderPayload);
+  }
+
+  // Block only if any requested network in this batch is confirmed under maintenance
+  const blockedNetworks = Array.from(
+    new Set(
+      sanitizedOrders
+        .map((o) => toDisplayNetwork(o.network))
+        .filter((n): n is ServiceNetworkKey => n !== null && serviceAvailability[n].status === 'maintenance')
+    )
+  );
+  if (blockedNetworks.length > 0) {
+    const labels = blockedNetworks.map((n) => serviceAvailability[n].label).join(', ');
+    res.status(503).json({
+      status: 'error',
+      code: 'NETWORK_UNDER_MAINTENANCE',
+      networks: blockedNetworks,
+      message: `${labels} ${blockedNetworks.length === 1 ? 'is' : 'are'} Temporarily Under Maintenance. Remove those orders or try again once service resumes.`,
+    });
+    return;
+  }
+
+  const batchKey =
+    typeof req.headers['x-idempotency-key'] === 'string' &&
+    req.headers['x-idempotency-key'].trim().length >= 8
+      ? req.headers['x-idempotency-key'].trim()
+      : crypto.randomUUID();
+
+  let result = await callDatamart(
+    'https://api.datamartgh.shop/api/bulk-purchase',
+    'POST',
+    { orders: sanitizedOrders },
+    { 'X-Idempotency-Key': batchKey }
+  );
+
+  // Fallback safely only on 404 (route not matched) using identical batch key
+  if (result.status === 404) {
+    result = await callDatamart(
+      '/bulk-purchase',
+      'POST',
+      { orders: sanitizedOrders },
+      { 'X-Idempotency-Key': batchKey }
+    );
+  }
+
+  res.status(result.status).json(result.data);
+});
+
+// GET /api/order-status/:reference — check live order status by orderReference
+app.get('/api/order-status/:reference', async (req, res) => {
+  const reference = String(req.params.reference ?? '').trim();
+  if (!reference || reference.length > 80 || !/^[A-Za-z0-9._:-]+$/.test(reference)) {
+    res.status(400).json({
+      status: 'error',
+      code: 'INVALID_REFERENCE',
+      message: 'Enter a valid order reference (e.g. GN-AB12CD34).',
+    });
+    return;
+  }
+
+  const encoded = encodeURIComponent(reference);
+  let result = await callDatamart(`/order-status/${encoded}`, 'GET');
+
+  // Fallback safely only on 404 (route not matched under /api/developer)
+  if (result.status === 404) {
+    result = await callDatamart(
+      `https://api.datamartgh.shop/api/order-status/${encoded}`,
+      'GET'
+    );
+  }
+
+  res.status(result.status).json(result.data);
+});
+
+// POST /api/cancel-order — cancel a pending or waiting order and refund wallet
+app.post('/api/cancel-order', async (req, res) => {
+  const reference = String(req.body?.reference ?? '').trim();
+  if (!reference || reference.length > 80 || !/^[A-Za-z0-9._:-]+$/.test(reference)) {
+    res.status(400).json({
+      status: 'error',
+      code: 'INVALID_REFERENCE',
+      message: 'Enter a valid order reference (e.g. GN-AB12CD34).',
+    });
+    return;
+  }
+
+  const rawReason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+  const payload: { reference: string; reason?: string } = { reference };
+  if (rawReason.length > 0) {
+    payload.reason = rawReason.slice(0, 200);
+  }
+
+  let result = await callDatamart('/cancel-order', 'POST', payload);
+
+  // Only fall back on unmatched route 404 — never re-call on genuine ORDER_NOT_FOUND
+  if (result.status === 404 && result.data?.code !== 'ORDER_NOT_FOUND') {
+    result = await callDatamart(
+      'https://api.datamartgh.shop/api/cancel-order',
+      'POST',
+      payload
+    );
+  }
+
+  res.status(result.status).json(result.data);
+});
+
+interface UnmaskedPhoneEntry {
+  phone: string;
+  network: string;
+  capacity: number;
+  createdAtMs: number;
+  purchaseId?: string;
+}
+
+const TX_PHONE_CACHE_TTL_MS = 30_000;
+let txPhoneCache: {
+  fetchedAt: number;
+  byPurchaseId: Map<string, string>;
+  entries: UnmaskedPhoneEntry[];
+} | null = null;
+let txPhoneInFlight: Promise<{
+  byPurchaseId: Map<string, string>;
+  entries: UnmaskedPhoneEntry[];
+}> | null = null;
+
+function isMaskedOrIncompletePhone(phone: unknown): boolean {
+  const s = String(phone ?? '').trim();
+  if (!s || s.includes('*')) return true;
+  const digits = s.replace(/\D/g, '');
+  return digits.length < 9 || digits.length > 15;
+}
+
+function extractPhoneFromDescription(desc: unknown): string {
+  const s = String(desc ?? '');
+  const match = s.match(/\b(0\d{9})\b/) || s.match(/\b(233\d{9})\b/);
+  if (!match) return '';
+  const raw = match[1];
+  return raw.startsWith('233') && raw.length === 12 ? `0${raw.slice(3)}` : raw;
+}
+
+function matchesMaskedPhone(masked: string, candidate: string): boolean {
+  const m = masked.trim();
+  if (!m.includes('*')) return m === candidate;
+  const parts = m.split(/\*+/);
+  const prefix = parts[0] ?? '';
+  const suffix = parts[parts.length - 1] ?? '';
+  return (
+    (!prefix || candidate.startsWith(prefix)) &&
+    (!suffix || candidate.endsWith(suffix))
+  );
+}
+
+async function getUnmaskedPhoneIndex(forceRefresh = false): Promise<{
+  byPurchaseId: Map<string, string>;
+  entries: UnmaskedPhoneEntry[];
+}> {
+  const now = Date.now();
+  if (!forceRefresh && txPhoneCache && now - txPhoneCache.fetchedAt < TX_PHONE_CACHE_TTL_MS) {
+    return {
+      byPurchaseId: txPhoneCache.byPurchaseId,
+      entries: txPhoneCache.entries,
+    };
+  }
+  if (txPhoneInFlight) return txPhoneInFlight;
+
+  txPhoneInFlight = (async () => {
+    const byPurchaseId = new Map<string, string>();
+    const entries: UnmaskedPhoneEntry[] = [];
+    const MAX_PAGES = 5;
+
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      const qs = `?page=${page}&limit=100`;
+      let result = await callDatamart(`/transactions${qs}`, 'GET');
+      if (result.status === 404) {
+        result = await callDatamart(`https://api.datamartgh.shop/api/transactions${qs}`, 'GET');
+      }
+      if (result.status < 200 || result.status >= 300) break;
+
+      const d = (
+        result.data as {
+          data?: {
+            transactions?: unknown[];
+            pagination?: { currentPage?: number; totalPages?: number };
+          };
+        } | null
+      )?.data;
+      const list = Array.isArray(d?.transactions) ? d.transactions : [];
+      if (list.length === 0) break;
+
+      for (const rawTx of list) {
+        const tx = rawTx as Record<string, unknown>;
+        const phone = extractPhoneFromDescription(tx.description);
+        if (!phone) continue;
+
+        const rp = (
+          tx.relatedPurchase && typeof tx.relatedPurchase === 'object'
+            ? tx.relatedPurchase
+            : null
+        ) as Record<string, unknown> | null;
+        const purchaseId = String(rp?._id ?? rp?.id ?? '').trim();
+        if (purchaseId) {
+          byPurchaseId.set(purchaseId, phone);
+        }
+
+        const createdAtMs = tx.createdAt ? new Date(String(tx.createdAt)).getTime() : 0;
+        entries.push({
+          phone,
+          network: String(rp?.network ?? '').toUpperCase(),
+          capacity: Number(rp?.capacity ?? 0),
+          createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : 0,
+          purchaseId: purchaseId || undefined,
+        });
+      }
+
+      const currentPage = Number(d?.pagination?.currentPage ?? page);
+      const totalPages = Number(d?.pagination?.totalPages ?? page);
+      if (currentPage >= totalPages) break;
+    }
+
+    txPhoneCache = { fetchedAt: Date.now(), byPurchaseId, entries };
+    return { byPurchaseId, entries };
+  })().finally(() => {
+    txPhoneInFlight = null;
+  });
+
+  return txPhoneInFlight;
+}
+
+function resolveFullPhoneFromIndex(
+  maskedPhone: string,
+  index: { byPurchaseId: Map<string, string>; entries: UnmaskedPhoneEntry[] },
+  opts: { purchaseId?: string; network?: string; capacity?: number; createdAt?: string }
+): string {
+  if (!isMaskedOrIncompletePhone(maskedPhone)) return maskedPhone;
+  if (opts.purchaseId && index.byPurchaseId.has(opts.purchaseId)) {
+    return index.byPurchaseId.get(opts.purchaseId)!;
+  }
+
+  const targetNet = String(opts.network ?? '').toUpperCase();
+  const targetCap = Number(opts.capacity ?? 0);
+  const targetMs = opts.createdAt ? new Date(opts.createdAt).getTime() : 0;
+
+  let best: { phone: string; score: number } | null = null;
+  for (const entry of index.entries) {
+    if (maskedPhone && !matchesMaskedPhone(maskedPhone, entry.phone)) continue;
+    let score = 0;
+    if (targetNet && entry.network && entry.network === targetNet) score += 10;
+    if (targetCap > 0 && entry.capacity === targetCap) score += 10;
+    if (targetMs > 0 && entry.createdAtMs > 0) {
+      const diffMs = Math.abs(targetMs - entry.createdAtMs);
+      if (diffMs <= 5_000) score += 50;
+      else if (diffMs <= 60_000) score += 30;
+      else if (diffMs <= 3600_000) score += 10;
+    }
+    if (!best || score > best.score) {
+      best = { phone: entry.phone, score };
+    }
+  }
+  return best ? best.phone : maskedPhone;
+}
+
+// GET /api/delivery-tracker — live delivery scanner stats and current batch for custom UI
+app.get('/api/delivery-tracker', async (_req, res) => {
+  let result = await callDatamart('/delivery-tracker', 'GET');
+
+  // Fallback safely only on 404 (route not matched under /api/developer)
+  if (result.status === 404) {
+    result = await callDatamart('https://api.datamartgh.shop/api/delivery-tracker', 'GET');
+  }
+
+  if (result.status >= 200 && result.status < 300 && result.data && typeof result.data === 'object') {
+    const body = result.data as {
+      data?: {
+        yourOrders?: {
+          inCurrentBatch?: Array<Record<string, unknown>> | null;
+          inLastDeliveredBatch?: Array<Record<string, unknown>> | null;
+        };
+      };
+    };
+    const cur = body.data?.yourOrders?.inCurrentBatch;
+    const last = body.data?.yourOrders?.inLastDeliveredBatch;
+    const hasMasked =
+      (Array.isArray(cur) && cur.some((x) => isMaskedOrIncompletePhone(x.phone))) ||
+      (Array.isArray(last) && last.some((x) => isMaskedOrIncompletePhone(x.phone)));
+
+    if (hasMasked) {
+      try {
+        const index = await getUnmaskedPhoneIndex();
+        const unmaskBatch = (items: Array<Record<string, unknown>>) =>
+          items.map((item) => ({
+            ...item,
+            phone: resolveFullPhoneFromIndex(String(item.phone ?? ''), index, {
+              network: String(item.network ?? ''),
+              capacity: Number(item.capacity ?? 0),
+              createdAt: item.placedAt ? String(item.placedAt) : undefined,
+            }),
+          }));
+        if (Array.isArray(cur) && body.data?.yourOrders) {
+          body.data.yourOrders.inCurrentBatch = unmaskBatch(cur);
+        }
+        if (Array.isArray(last) && body.data?.yourOrders) {
+          body.data.yourOrders.inLastDeliveredBatch = unmaskBatch(last);
+        }
+      } catch {
+        // Leave original tracker payload intact if transaction lookup fails
+      }
+    }
+  }
+
+  res.status(result.status).json(result.data);
+});
+
+// GET /api/data-packages — live bundle catalog (optional ?network=YELLO|TELECEL|AT_PREMIUM)
+app.get('/api/data-packages', async (req, res) => {
+  const rawNet = typeof req.query.network === 'string' ? req.query.network.trim() : '';
+  let queryString = '';
+
+  if (rawNet) {
+    const mapped = NETWORK_CODE_MAP[rawNet];
+    if (!mapped) {
+      res.status(400).json({
+        status: 'error',
+        code: 'INVALID_NETWORK',
+        message: 'Unsupported network filter. Use YELLO (MTN), TELECEL, or AT_PREMIUM (ATigo).',
+      });
+      return;
+    }
+    queryString = `?network=${encodeURIComponent(mapped)}`;
+  }
+
+  let result = await callDatamart(`/data-packages${queryString}`, 'GET');
+  if (result.status === 404) {
+    result = await callDatamart(
+      `https://api.datamartgh.shop/api/data-packages${queryString}`,
+      'GET'
+    );
+  }
+
+  res.status(result.status).json(result.data);
+});
+
+// GET /api/balance — live reseller wallet balance and account info
+app.get('/api/balance', async (_req, res) => {
+  let result = await callDatamart('/balance', 'GET');
+  if (result.status === 404) {
+    result = await callDatamart('https://api.datamartgh.shop/api/balance', 'GET');
+  }
+
+  res.status(result.status).json(result.data);
+});
+
+// --------------------------- Result Checkers API ---------------------------
+// Uses separate base path: https://api.datamartgh.shop/api/checkers
+
+app.get('/api/checkers/products', async (_req, res) => {
+  const result = await callDatamart(`${DATAMART_CHECKERS_URL}/products`, 'GET');
+  res.status(result.status).json(result.data);
+});
+
+app.get('/api/checkers/balance', async (_req, res) => {
+  const result = await callDatamart(`${DATAMART_CHECKERS_URL}/balance`, 'GET');
+  res.status(result.status).json(result.data);
+});
+
+app.post('/api/checkers/validate-reference', async (req, res) => {
+  const reference = String(req.body?.reference ?? '').trim();
+  if (!reference || reference.length > 80 || !/^[A-Za-z0-9._:-]+$/.test(reference)) {
+    res.status(400).json({
+      status: 'error',
+      message: 'Enter a valid reference string to check.',
+    });
+    return;
+  }
+
+  const result = await callDatamart(`${DATAMART_CHECKERS_URL}/validate-reference`, 'POST', {
+    reference,
+  });
+  res.status(result.status).json(result.data);
+});
+
+app.post('/api/checkers/purchase', async (req, res) => {
+  const checkerType = String(req.body?.checkerType ?? '').trim().toUpperCase();
+  if (checkerType !== 'WAEC' && checkerType !== 'BECE') {
+    res.status(400).json({
+      status: 'error',
+      message: 'Checker type must be WAEC or BECE.',
+    });
+    return;
+  }
+
+  const phoneNumber = normalizeGhPhone(req.body?.phoneNumber);
+  if (!/^0\d{9}$/.test(phoneNumber)) {
+    res.status(400).json({
+      status: 'error',
+      message: 'Enter a valid 10-digit Ghanaian phone number.',
+    });
+    return;
+  }
+
+  const payload: {
+    checkerType: string;
+    phoneNumber: string;
+    ref?: string;
+    skipSms?: boolean;
+  } = {
+    checkerType,
+    phoneNumber,
+    skipSms: Boolean(req.body?.skipSms),
+  };
+
+  const ref = typeof req.body?.ref === 'string' ? req.body.ref.trim() : '';
+  if (ref) payload.ref = ref.slice(0, 64);
+
+  const result = await callDatamart(`${DATAMART_CHECKERS_URL}/purchase`, 'POST', payload);
+  res.status(result.status).json(result.data);
+});
+
+app.post('/api/checkers/bulk-purchase', async (req, res) => {
+  const checkerType = String(req.body?.checkerType ?? '').trim().toUpperCase();
+  if (checkerType !== 'WAEC' && checkerType !== 'BECE') {
+    res.status(400).json({
+      status: 'error',
+      message: 'Checker type must be WAEC or BECE.',
+    });
+    return;
+  }
+
+  const phoneNumber = normalizeGhPhone(req.body?.phoneNumber);
+  if (!/^0\d{9}$/.test(phoneNumber)) {
+    res.status(400).json({
+      status: 'error',
+      message: 'Enter a valid 10-digit Ghanaian phone number.',
+    });
+    return;
+  }
+
+  const quantity = Number(req.body?.quantity);
+  if (!Number.isInteger(quantity) || quantity < 1 || quantity > 20) {
+    res.status(400).json({
+      status: 'error',
+      message: 'Quantity must be a whole number between 1 and 20.',
+    });
+    return;
+  }
+
+  const payload: {
+    checkerType: string;
+    phoneNumber: string;
+    quantity: number;
+    ref?: string;
+    skipSms?: boolean;
+  } = {
+    checkerType,
+    phoneNumber,
+    quantity,
+    skipSms: Boolean(req.body?.skipSms),
+  };
+
+  const ref = typeof req.body?.ref === 'string' ? req.body.ref.trim() : '';
+  if (ref) payload.ref = ref.slice(0, 64);
+
+  const result = await callDatamart(`${DATAMART_CHECKERS_URL}/bulk-purchase`, 'POST', payload);
+  res.status(result.status).json(result.data);
+});
+
+app.get('/api/checkers/order-status/:reference', async (req, res) => {
+  const reference = String(req.params.reference ?? '').trim();
+  if (!reference || reference.length > 80 || !/^[A-Za-z0-9._:-]+$/.test(reference)) {
+    res.status(400).json({
+      status: 'error',
+      message: 'Enter a valid checker order reference.',
+    });
+    return;
+  }
+
+  const result = await callDatamart(
+    `${DATAMART_CHECKERS_URL}/order-status/${encodeURIComponent(reference)}`,
+    'GET'
+  );
+  res.status(result.status).json(result.data);
+});
+
+app.get('/api/checkers/purchase-history', async (req, res) => {
+  const params = new URLSearchParams();
+  if (req.query.page) params.set('page', String(req.query.page));
+  if (req.query.limit) params.set('limit', String(req.query.limit));
+  if (req.query.checkerType) params.set('checkerType', String(req.query.checkerType).toUpperCase());
+  if (req.query.startDate) params.set('startDate', String(req.query.startDate));
+  if (req.query.endDate) params.set('endDate', String(req.query.endDate));
+
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  const result = await callDatamart(`${DATAMART_CHECKERS_URL}/purchase-history${qs}`, 'GET');
+  res.status(result.status).json(result.data);
+});
+
+// --------------------------- Withdrawal API v1 ---------------------------
+// Base: https://api.datamartgh.shop/api/developer/v1/withdrawals
+// Admin-gated; mutating POST requests require HMAC-SHA256 signature over exact raw bytes.
+
+// GET /api/withdrawals/meta/limits — MUST be registered before /:reference
+app.get('/api/withdrawals/meta/limits', async (_req, res) => {
+  const result = await callDatamart(`${DATAMART_WITHDRAWALS_URL}/meta/limits`, 'GET');
+  res.status(result.status).json(result.data);
+});
+
+// GET /api/withdrawals — list withdrawals with optional status/date/range/pagination filters
+app.get('/api/withdrawals', async (req, res) => {
+  const params = new URLSearchParams();
+  const allowedStatuses = new Set(['pending', 'processing', 'completed', 'failed', 'refunded']);
+
+  if (typeof req.query.status === 'string') {
+    const status = req.query.status.trim().toLowerCase();
+    if (allowedStatuses.has(status)) {
+      params.set('status', status);
+    }
+  }
+
+  if (typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date.trim())) {
+    params.set('date', req.query.date.trim());
+  }
+
+  if (typeof req.query.from === 'string' && req.query.from.trim().length > 0) {
+    const fromVal = req.query.from.trim();
+    if (/^\d{4}-\d{2}-\d{2}(T[\d:.]+Z?)?$/.test(fromVal)) {
+      params.set('from', fromVal);
+    }
+  }
+
+  if (typeof req.query.to === 'string' && req.query.to.trim().length > 0) {
+    const toVal = req.query.to.trim();
+    if (/^\d{4}-\d{2}-\d{2}(T[\d:.]+Z?)?$/.test(toVal)) {
+      params.set('to', toVal);
+    }
+  }
+
+  if (req.query.page !== undefined) {
+    const page = Number(req.query.page);
+    if (Number.isInteger(page) && page >= 1 && page <= 10000) {
+      params.set('page', String(page));
+    }
+  }
+
+  if (req.query.limit !== undefined) {
+    const limit = Number(req.query.limit);
+    if (Number.isInteger(limit) && limit >= 1 && limit <= 100) {
+      params.set('limit', String(limit));
+    }
+  }
+
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  const result = await callDatamart(`${DATAMART_WITHDRAWALS_URL}${qs}`, 'GET');
+  res.status(result.status).json(result.data);
+});
+
+// GET /api/withdrawals/:reference — check withdrawal status (polls provider fresh when processing)
+app.get('/api/withdrawals/:reference', async (req, res) => {
+  const reference = String(req.params.reference ?? '').trim();
+  if (!reference || reference.length > 80 || !/^[A-Za-z0-9._:-]+$/.test(reference)) {
+    res.status(400).json({
+      status: 'error',
+      code: 'INVALID_REFERENCE',
+      message: 'Enter a valid withdrawal reference (e.g. RSW-1744849000-A1B2C3D4).',
+    });
+    return;
+  }
+
+  const result = await callDatamart(
+    `${DATAMART_WITHDRAWALS_URL}/${encodeURIComponent(reference)}`,
+    'GET'
+  );
+  res.status(result.status).json(result.data);
+});
+
+// POST /api/withdrawals — create HMAC-signed MoMo payout with X-Idempotency-Key
+app.post('/api/withdrawals', async (req, res) => {
+  const apiKey = getApiKey();
+  if (!apiKey) {
+    res.status(503).json({
+      status: 'error',
+      code: 'MISSING_API_KEY',
+      message:
+        'DATAMART_API_KEY is not configured yet. Add it in AI Studio Secrets and restart the preview.',
+    });
+    return;
+  }
+
+  // Fail closed when signing secret is missing so we never trigger 5 invalid signatures (auto-disable)
+  const signingSecret = getSigningSecret();
+  if (!signingSecret) {
+    res.status(503).json({
+      status: 'error',
+      code: 'MISSING_SIGNING_SECRET',
+      message:
+        'Add DATAMART_SIGNING_SECRET in AI Studio Secrets to enable HMAC-signed MoMo withdrawals.',
+    });
+    return;
+  }
+
+  const amount = Number(req.body?.amount);
+  if (!Number.isFinite(amount) || amount < 10) {
+    res.status(400).json({
+      status: 'error',
+      code: 'AMOUNT_TOO_SMALL',
+      message: 'Minimum withdrawal amount is GHS 10.00.',
+    });
+    return;
+  }
+  if (amount > 50000) {
+    res.status(400).json({
+      status: 'error',
+      code: 'AMOUNT_EXCEEDS_LIMIT',
+      message: 'Amount exceeds the maximum single withdrawal limit (GHS 50,000).',
+    });
+    return;
+  }
+
+  const normalizedPhone = normalizeGhPhone(req.body?.phoneNumber);
+  if (!/^0\d{9}$/.test(normalizedPhone)) {
+    res.status(400).json({
+      status: 'error',
+      code: 'INVALID_PHONE',
+      message: 'Enter a valid 10-digit Ghanaian Mobile Money number (e.g. 0541234567).',
+    });
+    return;
+  }
+
+  const rawNetwork = String(req.body?.network ?? '').trim().toUpperCase();
+  const network = WITHDRAWAL_NETWORK_MAP[rawNetwork];
+  if (!network) {
+    res.status(400).json({
+      status: 'error',
+      code: 'INVALID_NETWORK',
+      message: 'Unsupported network. Choose MTN, TELECEL, or AIRTELTIGO.',
+    });
+    return;
+  }
+
+  const payload: {
+    amount: number;
+    phoneNumber: string;
+    network: 'MTN' | 'TELECEL' | 'AIRTELTIGO';
+    recipientName?: string;
+    clientRef?: string;
+  } = {
+    amount: Number(amount.toFixed(2)),
+    phoneNumber: normalizedPhone,
+    network,
+  };
+
+  const recipientName =
+    typeof req.body?.recipientName === 'string' ? req.body.recipientName.trim() : '';
+  if (recipientName) {
+    payload.recipientName = recipientName.slice(0, 80);
+  }
+
+  const clientRef = typeof req.body?.clientRef === 'string' ? req.body.clientRef.trim() : '';
+  if (clientRef) {
+    if (!/^[A-Za-z0-9._:-]+$/.test(clientRef)) {
+      res.status(400).json({
+        status: 'error',
+        code: 'INVALID_CLIENT_REF',
+        message: 'Client reference can only contain letters, numbers, hyphens, underscores, colons, or dots.',
+      });
+      return;
+    }
+    payload.clientRef = clientRef.slice(0, 64);
+  }
+
+  const headerKey =
+    typeof req.headers['x-idempotency-key'] === 'string'
+      ? req.headers['x-idempotency-key'].trim()
+      : '';
+  const idempotencyKey =
+    headerKey.length >= 8 && headerKey.length <= 128 && /^[A-Za-z0-9._:-]+$/.test(headerKey)
+      ? headerKey
+      : crypto.randomUUID();
+
+  // Serialize EXACTLY once — HMAC signature must cover the exact bytes sent over HTTP
+  const rawBody = JSON.stringify(payload);
+  const timestamp = Date.now().toString();
+  const signingPayload = `${timestamp}.POST.${DATAMART_WITHDRAWALS_PATH}.${rawBody}`;
+  const signature = crypto
+    .createHmac('sha256', signingSecret)
+    .update(signingPayload)
+    .digest('hex');
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 30000);
+
+  try {
+    const apiSecret = process.env.DATAMART_API_SECRET?.trim();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      'X-API-Key': apiKey,
+      ...(apiSecret ? { 'X-API-Secret': apiSecret } : {}),
+      'X-Idempotency-Key': idempotencyKey,
+      'X-Timestamp': timestamp,
+      'X-Signature': signature,
+    };
+
+    const response = await fetch(DATAMART_WITHDRAWALS_URL, {
+      method: 'POST',
+      headers,
+      body: rawBody,
+      signal: controller.signal,
+    });
+
+    const text = await response.text();
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    } catch {
+      parsed = {
+        status: 'error',
+        message: 'Unexpected response from DataMart Withdrawal API.',
+      };
+    }
+
+    res.status(response.status).json(parsed);
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    res.status(503).json({
+      status: 'error',
+      code: 'WITHDRAWAL_UNAVAILABLE',
+      message: isAbort
+        ? 'Withdrawal request timed out. Safely retry using the SAME idempotency key — do not start a new payout.'
+        : 'Unable to reach DataMart Withdrawal API right now. Safely retry with the same idempotency key.',
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
+});
+
+// -------------------- Transactions & Referral Bonus API --------------------
+// Base: https://api.datamartgh.shop/api/developer
+
+// GET /api/transactions?page=1&limit=20 — paginated reseller transaction ledger
+app.get('/api/transactions', async (req, res) => {
+  const pageRaw = Number(req.query.page ?? 1);
+  const limitRaw = Number(req.query.limit ?? 20);
+  const page = Number.isInteger(pageRaw) && pageRaw >= 1 && pageRaw <= 10000 ? pageRaw : 1;
+  const limit = Number.isInteger(limitRaw) && limitRaw >= 1 && limitRaw <= 100 ? limitRaw : 20;
+
+  const qs = `?page=${page}&limit=${limit}`;
+  let result = await callDatamart(`/transactions${qs}`, 'GET');
+  if (result.status === 404) {
+    result = await callDatamart(`https://api.datamartgh.shop/api/transactions${qs}`, 'GET');
+  }
+
+  res.status(result.status).json(result.data);
+});
+
+// GET /api/purchase-history/:userId?page=1&limit=20 — detailed purchase records with balance tracking
+app.get('/api/purchase-history/:userId', async (req, res) => {
+  const userId = String(req.params.userId ?? '').trim();
+  if (!userId || userId.length > 80 || !/^[A-Za-z0-9._:-]+$/.test(userId)) {
+    res.status(400).json({
+      status: 'error',
+      code: 'INVALID_USER_ID',
+      message: 'A valid DataMart user ID is required to fetch purchase history.',
+    });
+    return;
+  }
+
+  const pageRaw = Number(req.query.page ?? 1);
+  const limitRaw = Number(req.query.limit ?? 20);
+  const page = Number.isInteger(pageRaw) && pageRaw >= 1 && pageRaw <= 10000 ? pageRaw : 1;
+  const limit = Number.isInteger(limitRaw) && limitRaw >= 1 && limitRaw <= 100 ? limitRaw : 20;
+
+  const encoded = encodeURIComponent(userId);
+  const qs = `?page=${page}&limit=${limit}`;
+  let result = await callDatamart(`/purchase-history/${encoded}${qs}`, 'GET');
+  if (result.status === 404) {
+    result = await callDatamart(
+      `https://api.datamartgh.shop/api/purchase-history/${encoded}${qs}`,
+      'GET'
+    );
+  }
+
+  if (result.status >= 200 && result.status < 300 && result.data && typeof result.data === 'object') {
+    const body = result.data as {
+      data?:
+        | Array<Record<string, unknown>>
+        | {
+            purchases?: Array<Record<string, unknown>>;
+            history?: Array<Record<string, unknown>>;
+            orders?: Array<Record<string, unknown>>;
+          };
+    };
+    const items = Array.isArray(body.data)
+      ? body.data
+      : body.data?.purchases ?? body.data?.history ?? body.data?.orders ?? [];
+
+    if (items.length > 0) {
+      let index: { byPurchaseId: Map<string, string>; entries: UnmaskedPhoneEntry[] } | null =
+        null;
+      const needsUnmask = items.some((x) =>
+        isMaskedOrIncompletePhone(x.phoneNumber ?? x.recipient)
+      );
+      if (needsUnmask) {
+        try {
+          index = await getUnmaskedPhoneIndex();
+          const missingId = items.some((x) => {
+            const pid = String(x._id ?? x.id ?? '').trim();
+            return (
+              pid &&
+              isMaskedOrIncompletePhone(x.phoneNumber ?? x.recipient) &&
+              !index!.byPurchaseId.has(pid)
+            );
+          });
+          if (missingId && txPhoneCache && Date.now() - txPhoneCache.fetchedAt > 3_000) {
+            index = await getUnmaskedPhoneIndex(true);
+          }
+        } catch {
+          index = null;
+        }
+      }
+
+      const enrichItem = (raw: Record<string, unknown>) => {
+        const pid = String(raw._id ?? raw.id ?? '').trim();
+        const rawPhone = String(raw.phoneNumber ?? raw.recipient ?? '').trim();
+        const fullPhone =
+          index && isMaskedOrIncompletePhone(rawPhone)
+            ? resolveFullPhoneFromIndex(rawPhone, index, {
+                purchaseId: pid || undefined,
+                network: String(raw.network ?? ''),
+                capacity: Number(raw.capacity ?? 0),
+                createdAt: raw.createdAt ? String(raw.createdAt) : undefined,
+              })
+            : rawPhone;
+
+        const ref =
+          String(
+            raw.orderReference ??
+              raw.reference ??
+              raw.geonetReference ??
+              raw.originalReference ??
+              ''
+          ).trim() || undefined;
+        const trackingId =
+          raw.trackingId ?? raw.trackId ?? (raw.apiOrderId ? String(raw.apiOrderId) : undefined);
+
+        return {
+          ...raw,
+          ...(fullPhone ? { phoneNumber: fullPhone } : {}),
+          ...(ref ? { orderReference: ref, reference: ref } : {}),
+          ...(trackingId !== undefined && trackingId !== null ? { trackingId } : {}),
+        };
+      };
+
+      const enriched = items.map(enrichItem);
+      if (Array.isArray(body.data)) {
+        body.data = enriched;
+      } else if (body.data?.purchases) {
+        body.data.purchases = enriched;
+      } else if (body.data?.history) {
+        body.data.history = enriched;
+      } else if (body.data?.orders) {
+        body.data.orders = enriched;
+      }
+    }
+  }
+
+  res.status(result.status).json(result.data);
+});
+
+// POST /api/claim-referral-bonus — claims any pending referral bonuses for the account
+app.post('/api/claim-referral-bonus', async (_req, res) => {
+  let result = await callDatamart('/claim-referral-bonus', 'POST', {});
+  if (result.status === 404) {
+    result = await callDatamart('https://api.datamartgh.shop/api/claim-referral-bonus', 'POST', {});
+  }
+
+  res.status(result.status).json(result.data);
+});
+
+// ------------------------------- Webhooks API ------------------------------
+// Receives DataMart order lifecycle events signed with X-DataMart-Signature (HMAC-SHA256).
+
+app.post('/api/webhooks/datamart', (req, res) => {
+  const secret = getWebhookSecret();
+  if (!secret) {
+    res.status(503).json({
+      status: 'error',
+      code: 'MISSING_WEBHOOK_SECRET',
+      message: 'Add DATAMART_WEBHOOK_SECRET in AI Studio Secrets to accept verified webhooks.',
+    });
+    return;
+  }
+
+  const sigHeader = req.headers['x-datamart-signature'];
+  const providedSig = typeof sigHeader === 'string' ? sigHeader.trim().toLowerCase() : '';
+  if (!/^[a-f0-9]{64}$/.test(providedSig)) {
+    res.status(401).json({ error: 'Invalid' });
+    return;
+  }
+
+  const rawBody = (req as express.Request & { rawBody?: string }).rawBody ?? '';
+  const expectedSig = crypto
+    .createHmac('sha256', secret)
+    .update(rawBody)
+    .digest('hex');
+
+  const providedBuf = Buffer.from(providedSig, 'hex');
+  const expectedBuf = Buffer.from(expectedSig, 'hex');
+  if (
+    providedBuf.length !== expectedBuf.length ||
+    !crypto.timingSafeEqual(providedBuf, expectedBuf)
+  ) {
+    res.status(401).json({ error: 'Invalid' });
+    return;
+  }
+
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const eventHeader = req.headers['x-datamart-event'];
+  const rawEvent =
+    typeof body.event === 'string'
+      ? body.event.trim().toLowerCase()
+      : typeof eventHeader === 'string'
+      ? eventHeader.trim().toLowerCase()
+      : '';
+
+  if (!ALLOWED_WEBHOOK_EVENTS.has(rawEvent)) {
+    res.status(400).json({ error: 'Unsupported event' });
+    return;
+  }
+
+  const rawData =
+    body.data && typeof body.data === 'object' ? (body.data as Record<string, unknown>) : {};
+  const timestamp =
+    typeof body.timestamp === 'string' && body.timestamp.trim()
+      ? body.timestamp.trim()
+      : new Date().toISOString();
+  const orderReference = String(rawData.orderReference ?? '').trim().slice(0, 80);
+  const eventId = `${orderReference || 'ORD'}-${rawEvent}-${timestamp}`;
+
+  if (!webhookEvents.some((e) => e.id === eventId)) {
+    webhookEvents.unshift({
+      id: eventId,
+      event: rawEvent,
+      timestamp,
+      receivedAt: new Date().toISOString(),
+      data: {
+        orderId: String(rawData.orderId ?? '').trim().slice(0, 80),
+        orderReference,
+        transactionId: String(rawData.transactionId ?? '').trim().slice(0, 120),
+        phone: String(rawData.phone ?? '').trim().slice(0, 20),
+        network: String(rawData.network ?? '').trim().slice(0, 24),
+        capacity: Number.isFinite(Number(rawData.capacity)) ? Number(rawData.capacity) : 0,
+        price: Number.isFinite(Number(rawData.price)) ? Number(rawData.price) : 0,
+        status: String(rawData.status ?? rawEvent.replace('order.', '')).trim().slice(0, 32),
+        createdAt: typeof rawData.createdAt === 'string' ? rawData.createdAt : undefined,
+        updatedAt: typeof rawData.updatedAt === 'string' ? rawData.updatedAt : undefined,
+      },
+    });
+    if (webhookEvents.length > 100) {
+      webhookEvents.length = 100;
+    }
+  }
+
+  res.json({ received: true });
+});
+
+app.get('/api/webhooks/events', (_req, res) => {
+  res.json({
+    status: 'success',
+    data: {
+      configured: getWebhookSecret() !== null,
+      endpointPath: '/api/webhooks/datamart',
+      supportedEvents: Array.from(ALLOWED_WEBHOOK_EVENTS),
+      events: webhookEvents,
+    },
+  });
+});
+
+// --------------------------- Paystack Payment API --------------------------
+// Secret key stays strictly in process.env.PAYSTACK_SECRET_KEY (sk_test_... or sk_live_...).
+
+async function callPaystack(
+  endpoint: string,
+  method: 'GET' | 'POST',
+  body?: unknown
+): Promise<{ status: number; data: Record<string, unknown> }> {
+  const secretKey = getPaystackSecretKey();
+  if (!secretKey) {
+    return {
+      status: 503,
+      data: {
+        status: 'error',
+        code: 'MISSING_PAYSTACK_KEY',
+        message:
+          'Add PAYSTACK_SECRET_KEY (your sk_test_... key) in AI Studio Secrets and restart the preview.',
+      },
+    };
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 30000);
+
+  try {
+    const response = await fetch(`${PAYSTACK_BASE_URL}${endpoint}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${secretKey}`,
+        Accept: 'application/json',
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: controller.signal,
+    });
+
+    const text = await response.text();
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    } catch {
+      parsed = { status: false, message: 'Unexpected response from Paystack.' };
+    }
+
+    return { status: response.status, data: parsed };
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    return {
+      status: 503,
+      data: {
+        status: 'error',
+        code: 'PAYSTACK_UNAVAILABLE',
+        message: isAbort
+          ? 'Paystack request timed out. Please retry.'
+          : 'Unable to reach Paystack right now. Please retry.',
+      },
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+// POST /api/paystack/initialize — create a Paystack GHS checkout session
+app.post('/api/paystack/initialize', async (req, res) => {
+  const amount = Number(req.body?.amount);
+  if (!Number.isFinite(amount) || amount < 5 || amount > 10000) {
+    res.status(400).json({
+      status: 'error',
+      code: 'INVALID_AMOUNT',
+      message: 'Enter a deposit amount between GHS 5.00 and GHS 10,000.00.',
+    });
+    return;
+  }
+
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    res.status(400).json({
+      status: 'error',
+      code: 'INVALID_EMAIL',
+      message: 'Enter a valid email address for your Paystack receipt.',
+    });
+    return;
+  }
+
+  const method = req.body?.channel === 'card' ? 'card' : 'mobile_money';
+  const phone = normalizeGhPhone(req.body?.phone);
+  const reference = `DM-PS-${Date.now()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+
+  const envAppUrl = process.env.APP_URL?.trim();
+  const protoHeader = String(req.headers['x-forwarded-proto'] ?? 'https').split(',')[0].trim();
+  const safeProto = protoHeader === 'http' ? 'http' : 'https';
+  const hostHeader = String(req.headers['x-forwarded-host'] ?? req.headers.host ?? '').split(',')[0].trim();
+  const callbackUrl =
+    envAppUrl && /^https?:\/\//i.test(envAppUrl) && envAppUrl !== 'MY_APP_URL'
+      ? envAppUrl
+      : hostHeader && /^[A-Za-z0-9.-]+(:\d+)?$/.test(hostHeader)
+      ? `${safeProto}://${hostHeader}`
+      : undefined;
+
+  const includeFee = Boolean(req.body?.includeFee);
+  const feeAmount = includeFee ? Number((amount * 0.03).toFixed(2)) : 0;
+  const chargeAmount = Number((amount + feeAmount).toFixed(2));
+
+  const payload: Record<string, unknown> = {
+    email,
+    amount: Math.round(chargeAmount * 100), // pesewas
+    currency: 'GHS',
+    reference,
+    channels: method === 'card' ? ['card'] : ['mobile_money', 'card'],
+    metadata: {
+      source: 'datamart-gh-wallet',
+      depositAmount: Number(amount.toFixed(2)),
+      feeAmount,
+      ...(phone && /^0\d{9}$/.test(phone) ? { phone } : {}),
+    },
+    ...(callbackUrl ? { callback_url: callbackUrl } : {}),
+  };
+
+  const result = await callPaystack('/transaction/initialize', 'POST', payload);
+  const paystackData =
+    result.data.data && typeof result.data.data === 'object'
+      ? (result.data.data as Record<string, unknown>)
+      : null;
+
+  if (result.status >= 200 && result.status < 300 && result.data.status === true && paystackData) {
+    res.json({
+      status: 'success',
+      data: {
+        authorizationUrl: String(paystackData.authorization_url ?? ''),
+        accessCode: String(paystackData.access_code ?? ''),
+        reference: String(paystackData.reference ?? reference),
+        amount: chargeAmount,
+        depositAmount: Number(amount.toFixed(2)),
+        feeAmount,
+        currency: 'GHS',
+        mode: getPaystackMode(),
+      },
+    });
+    return;
+  }
+
+  res.status(result.status >= 400 ? result.status : 400).json({
+    status: 'error',
+    code: typeof result.data.code === 'string' ? result.data.code : 'PAYSTACK_INIT_FAILED',
+    message:
+      typeof result.data.message === 'string' && result.data.message
+        ? result.data.message
+        : 'Could not start Paystack checkout.',
+  });
+});
+
+// GET /api/paystack/verify/:reference — server-side transaction verification
+app.get('/api/paystack/verify/:reference', async (req, res) => {
+  const reference = String(req.params.reference ?? '').trim();
+  if (!reference || reference.length < 4 || reference.length > 100 || !/^[A-Za-z0-9._-]+$/.test(reference)) {
+    res.status(400).json({
+      status: 'error',
+      code: 'INVALID_REFERENCE',
+      message: 'Enter a valid Paystack transaction reference.',
+    });
+    return;
+  }
+
+  const result = await callPaystack(`/transaction/verify/${encodeURIComponent(reference)}`, 'GET');
+  const paystackData =
+    result.data.data && typeof result.data.data === 'object'
+      ? (result.data.data as Record<string, unknown>)
+      : null;
+
+  if (result.status >= 200 && result.status < 300 && result.data.status === true && paystackData) {
+    const paystackStatus = String(paystackData.status ?? '').toLowerCase();
+    const currency = String(paystackData.currency ?? '').toUpperCase();
+    const amountGhs = Number(paystackData.amount ?? 0) / 100;
+    const paid = paystackStatus === 'success' && currency === 'GHS' && Number.isFinite(amountGhs) && amountGhs > 0;
+    const customer =
+      paystackData.customer && typeof paystackData.customer === 'object'
+        ? (paystackData.customer as Record<string, unknown>)
+        : {};
+
+    const metadata =
+      paystackData.metadata && typeof paystackData.metadata === 'object'
+        ? (paystackData.metadata as Record<string, unknown>)
+        : {};
+    const metaDeposit = Number(metadata.depositAmount);
+    const metaFee = Number(metadata.feeAmount);
+    const creditAmount =
+      Number.isFinite(metaDeposit) && metaDeposit > 0 && metaDeposit <= amountGhs + 0.01
+        ? Number(metaDeposit.toFixed(2))
+        : Number(amountGhs.toFixed(2));
+    const resolvedFee =
+      Number.isFinite(metaFee) && metaFee >= 0
+        ? Number(metaFee.toFixed(2))
+        : Number(Math.max(0, amountGhs - creditAmount).toFixed(2));
+
+    res.json({
+      status: 'success',
+      data: {
+        reference: String(paystackData.reference ?? reference),
+        paid,
+        paystackStatus,
+        amount: creditAmount,
+        totalPaid: Number(amountGhs.toFixed(2)),
+        feeAmount: resolvedFee,
+        currency,
+        channel: String(paystackData.channel ?? ''),
+        gatewayResponse: String(paystackData.gateway_response ?? ''),
+        paidAt: typeof paystackData.paid_at === 'string' ? paystackData.paid_at : undefined,
+        customerEmail: typeof customer.email === 'string' ? customer.email : undefined,
+        mode: getPaystackMode(),
+      },
+    });
+    return;
+  }
+
+  res.status(result.status >= 400 ? result.status : 400).json({
+    status: 'error',
+    code: typeof result.data.code === 'string' ? result.data.code : 'PAYSTACK_VERIFY_FAILED',
+    message:
+      typeof result.data.message === 'string' && result.data.message
+        ? result.data.message
+        : 'Could not verify this Paystack payment.',
+  });
+});
+
+// POST /api/webhooks/paystack — HMAC-SHA512 verified Paystack webhook receiver
+app.post('/api/webhooks/paystack', (req, res) => {
+  const secretKey = getPaystackSecretKey();
+  if (!secretKey) {
+    res.status(503).json({ status: 'error', code: 'MISSING_PAYSTACK_KEY' });
+    return;
+  }
+
+  const sigHeader = req.headers['x-paystack-signature'];
+  const providedSig = typeof sigHeader === 'string' ? sigHeader.trim().toLowerCase() : '';
+  if (!/^[a-f0-9]{128}$/.test(providedSig)) {
+    res.status(401).json({ error: 'Invalid signature' });
+    return;
+  }
+
+  const rawBody = (req as express.Request & { rawBody?: string }).rawBody ?? '';
+  const expectedSig = crypto
+    .createHmac('sha512', secretKey)
+    .update(rawBody)
+    .digest('hex');
+
+  const providedBuf = Buffer.from(providedSig, 'hex');
+  const expectedBuf = Buffer.from(expectedSig, 'hex');
+  if (
+    providedBuf.length !== expectedBuf.length ||
+    !crypto.timingSafeEqual(providedBuf, expectedBuf)
+  ) {
+    res.status(401).json({ error: 'Invalid signature' });
+    return;
+  }
+
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const event = typeof body.event === 'string' ? body.event : '';
+  const data =
+    body.data && typeof body.data === 'object' ? (body.data as Record<string, unknown>) : {};
+  const reference = String(data.reference ?? '').trim();
+
+  if (event === 'charge.success' && reference && !paystackWebhookEvents.some((e) => e.reference === reference)) {
+    paystackWebhookEvents.unshift({
+      reference,
+      event,
+      amount: Number(data.amount ?? 0) / 100,
+      currency: String(data.currency ?? 'GHS').toUpperCase(),
+      paidAt: typeof data.paid_at === 'string' ? data.paid_at : new Date().toISOString(),
+      receivedAt: new Date().toISOString(),
+    });
+    if (paystackWebhookEvents.length > 100) {
+      paystackWebhookEvents.length = 100;
+    }
+
+    // Automatically fulfill customer data orders even if they closed their browser tab
+    if (pendingCustomerOrders.has(reference)) {
+      void fulfillCustomerOrder(reference);
+    }
+  }
+
+  res.sendStatus(200);
+});
+
+// --------------- Customer Checkout: Pay First, Wholesale Fulfill ---------------
+// Customer pays the server-enforced retail price (e.g. GHS 6.00) on Paystack.
+// Only AFTER server-side Paystack verification succeeds does the server call
+// DataMart's purchase API (gateway: 'wallet'), which deducts ONLY wholesale (e.g. ₵3.99).
+
+const FALLBACK_WHOLESALE_PRICES: Record<string, number> = {
+  // MTN
+  'MTN:1': 3.99,
+  'MTN:2': 8.0,
+  'MTN:3': 12.0,
+  'MTN:4': 16.0,
+  'MTN:5': 20.0,
+  'MTN:6': 23.7,
+  'MTN:8': 31.6,
+  'MTN:10': 40.0,
+  'MTN:15': 59.25,
+  'MTN:20': 79.0,
+  'MTN:25': 96.0,
+  'MTN:30': 118.0,
+  'MTN:40': 158.0,
+  'MTN:50': 197.0,
+  // ATigo (AT iShare)
+  'ATIGO:1': 3.85,
+  'ATIGO:2': 7.9,
+  'ATIGO:3': 11.6,
+  'ATIGO:4': 15.35,
+  'ATIGO:5': 19.1,
+  'ATIGO:6': 23.05,
+  'ATIGO:8': 30.7,
+  'ATIGO:10': 38.5,
+  'ATIGO:12': 45.8,
+  'ATIGO:15': 57.25,
+  'ATIGO:25': 95.0,
+  'ATIGO:30': 115.0,
+  'ATIGO:40': 151.0,
+  'ATIGO:50': 190.0,
+  // Telecel
+  'TELECEL:10': 38.5,
+  'TELECEL:15': 57.75,
+  'TELECEL:20': 77.0,
+  'TELECEL:25': 96.25,
+  'TELECEL:30': 115.5,
+  'TELECEL:35': 134.75,
+  'TELECEL:40': 154.0,
+  'TELECEL:45': 173.25,
+  'TELECEL:50': 192.5,
+  'TELECEL:100': 385.0,
+};
+
+const NETWORK_PREFIXES: Record<'MTN' | 'ATigo' | 'Telecel', string[]> = {
+  MTN: ['024', '025', '053', '054', '055', '059'],
+  ATigo: ['026', '027', '056', '057'],
+  Telecel: ['020', '050'],
+};
+
+function toDisplayNetwork(apiNetwork: string): 'MTN' | 'ATigo' | 'Telecel' | null {
+  switch (apiNetwork.toUpperCase()) {
+    case 'YELLO':
+    case 'MTN':
+      return 'MTN';
+    case 'TELECEL':
+      return 'Telecel';
+    case 'AT_PREMIUM':
+    case 'ATIGO':
+    case 'AT':
+      return 'ATigo';
+    default:
+      return null;
+  }
+}
+
+function getRetailMarkupPercent(): number {
+  const raw = Number(process.env.RETAIL_MARKUP_PERCENT ?? '');
+  if (!Number.isFinite(raw) || raw < 0) return 0;
+  return Math.min(raw, 500);
+}
+
+function getRetailPriceOverrides(): Map<string, number> {
+  const overrides = new Map<string, number>();
+  const raw = process.env.RETAIL_PRICE_OVERRIDES?.trim();
+  if (!raw) return overrides;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (parsed && typeof parsed === 'object') {
+      for (const [key, value] of Object.entries(parsed)) {
+        const num = Number(value);
+        if (Number.isFinite(num) && num > 0 && num <= 10000) {
+          overrides.set(key.trim().toUpperCase(), Number(num.toFixed(2)));
+        }
+      }
+    }
+  } catch {
+    // Ignore malformed override JSON and fall back to markup/wholesale
+  }
+  return overrides;
+}
+
+let wholesaleCache: { fetchedAt: number; prices: Map<string, number> } = {
+  fetchedAt: 0,
+  prices: new Map(),
+};
+
+async function getWholesalePricesMap(): Promise<Map<string, number>> {
+  const merged = new Map<string, number>(Object.entries(FALLBACK_WHOLESALE_PRICES));
+  const now = Date.now();
+  if (now - wholesaleCache.fetchedAt < 5 * 60 * 1000 && wholesaleCache.prices.size > 0) {
+    for (const [k, v] of wholesaleCache.prices.entries()) merged.set(k, v);
+    return merged;
+  }
+
+  if (!getApiKey()) {
+    return merged;
+  }
+
+  try {
+    const result = await callDatamart('/data-packages', 'GET');
+    if (result.status >= 200 && result.status < 300 && result.data.status === 'success') {
+      const liveMap = new Map<string, number>();
+      const rawData = result.data.data;
+      const ingest = (code: string, items: unknown[]) => {
+        const display = toDisplayNetwork(code);
+        if (!display) return;
+        const prefixKey = display === 'ATigo' ? 'ATIGO' : display.toUpperCase();
+        for (const item of items) {
+          if (!item || typeof item !== 'object') continue;
+          const rec = item as Record<string, unknown>;
+          const cap = Number(rec.capacity);
+          const price = Number(rec.price);
+          if (Number.isFinite(cap) && cap > 0 && Number.isFinite(price) && price > 0) {
+            liveMap.set(`${prefixKey}:${cap}`, Number(price.toFixed(2)));
+          }
+        }
+      };
+      if (Array.isArray(rawData)) {
+        for (const item of rawData) {
+          if (!item || typeof item !== 'object') continue;
+          const rec = item as Record<string, unknown>;
+          ingest(String(rec.network ?? ''), [rec]);
+        }
+      } else if (rawData && typeof rawData === 'object') {
+        for (const [code, list] of Object.entries(rawData as Record<string, unknown>)) {
+          if (Array.isArray(list)) ingest(code, list);
+        }
+      }
+      if (liveMap.size > 0) {
+        wholesaleCache = { fetchedAt: now, prices: liveMap };
+        for (const [k, v] of liveMap.entries()) merged.set(k, v);
+      }
+    }
+  } catch {
+    // Keep fallback prices if DataMart package lookup fails momentarily
+  }
+
+  return merged;
+}
+
+function computeRetailFromWholesale(
+  priceKey: string,
+  wholesalePrice: number,
+  markupPercent: number,
+  overrides: Map<string, number>
+): number {
+  const override = overrides.get(priceKey);
+  if (override !== undefined && override >= wholesalePrice) {
+    return Number(override.toFixed(2));
+  }
+  const computed = Number((wholesalePrice * (1 + markupPercent / 100)).toFixed(2));
+  return computed >= wholesalePrice ? computed : wholesalePrice;
+}
+
+interface PendingCustomerOrder {
+  reference: string;
+  apiNetwork: string;
+  displayNetwork: 'MTN' | 'ATigo' | 'Telecel';
+  capacity: number;
+  phoneNumber: string;
+  email: string;
+  channel: 'mobile_money' | 'card';
+  retailPrice: number;
+  expectedWholesalePrice: number;
+  datamartIdempotencyKey: string;
+  status: 'awaiting_payment' | 'fulfilling' | 'fulfilled' | 'failed';
+  paidAmount?: number;
+  actualWholesaleCharged?: number;
+  profit?: number;
+  datamartOrderRef?: string;
+  purchaseId?: string;
+  orderStatus?: string;
+  balanceAfter?: number;
+  errorMessage?: string;
+  createdAt: string;
+  fulfilledAt?: string;
+}
+
+const pendingCustomerOrders = new Map<string, PendingCustomerOrder>();
+
+function pruneCustomerOrders() {
+  if (pendingCustomerOrders.size <= 500) return;
+  const keys = Array.from(pendingCustomerOrders.keys());
+  for (let i = 0; i < keys.length - 500; i += 1) {
+    pendingCustomerOrders.delete(keys[i]);
+  }
+}
+
+function buildOrderSummary(order: PendingCustomerOrder) {
+  return {
+    reference: order.reference,
+    network: order.displayNetwork,
+    capacity: order.capacity,
+    phoneNumber: order.phoneNumber,
+    email: order.email,
+    status: order.status,
+    retailPrice: order.retailPrice,
+    paidAmount: order.paidAmount ?? order.retailPrice,
+    wholesaleCost: order.actualWholesaleCharged ?? order.expectedWholesalePrice,
+    profit:
+      order.profit ??
+      Number(
+        ((order.paidAmount ?? order.retailPrice) - (order.actualWholesaleCharged ?? order.expectedWholesalePrice)).toFixed(2)
+      ),
+    orderReference: order.datamartOrderRef,
+    purchaseId: order.purchaseId,
+    orderStatus: order.orderStatus || (order.status === 'fulfilled' ? 'processing' : order.status),
+    balanceAfter: order.balanceAfter,
+    createdAt: order.createdAt,
+    fulfilledAt: order.fulfilledAt,
+    errorMessage: order.errorMessage,
+  };
+}
+
+function getSafeCallbackUrl(req: express.Request): string | undefined {
+  const envAppUrl = process.env.APP_URL?.trim();
+  const protoHeader = String(req.headers['x-forwarded-proto'] ?? 'https').split(',')[0].trim();
+  const safeProto = protoHeader === 'http' ? 'http' : 'https';
+  const hostHeader = String(req.headers['x-forwarded-host'] ?? req.headers.host ?? '').split(',')[0].trim();
+  if (envAppUrl && /^https?:\/\//i.test(envAppUrl) && envAppUrl !== 'MY_APP_URL') {
+    return envAppUrl;
+  }
+  if (hostHeader && /^[A-Za-z0-9.-]+(:\d+)?$/.test(hostHeader)) {
+    return `${safeProto}://${hostHeader}`;
+  }
+  return undefined;
+}
+
+async function fulfillCustomerOrder(reference: string): Promise<{
+  ok: boolean;
+  status: number;
+  code?: string;
+  message?: string;
+  alreadyFulfilled?: boolean;
+  data?: ReturnType<typeof buildOrderSummary>;
+}> {
+  const order = pendingCustomerOrders.get(reference);
+  if (!order) {
+    return {
+      ok: false,
+      status: 404,
+      code: 'ORDER_NOT_FOUND',
+      message: 'No pending customer order matched that payment reference.',
+    };
+  }
+
+  // Idempotent return: never buy data from DataMart twice for the same payment
+  if (order.status === 'fulfilled') {
+    return {
+      ok: true,
+      status: 200,
+      alreadyFulfilled: true,
+      data: buildOrderSummary(order),
+    };
+  }
+
+  // Concurrency lock: block duplicate simultaneous calls (webhook + redirect + button)
+  if (order.status === 'fulfilling') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'FULFILLMENT_IN_PROGRESS',
+      message: 'Payment received — your bundle is being delivered now. Please wait a moment.',
+    };
+  }
+
+  // 1. Strictly verify payment server-side with Paystack BEFORE calling DataMart
+  const verifyResult = await callPaystack(`/transaction/verify/${encodeURIComponent(reference)}`, 'GET');
+  const paystackData =
+    verifyResult.data.data && typeof verifyResult.data.data === 'object'
+      ? (verifyResult.data.data as Record<string, unknown>)
+      : null;
+
+  if (verifyResult.status < 200 || verifyResult.status >= 300 || verifyResult.data.status !== true || !paystackData) {
+    return {
+      ok: false,
+      status: verifyResult.status >= 400 ? verifyResult.status : 400,
+      code: 'PAYSTACK_VERIFY_FAILED',
+      message:
+        typeof verifyResult.data.message === 'string' && verifyResult.data.message
+          ? verifyResult.data.message
+          : 'Could not verify payment with Paystack yet. Please retry in a moment.',
+    };
+  }
+
+  const paystackStatus = String(paystackData.status ?? '').toLowerCase();
+  const currency = String(paystackData.currency ?? '').toUpperCase();
+  const paidPesewas = Number(paystackData.amount ?? 0);
+  const expectedPesewas = Math.round(order.retailPrice * 100);
+
+  if (paystackStatus !== 'success') {
+    return {
+      ok: false,
+      status: 402,
+      code: 'PAYMENT_NOT_COMPLETE',
+      message: `Payment status is "${paystackStatus || 'pending'}". Complete payment on Paystack first.`,
+    };
+  }
+
+  if (currency !== 'GHS' || !Number.isFinite(paidPesewas) || paidPesewas < expectedPesewas) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'PAYMENT_MISMATCH',
+      message: `Verified amount (${currency} ${(paidPesewas / 100).toFixed(2)}) is below the required GHS ${order.retailPrice.toFixed(2)}.`,
+    };
+  }
+
+  const paidGhs = Number((paidPesewas / 100).toFixed(2));
+  order.paidAmount = paidGhs;
+
+  if (!getApiKey()) {
+    order.status = 'failed';
+    order.errorMessage = 'Payment verified, but DATAMART_API_KEY is missing on the server.';
+    return {
+      ok: false,
+      status: 503,
+      code: 'MISSING_API_KEY',
+      message: 'Payment verified, but DATAMART_API_KEY is not configured yet. Add it in Secrets to deliver automatically.',
+      data: buildOrderSummary(order),
+    };
+  }
+
+  // Acquire lock synchronously before the DataMart await
+  order.status = 'fulfilling';
+  order.errorMessage = undefined;
+
+  // 2. Call DataMart purchase using gateway: 'wallet'.
+  //    DataMart automatically deducts ONLY its wholesale price (e.g. GHS 3.99),
+  //    leaving the customer's retail markup inside your Paystack account.
+  const purchasePayload = {
+    phoneNumber: order.phoneNumber,
+    network: order.apiNetwork,
+    capacity: String(order.capacity),
+    gateway: 'wallet',
+  };
+
+  let dmResult = await callDatamart(DATAMART_PURCHASE_URL, 'POST', purchasePayload, {
+    'X-Idempotency-Key': order.datamartIdempotencyKey,
+  });
+
+  if (dmResult.status === 404) {
+    dmResult = await callDatamart('/purchase', 'POST', purchasePayload, {
+      'X-Idempotency-Key': order.datamartIdempotencyKey,
+    });
+  }
+
+  const dmData =
+    dmResult.data.data && typeof dmResult.data.data === 'object'
+      ? (dmResult.data.data as Record<string, unknown>)
+      : null;
+
+  // Update independent availability state for this order's network only
+  recordNetworkPurchaseOutcome(order.displayNetwork, dmResult.status, dmResult.data);
+
+  if (dmResult.status >= 200 && dmResult.status < 300 && dmResult.data.status === 'success' && dmData) {
+    const actualWholesale = Number.isFinite(Number(dmData.price))
+      ? Number(Number(dmData.price).toFixed(2))
+      : order.expectedWholesalePrice;
+    order.status = 'fulfilled';
+    order.actualWholesaleCharged = actualWholesale;
+    order.profit = Number((paidGhs - actualWholesale).toFixed(2));
+    order.datamartOrderRef = String(dmData.orderReference ?? '');
+    order.purchaseId = String(dmData.purchaseId ?? '');
+    order.orderStatus = String(dmData.orderStatus ?? 'processing');
+    order.balanceAfter = Number.isFinite(Number(dmData.balanceAfter))
+      ? Number(Number(dmData.balanceAfter).toFixed(2))
+      : undefined;
+    order.fulfilledAt = new Date().toISOString();
+
+    return {
+      ok: true,
+      status: 200,
+      alreadyFulfilled: false,
+      data: buildOrderSummary(order),
+    };
+  }
+
+  // Keep order retryable with the SAME datamartIdempotencyKey
+  order.status = 'failed';
+  order.errorMessage =
+    typeof dmResult.data.message === 'string' && dmResult.data.message
+      ? dmResult.data.message
+      : 'DataMart delivery failed after payment verification. Retry safely once wallet is funded.';
+
+  return {
+    ok: false,
+    status: dmResult.status >= 400 ? dmResult.status : 502,
+    code: typeof dmResult.data.code === 'string' ? dmResult.data.code : 'FULFILLMENT_FAILED',
+    message: `Payment of GHS ${paidGhs.toFixed(2)} verified (Ref: ${reference}), but delivery could not complete yet: ${order.errorMessage}`,
+    data: buildOrderSummary(order),
+  };
+}
+
+// GET /api/customer-orders/pricing — public server-enforced retail prices (never leaks wholesale)
+app.get('/api/customer-orders/pricing', async (_req, res) => {
+  const wholesaleMap = await getWholesalePricesMap();
+  const markupPercent = getRetailMarkupPercent();
+  const overrides = getRetailPriceOverrides();
+  const retailPrices: Record<string, number> = {};
+
+  for (const [key, wholesale] of wholesaleMap.entries()) {
+    retailPrices[key] = computeRetailFromWholesale(key, wholesale, markupPercent, overrides);
+  }
+  for (const [key, overridePrice] of overrides.entries()) {
+    if (!(key in retailPrices)) {
+      retailPrices[key] = overridePrice;
+    }
+  }
+
+  res.json({
+    status: 'success',
+    data: {
+      markupPercent,
+      hasCustomOverrides: overrides.size > 0,
+      prices: retailPrices,
+    },
+  });
+});
+
+// POST /api/customer-orders/initialize — start Paystack checkout for a data bundle at server retail price
+app.post('/api/customer-orders/initialize', async (req, res) => {
+  const mappedNetwork = NETWORK_CODE_MAP[String(req.body?.network ?? '').trim()];
+  const displayNetwork = mappedNetwork ? toDisplayNetwork(mappedNetwork) : null;
+  if (!mappedNetwork || !displayNetwork) {
+    res.status(400).json({
+      status: 'error',
+      code: 'INVALID_NETWORK',
+      message: 'Unsupported network. Choose MTN, ATigo, or Telecel.',
+    });
+    return;
+  }
+
+  // Enforce server-side blocking only for networks with confirmed maintenance
+  const maintenanceBlock = getNetworkMaintenanceBlockResponse(displayNetwork);
+  if (maintenanceBlock) {
+    res.status(503).json(maintenanceBlock);
+    return;
+  }
+
+  const normalizedPhone = normalizeGhPhone(req.body?.phoneNumber);
+  if (!/^0\d{9}$/.test(normalizedPhone)) {
+    res.status(400).json({
+      status: 'error',
+      code: 'INVALID_PHONE',
+      message: 'Enter a valid 10-digit Ghanaian phone number.',
+    });
+    return;
+  }
+
+  const prefix = normalizedPhone.slice(0, 3);
+  if (!NETWORK_PREFIXES[displayNetwork].includes(prefix)) {
+    res.status(400).json({
+      status: 'error',
+      code: 'NETWORK_MISMATCH',
+      message: `Invalid ${displayNetwork} prefix (${prefix}). Use: ${NETWORK_PREFIXES[displayNetwork].join(', ')}.`,
+    });
+    return;
+  }
+
+  const capacityNum = Number(req.body?.capacity);
+  if (!Number.isFinite(capacityNum) || capacityNum <= 0 || capacityNum > 500) {
+    res.status(400).json({
+      status: 'error',
+      code: 'INVALID_CAPACITY',
+      message: 'Select a valid data bundle size.',
+    });
+    return;
+  }
+
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    res.status(400).json({
+      status: 'error',
+      code: 'INVALID_EMAIL',
+      message: 'Enter a valid email address for your payment receipt.',
+    });
+    return;
+  }
+
+  const wholesaleMap = await getWholesalePricesMap();
+  const priceKey = `${displayNetwork === 'ATigo' ? 'ATIGO' : displayNetwork.toUpperCase()}:${capacityNum}`;
+  const wholesalePrice = wholesaleMap.get(priceKey);
+  if (wholesalePrice === undefined || !Number.isFinite(wholesalePrice) || wholesalePrice <= 0) {
+    res.status(400).json({
+      status: 'error',
+      code: 'BUNDLE_NOT_FOUND',
+      message: `That ${displayNetwork} ${capacityNum}GB bundle is not currently available.`,
+    });
+    return;
+  }
+
+  const markupPercent = getRetailMarkupPercent();
+  const overrides = getRetailPriceOverrides();
+  // Server-authoritative retail price — never trusts any price sent by the browser
+  const retailPrice = computeRetailFromWholesale(priceKey, wholesalePrice, markupPercent, overrides);
+  const includeFee = Boolean(req.body?.includeFee);
+  const feeAmount = includeFee ? Number((retailPrice * 0.03).toFixed(2)) : 0;
+  const chargeAmount = Number((retailPrice + feeAmount).toFixed(2));
+  const channel: 'mobile_money' | 'card' = req.body?.channel === 'card' ? 'card' : 'mobile_money';
+  const reference = `DM-ORD-${Date.now()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  const datamartIdempotencyKey = crypto.randomUUID();
+  const callbackUrl = getSafeCallbackUrl(req);
+
+  const paystackPayload: Record<string, unknown> = {
+    email,
+    amount: Math.round(chargeAmount * 100), // pesewas
+    currency: 'GHS',
+    reference,
+    channels: channel === 'card' ? ['card'] : ['mobile_money', 'card'],
+    metadata: {
+      order_type: 'customer_data_order',
+      network: displayNetwork,
+      capacity_gb: capacityNum,
+      phone_number: normalizedPhone,
+      bundle_price: retailPrice,
+      fee_amount: feeAmount,
+    },
+    ...(callbackUrl ? { callback_url: callbackUrl } : {}),
+  };
+
+  const result = await callPaystack('/transaction/initialize', 'POST', paystackPayload);
+  const paystackData =
+    result.data.data && typeof result.data.data === 'object'
+      ? (result.data.data as Record<string, unknown>)
+      : null;
+
+  if (result.status >= 200 && result.status < 300 && result.data.status === true && paystackData) {
+    const finalRef = String(paystackData.reference ?? reference);
+    pendingCustomerOrders.set(finalRef, {
+      reference: finalRef,
+      apiNetwork: mappedNetwork,
+      displayNetwork,
+      capacity: capacityNum,
+      phoneNumber: normalizedPhone,
+      email,
+      channel,
+      retailPrice: chargeAmount,
+      expectedWholesalePrice: wholesalePrice,
+      datamartIdempotencyKey,
+      status: 'awaiting_payment',
+      createdAt: new Date().toISOString(),
+    });
+    pruneCustomerOrders();
+
+    res.json({
+      status: 'success',
+      data: {
+        authorizationUrl: String(paystackData.authorization_url ?? ''),
+        accessCode: String(paystackData.access_code ?? ''),
+        reference: finalRef,
+        amount: chargeAmount,
+        bundlePrice: retailPrice,
+        feeAmount,
+        currency: 'GHS',
+        network: displayNetwork,
+        capacity: capacityNum,
+        phoneNumber: normalizedPhone,
+        mode: getPaystackMode(),
+      },
+    });
+    return;
+  }
+
+  res.status(result.status >= 400 ? result.status : 400).json({
+    status: 'error',
+    code: typeof result.data.code === 'string' ? result.data.code : 'PAYSTACK_INIT_FAILED',
+    message:
+      typeof result.data.message === 'string' && result.data.message
+        ? result.data.message
+        : 'Could not start Paystack checkout.',
+  });
+});
+
+// POST /api/customer-orders/fulfill — verify Paystack payment and fulfill wholesale on DataMart
+app.post('/api/customer-orders/fulfill', async (req, res) => {
+  const reference = String(req.body?.reference ?? '').trim();
+  if (!reference || !/^[A-Za-z0-9._-]{4,100}$/.test(reference)) {
+    res.status(400).json({
+      status: 'error',
+      code: 'INVALID_REFERENCE',
+      message: 'Provide a valid payment reference.',
+    });
+    return;
+  }
+
+  const outcome = await fulfillCustomerOrder(reference);
+  if (outcome.ok) {
+    res.json({
+      status: 'success',
+      alreadyFulfilled: Boolean(outcome.alreadyFulfilled),
+      data: outcome.data,
+    });
+    return;
+  }
+
+  res.status(outcome.status).json({
+    status: 'error',
+    code: outcome.code,
+    message: outcome.message,
+    ...(outcome.data ? { data: outcome.data } : {}),
+  });
+});
+
+// GET /api/customer-orders/:reference — inspect status of a customer order without purchasing
+app.get('/api/customer-orders/:reference', (req, res) => {
+  const reference = String(req.params.reference ?? '').trim();
+  const order = pendingCustomerOrders.get(reference);
+  if (!order) {
+    res.status(404).json({
+      status: 'error',
+      code: 'ORDER_NOT_FOUND',
+      message: 'Order not found.',
+    });
+    return;
+  }
+  res.json({
+    status: 'success',
+    data: buildOrderSummary(order),
+  });
+});
+
+// GET /api/services/availability — independent availability snapshot for MTN, Telecel, and AT
+app.get('/api/services/availability', (_req, res) => {
+  res.json({
+    status: 'success',
+    data: getServiceAvailabilitySnapshot(),
+  });
+});
+
+// POST /api/services/availability/refresh — trigger an independent on-demand check (cooldown guarded)
+app.post('/api/services/availability/refresh', async (_req, res) => {
+  const now = Date.now();
+  if (now - lastManualRefreshAt >= SERVICE_REFRESH_COOLDOWN_MS) {
+    lastManualRefreshAt = now;
+    await checkAllNetworksAvailability();
+  }
+  res.json({
+    status: 'success',
+    data: getServiceAvailabilitySnapshot(),
+  });
+});
+
+// Simple API config status check (never exposes keys or secrets)
+app.get('/api/status', (_req, res) => {
+  res.json({
+    configured: getApiKey() !== null,
+    withdrawalConfigured: getApiKey() !== null && getSigningSecret() !== null,
+    webhookConfigured: getWebhookSecret() !== null,
+    paystackConfigured: getPaystackSecretKey() !== null,
+    paystackMode: getPaystackMode(),
+    retailMarkupPercent: getRetailMarkupPercent(),
+  });
+});
+
+async function startServer() {
+  const isProd = process.env.NODE_ENV === 'production';
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Datamart GH server listening on http://localhost:${PORT}`);
+    // Run initial independent network probe without delaying server startup
+    const startupTimer = setTimeout(() => {
+      void checkAllNetworksAvailability();
+    }, 1_500);
+    startupTimer.unref?.();
+
+    const monitorInterval = setInterval(() => {
+      void checkAllNetworksAvailability();
+    }, SERVICE_POLL_INTERVAL_MS);
+    monitorInterval.unref?.();
+  });
+}
+
+startServer();

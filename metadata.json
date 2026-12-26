@@ -1,0 +1,6 @@
+{
+  "name": "Datamart GH",
+  "description": "DataMart Ghana reseller dashboard for MTN, AirtelTigo, Telecel data bundles, result checkers, bulk orders, wallet deposits, and agent stores.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

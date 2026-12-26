@@ -1,0 +1,1616 @@
+import { useState, useEffect, useMemo, useRef } from 'react';
+import { ArrowLeft } from 'lucide-react';
+import type { User } from 'firebase/auth';
+import {
+  AccentTheme,
+  ActiveView,
+  AppState,
+  BundlePlan,
+  NetworkId,
+  OrderRecord,
+  ServiceAvailabilitySnapshot,
+  TransactionRecord,
+  UserProfile,
+} from './types';
+import { BUNDLE_PLANS, INITIAL_NOTIFICATIONS } from './data/catalog';
+import {
+  getApiConfigStatus,
+  purchaseDataBundle,
+  OrderStatusData,
+  CancelOrderData,
+  mapOrderStatusLabel,
+  fetchDataPackages,
+  mapDataPackagesToPlans,
+  fetchWalletBalance,
+  fetchCheckerProducts,
+  purchaseCheckerCard,
+  purchaseCheckerBulk,
+  CheckerProduct,
+  CheckerCard,
+  WithdrawalRecord,
+  verifyPaystackPayment,
+  fetchRetailPricing,
+  fulfillCustomerOrder,
+  CustomerOrderSummary,
+  fetchServiceAvailability,
+  refreshServiceAvailability,
+  fetchPurchaseHistory,
+  PurchaseHistoryItem,
+} from './lib/datamartApi';
+import {
+  loadCloudOrders,
+  loadCloudTransactions,
+  loadCloudUserSettings,
+  saveCloudOrder,
+  saveCloudTransaction,
+  saveCloudUserSettings,
+  signInWithGoogleAccount,
+  signOutFirebaseAccount,
+  subscribeFirebaseAuth,
+  testFirestoreConnection,
+} from './lib/firebaseSync';
+import { Header } from './components/Header';
+import { HeroBanner } from './components/HeroBanner';
+import { NetworkOrderGrid } from './components/NetworkOrderGrid';
+import { StatsBanner } from './components/StatsBanner';
+import { RecentOrdersCard } from './components/RecentOrdersCard';
+import { QuickActionsCard, QuickActionId } from './components/QuickActionsCard';
+import { MtnBundlesView } from './components/MtnBundlesView';
+import { AtigoBundlesView } from './components/AtigoBundlesView';
+import { TelecelBundlesView } from './components/TelecelBundlesView';
+import { Footer } from './components/Footer';
+import { OrderModal } from './components/OrderModal';
+import { DepositView } from './components/DepositView';
+import { CustomerTransactionsView } from './components/CustomerTransactionsView';
+import { BulkUnderDevelopment } from './components/BulkUnderDevelopment';
+import { ServiceAvailabilityPanel } from './components/ServiceAvailabilityPanel';
+import { PurchaseHistoryView } from './components/PurchaseHistoryView';
+import {
+  ProfileModal,
+  HelpModal,
+  WhatsAppPopover,
+  LiveChatPanel,
+} from './components/SupportModals';
+import {
+  SecurityModal,
+  InfoDocModal,
+} from './components/ActionModals';
+
+const STORAGE_KEY = 'datamart_gh_state_v1';
+
+const DEFAULT_STATE: AppState = {
+  balance: 0,
+  orders: [],
+  transactions: [],
+  profile: {
+    name: 'Benedict Bentum',
+    email: 'bentumbenedict1@gmail.com',
+    phone: '',
+    greetingStyle: 'twi',
+  },
+  theme: 'gold',
+  store: {
+    storeName: 'Benedict Data Hub',
+    slug: 'benedict-data-hub',
+    markupPercent: 12,
+    whatsapp: '0240000000',
+    announcement: 'Fast, reliable MTN, ATigo & Telecel bundles 24/7!',
+    isPublished: true,
+  },
+  notifications: INITIAL_NOTIFICATIONS,
+};
+
+function loadInitialState(): AppState {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return DEFAULT_STATE;
+    const parsed = JSON.parse(raw) as Partial<AppState>;
+    return {
+      ...DEFAULT_STATE,
+      ...parsed,
+      profile: { ...DEFAULT_STATE.profile, ...(parsed.profile ?? {}) },
+      store: { ...DEFAULT_STATE.store, ...(parsed.store ?? {}) },
+      orders: Array.isArray(parsed.orders) ? parsed.orders : [],
+      transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
+      notifications:
+        Array.isArray(parsed.notifications) && parsed.notifications.length > 0
+          ? parsed.notifications
+          : INITIAL_NOTIFICATIONS,
+    };
+  } catch {
+    return DEFAULT_STATE;
+  }
+}
+
+function generateId(prefix: string): string {
+  return `${prefix}-${Math.random().toString(36).slice(2, 7).toUpperCase()}${Date.now()
+    .toString()
+    .slice(-3)}`;
+}
+
+function generateCheckerPin(): string {
+  const s = () => Math.floor(1000 + Math.random() * 9000);
+  return `SN:${s()}${s()} · PIN:${s()}${s()}${s()}`;
+}
+
+function mapApiNetworkToNetworkId(raw?: string): NetworkId {
+  const upper = String(raw || '').toUpperCase();
+  if (upper === 'TELECEL') return 'Telecel';
+  if (upper === 'AT_PREMIUM' || upper === 'ATIGO' || upper === 'AT') return 'ATigo';
+  if (upper.includes('CHECK') || upper.includes('WAEC') || upper.includes('BECE')) return 'Checkers';
+  return 'MTN';
+}
+
+function mapHistoryItemToOrderRecord(raw: PurchaseHistoryItem): OrderRecord | null {
+  const resolvedRef = String(
+    raw.orderReference || raw.reference || raw.geonetReference || raw.originalReference || ''
+  ).trim();
+  const id = String(resolvedRef || raw._id || raw.id || '').trim();
+  if (!id) return null;
+  const network = mapApiNetworkToNetworkId(raw.network);
+  const gb = Number(raw.capacity ?? 0);
+  const amount = Number(raw.price ?? raw.amount ?? 0);
+  const createdAt = raw.createdAt || new Date().toISOString();
+  const updatedAt = raw.deliveredAt || raw.completedAt || raw.updatedAt || createdAt;
+  return {
+    id,
+    network,
+    planLabel: network === 'Checkers' ? `${raw.network || 'Checker'}` : `${gb}GB`,
+    recipient: String(raw.phoneNumber || raw.recipient || '—').trim(),
+    gb: Number.isFinite(gb) ? gb : 0,
+    amount: Number.isFinite(amount) ? amount : 0,
+    status: mapOrderStatusLabel(String(raw.orderStatus ?? raw.status ?? 'pending')),
+    createdAt,
+    updatedAt,
+    processingMethod: raw.processingMethod,
+    source: network === 'Checkers' ? 'Checker' : 'Single',
+    orderReference: resolvedRef || id,
+    purchaseId: raw._id || raw.id,
+    transactionReference: raw.transactionReference,
+  };
+}
+
+export default function App() {
+  const [state, setState] = useState<AppState>(loadInitialState);
+  const [activeView, setActiveView] = useState<ActiveView>('dashboard');
+  const [selectedNetwork, setSelectedNetwork] = useState<NetworkId | null>(null);
+  const openDepositPage = () => {
+    setWhatsAppOpen(false);
+    setChatOpen(false);
+    setSelectedNetwork(null);
+    setActiveView('deposit');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [whatsAppOpen, setWhatsAppOpen] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
+
+  // Quick Action & Footer modals
+  const [securityOpen, setSecurityOpen] = useState(false);
+  const [infoDoc, setInfoDoc] = useState<'refer' | 'blog' | 'terms' | 'privacy' | null>(null);
+  const [apiConfigured, setApiConfigured] = useState(false);
+  const [withdrawalConfigured, setWithdrawalConfigured] = useState(false);
+  const [webhookConfigured, setWebhookConfigured] = useState(false);
+  const [paystackConfigured, setPaystackConfigured] = useState(false);
+  const [paystackMode, setPaystackMode] = useState<'test' | 'live' | null>(null);
+  const [datamartUserId, setDatamartUserId] = useState('');
+  const [liveAccountOrders, setLiveAccountOrders] = useState<OrderRecord[]>([]);
+  const [livePlans, setLivePlans] = useState<BundlePlan[]>(BUNDLE_PLANS);
+  const [retailPriceMap, setRetailPriceMap] = useState<Record<string, number>>({});
+  const [checkerProducts, setCheckerProducts] = useState<CheckerProduct[]>([]);
+  const [customerNotice, setCustomerNotice] = useState<{
+    kind: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [serviceAvailability, setServiceAvailability] =
+    useState<ServiceAvailabilitySnapshot | null>(null);
+  const paystackCallbackCheckedRef = useRef(false);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [firebaseAuthBusy, setFirebaseAuthBusy] = useState(false);
+  const [firebaseSyncError, setFirebaseSyncError] = useState<string | null>(null);
+  const firebaseUidRef = useRef<string | null>(null);
+
+  const extractFirebaseErrorMessage = (err: unknown, fallback: string): string => {
+    if (err instanceof Error) {
+      try {
+        const parsed = JSON.parse(err.message) as { error?: string };
+        if (parsed?.error) return parsed.error;
+      } catch {
+        // Plain Error message
+      }
+      return err.message || fallback;
+    }
+    return fallback;
+  };
+
+  const syncSettingsToCloud = async (profile: UserProfile, theme: AccentTheme) => {
+    const uid = firebaseUidRef.current;
+    if (!uid) return;
+    try {
+      await saveCloudUserSettings(uid, profile, theme);
+      setFirebaseSyncError(null);
+    } catch (err) {
+      setFirebaseSyncError(
+        extractFirebaseErrorMessage(err, 'Could not save settings to Firebase.')
+      );
+    }
+  };
+
+  const syncOrderToCloud = async (order: OrderRecord) => {
+    const uid = firebaseUidRef.current;
+    if (!uid) return;
+    try {
+      await saveCloudOrder(uid, order);
+      setFirebaseSyncError(null);
+    } catch (err) {
+      setFirebaseSyncError(
+        extractFirebaseErrorMessage(err, 'Could not sync order to Firebase.')
+      );
+    }
+  };
+
+  const syncTxToCloud = async (tx: TransactionRecord) => {
+    const uid = firebaseUidRef.current;
+    if (!uid) return;
+    try {
+      await saveCloudTransaction(uid, tx);
+      setFirebaseSyncError(null);
+    } catch (err) {
+      setFirebaseSyncError(
+        extractFirebaseErrorMessage(err, 'Could not sync transaction to Firebase.')
+      );
+    }
+  };
+
+  const handleFirebaseSignIn = async () => {
+    setFirebaseAuthBusy(true);
+    setFirebaseSyncError(null);
+    try {
+      await signInWithGoogleAccount();
+    } catch (err) {
+      setFirebaseSyncError(
+        extractFirebaseErrorMessage(err, 'Google sign-in failed. Please try again.')
+      );
+    } finally {
+      setFirebaseAuthBusy(false);
+    }
+  };
+
+  const handleFirebaseSignOut = async () => {
+    setFirebaseAuthBusy(true);
+    setFirebaseSyncError(null);
+    try {
+      await signOutFirebaseAccount();
+    } catch (err) {
+      setFirebaseSyncError(
+        extractFirebaseErrorMessage(err, 'Sign-out failed. Please try again.')
+      );
+    } finally {
+      setFirebaseAuthBusy(false);
+    }
+  };
+
+  const loadServiceAvailability = async () => {
+    const res = await fetchServiceAvailability();
+    if (res.ok && res.data) {
+      setServiceAvailability(res.data);
+    }
+  };
+
+  const handleRefreshServiceAvailability = async () => {
+    const res = await refreshServiceAvailability();
+    if (res.ok && res.data) {
+      setServiceAvailability(res.data);
+    }
+  };
+
+  const loadLiveAccountOrders = async (userId: string) => {
+    const uid = userId.trim();
+    if (!uid) return;
+    try {
+      const histRes = await fetchPurchaseHistory(uid, 1, 50);
+      if (histRes.ok && histRes.payload.data) {
+        const d = histRes.payload.data;
+        const items = Array.isArray(d)
+          ? d
+          : d.purchases ?? d.history ?? d.orders ?? [];
+        const mapped = items
+          .map(mapHistoryItemToOrderRecord)
+          .filter((item): item is OrderRecord => item !== null);
+        setLiveAccountOrders(mapped);
+      }
+    } catch {
+      // Keep previously loaded live orders on temporary connection errors
+    }
+  };
+
+  const refreshLiveAccountData = async () => {
+    const [balRes, pkgRes, chkRes, pricingRes] = await Promise.all([
+      fetchWalletBalance().catch(() => null),
+      fetchDataPackages().catch(() => null),
+      fetchCheckerProducts().catch(() => null),
+      fetchRetailPricing().catch(() => null),
+    ]);
+
+    if (pricingRes?.ok && pricingRes.data?.prices) {
+      setRetailPriceMap(pricingRes.data.prices);
+    }
+
+    let resolvedUserId = datamartUserId;
+    if (balRes?.ok && balRes.payload.data) {
+      if (balRes.payload.data.user?.id) {
+        resolvedUserId = String(balRes.payload.data.user.id);
+        setDatamartUserId(resolvedUserId);
+      }
+      if (Number.isFinite(Number(balRes.payload.data.balance))) {
+        const liveBalance = Number(balRes.payload.data.balance);
+        setState((prev) => ({
+          ...prev,
+          balance: liveBalance,
+        }));
+      }
+    }
+
+    if (resolvedUserId) {
+      void loadLiveAccountOrders(resolvedUserId);
+    }
+
+    let nextDataPlans: BundlePlan[] | null = null;
+    if (pkgRes?.ok && pkgRes.payload.data) {
+      const mapped = mapDataPackagesToPlans(pkgRes.payload.data);
+      if (mapped.length > 0) {
+        const coveredNetworks = new Set(mapped.map((p) => p.network));
+        const keptDataFallback = BUNDLE_PLANS.filter(
+          (p) => p.network !== 'Checkers' && !coveredNetworks.has(p.network as 'MTN' | 'ATigo' | 'Telecel')
+        );
+        nextDataPlans = [...mapped, ...keptDataFallback];
+      }
+    }
+
+    let nextCheckerPlans: BundlePlan[] | null = null;
+    if (chkRes?.ok && Array.isArray(chkRes.payload.data) && chkRes.payload.data.length > 0) {
+      setCheckerProducts(chkRes.payload.data);
+      nextCheckerPlans = chkRes.payload.data.map((prod) => ({
+        id: `chk-${String(prod.name).toLowerCase()}`,
+        network: 'Checkers' as const,
+        label: `${prod.name} Checker`,
+        gb: 0,
+        price: Number(prod.price),
+        validity: prod.inStock ? `${prod.stockCount} in stock` : 'Out of stock',
+        subtitle: prod.description || `${prod.name} result checker card`,
+        tag: prod.inStock ? undefined : 'Out of stock',
+      }));
+    }
+
+    if (nextDataPlans || nextCheckerPlans) {
+      setLivePlans((prev) => {
+        const dataPart = nextDataPlans ?? prev.filter((p) => p.network !== 'Checkers');
+        const checkerPart = nextCheckerPlans ?? prev.filter((p) => p.network === 'Checkers');
+        return [...dataPart, ...checkerPart];
+      });
+    }
+  };
+
+  useEffect(() => {
+    fetchRetailPricing().then((pricingRes) => {
+      if (pricingRes.ok && pricingRes.data?.prices) {
+        setRetailPriceMap(pricingRes.data.prices);
+      }
+    });
+
+    getApiConfigStatus().then((status) => {
+      setApiConfigured(status.configured);
+      setWithdrawalConfigured(status.withdrawalConfigured);
+      setWebhookConfigured(status.webhookConfigured);
+      setPaystackConfigured(status.paystackConfigured);
+      setPaystackMode(status.paystackMode);
+      if (status.configured) {
+        refreshLiveAccountData();
+      }
+
+      if (status.paystackConfigured && !paystackCallbackCheckedRef.current) {
+        const params = new URLSearchParams(window.location.search);
+        const callbackRef = (params.get('reference') || params.get('trxref') || '').trim();
+        const isWalletDeposit = /^DM-PS-[A-Za-z0-9-]+$/.test(callbackRef);
+        const isCustomerOrder = /^DM-ORD-[A-Za-z0-9-]+$/.test(callbackRef);
+
+        if (isWalletDeposit || isCustomerOrder) {
+          paystackCallbackCheckedRef.current = true;
+          const cleanupUrl = () => {
+            params.delete('reference');
+            params.delete('trxref');
+            const remaining = params.toString();
+            const cleanUrl = `${window.location.pathname}${remaining ? `?${remaining}` : ''}${window.location.hash}`;
+            window.history.replaceState({}, '', cleanUrl);
+          };
+
+          if (isWalletDeposit) {
+            verifyPaystackPayment(callbackRef)
+              .then((res) => {
+                const d = res.payload.data;
+                if (res.ok && d?.paid && d.currency === 'GHS') {
+                  handleConfirmDeposit({
+                    amount: d.amount,
+                    method: `Paystack (${d.channel === 'card' ? 'Card' : 'MoMo'})`,
+                    phone: d.customerEmail || 'Paystack Checkout',
+                    reference: d.reference,
+                  });
+                }
+              })
+              .catch(() => {
+                // Silent; user can re-verify inside the Deposit modal
+              })
+              .finally(cleanupUrl);
+          } else {
+            fulfillCustomerOrder(callbackRef)
+              .then((res) => {
+                if (res.ok && res.payload.data) {
+                  handleCustomerOrderFulfilled(res.payload.data);
+                  setCustomerNotice({
+                    kind: 'success',
+                    text: `Payment confirmed! ${res.payload.data.capacity}GB ${res.payload.data.network} queued for ${res.payload.data.phoneNumber}.`,
+                  });
+                } else if (res.payload.message) {
+                  setCustomerNotice({ kind: 'error', text: res.payload.message });
+                }
+              })
+              .catch(() => {
+                setCustomerNotice({
+                  kind: 'error',
+                  text: `Could not verify order ${callbackRef} automatically. Check Orders or retry.`,
+                });
+              })
+              .finally(cleanupUrl);
+          }
+        }
+      }
+    });
+
+    void loadServiceAvailability();
+    const availabilityInterval = setInterval(() => {
+      if (!document.hidden) {
+        void loadServiceAvailability();
+      }
+    }, 30_000);
+
+    return () => clearInterval(availabilityInterval);
+  }, []);
+
+  useEffect(() => {
+    if (!apiConfigured || !datamartUserId) return;
+    void loadLiveAccountOrders(datamartUserId);
+    const ordersInterval = setInterval(() => {
+      if (!document.hidden) {
+        void loadLiveAccountOrders(datamartUserId);
+      }
+    }, 30_000);
+    return () => clearInterval(ordersInterval);
+  }, [apiConfigured, datamartUserId]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [state]);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', state.theme);
+  }, [state.theme]);
+
+  useEffect(() => {
+    void testFirestoreConnection();
+    const unsubscribe = subscribeFirebaseAuth((user) => {
+      firebaseUidRef.current = user?.uid ?? null;
+      setFirebaseUser(user);
+      setAuthReady(true);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!authReady || !firebaseUser) return;
+    let cancelled = false;
+    const uid = firebaseUser.uid;
+
+    const loadCloudData = async () => {
+      try {
+        const [cloudSettings, cloudOrders, cloudTransactions] = await Promise.all([
+          loadCloudUserSettings(uid),
+          loadCloudOrders(uid),
+          loadCloudTransactions(uid),
+        ]);
+        if (cancelled) return;
+
+        setFirebaseSyncError(null);
+        setState((prev) => {
+          const orderMap = new Map<string, OrderRecord>();
+          for (const localOrder of prev.orders) {
+            const key = (localOrder.orderReference || localOrder.id).toLowerCase();
+            orderMap.set(key, localOrder);
+          }
+          for (const cloudOrder of cloudOrders) {
+            const key = (cloudOrder.orderReference || cloudOrder.id).toLowerCase();
+            if (!orderMap.has(key)) {
+              orderMap.set(key, cloudOrder);
+            } else {
+              const existing = orderMap.get(key)!;
+              orderMap.set(key, {
+                ...cloudOrder,
+                ...existing,
+                status: cloudOrder.updatedAt && (!existing.updatedAt || cloudOrder.updatedAt > existing.updatedAt)
+                  ? cloudOrder.status
+                  : existing.status,
+              });
+            }
+          }
+          const mergedOrders = Array.from(orderMap.values()).sort(
+            (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+          );
+
+          const txMap = new Map<string, TransactionRecord>();
+          for (const localTx of prev.transactions) {
+            const key = (localTx.reference || localTx.id).toLowerCase();
+            txMap.set(key, localTx);
+          }
+          for (const cloudTx of cloudTransactions) {
+            const key = (cloudTx.reference || cloudTx.id).toLowerCase();
+            if (!txMap.has(key)) {
+              txMap.set(key, cloudTx);
+            }
+          }
+          const mergedTransactions = Array.from(txMap.values()).sort(
+            (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+          );
+
+          return {
+            ...prev,
+            theme: cloudSettings?.theme ?? prev.theme,
+            profile: cloudSettings
+              ? {
+                  name: cloudSettings.name || prev.profile.name,
+                  email: cloudSettings.email || prev.profile.email,
+                  phone: cloudSettings.phone || prev.profile.phone,
+                  greetingStyle: cloudSettings.greetingStyle ?? prev.profile.greetingStyle,
+                }
+              : {
+                  ...prev.profile,
+                  name: firebaseUser.displayName || prev.profile.name,
+                  email: firebaseUser.email || prev.profile.email,
+                },
+            orders: mergedOrders,
+            transactions: mergedTransactions,
+          };
+        });
+      } catch (err) {
+        if (!cancelled) {
+          setFirebaseSyncError(
+            extractFirebaseErrorMessage(
+              err,
+              'Connected to Firebase Auth, but Firestore rules rejected read access.'
+            )
+          );
+        }
+      }
+    };
+
+    void loadCloudData();
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, firebaseUser]);
+
+  const customerDisplayPlans = useMemo(() => {
+    if (Object.keys(retailPriceMap).length === 0) return livePlans;
+    return livePlans.map((plan) => {
+      if (plan.network === 'Checkers') return plan;
+      const prefix = plan.network === 'ATigo' ? 'ATIGO' : plan.network.toUpperCase();
+      const retail = retailPriceMap[`${prefix}:${plan.gb}`];
+      if (typeof retail === 'number' && Number.isFinite(retail) && retail > 0) {
+        return { ...plan, price: retail };
+      }
+      return plan;
+    });
+  }, [livePlans, retailPriceMap]);
+
+  const handleCustomerOrderFulfilled = (summary: CustomerOrderSummary) => {
+    const orderRecord: OrderRecord = {
+      id: summary.orderReference || summary.purchaseId || generateId('ORD'),
+      network: summary.network,
+      planLabel: `${summary.capacity}GB`,
+      recipient: summary.phoneNumber,
+      gb: summary.capacity,
+      amount: summary.paidAmount,
+      status: mapOrderStatusLabel(summary.orderStatus),
+      createdAt: summary.fulfilledAt || summary.createdAt || new Date().toISOString(),
+      source: 'Single',
+      orderReference: summary.orderReference,
+      purchaseId: summary.purchaseId,
+      paystackReference: summary.reference,
+      wholesaleCost: summary.wholesaleCost,
+      profit: summary.profit,
+    };
+
+    setState((prev) => {
+      const nextBalance =
+        typeof summary.balanceAfter === 'number' && Number.isFinite(summary.balanceAfter)
+          ? Number(summary.balanceAfter.toFixed(2))
+          : prev.balance;
+
+      if (prev.orders.some((o) => o.paystackReference === summary.reference)) {
+        return { ...prev, balance: nextBalance };
+      }
+
+      const wholesaleNote =
+        typeof summary.wholesaleCost === 'number'
+          ? ` (wholesale ₵${summary.wholesaleCost.toFixed(2)}${
+              typeof summary.profit === 'number' ? ` · profit ₵${summary.profit.toFixed(2)}` : ''
+            })`
+          : '';
+
+      return {
+        ...prev,
+        balance: nextBalance,
+        orders: [orderRecord, ...prev.orders],
+        notifications: [
+          {
+            id: generateId('N'),
+            title: 'Customer Order Fulfilled',
+            message: `${summary.network} ${summary.capacity}GB paid ₵${summary.paidAmount.toFixed(2)}${wholesaleNote}.`,
+            time: 'Just now',
+            read: false,
+          },
+          ...prev.notifications.slice(0, 9),
+        ],
+      };
+    });
+
+    void syncOrderToCloud(orderRecord);
+  };
+
+  const allAccountOrders = useMemo<OrderRecord[]>(() => {
+    const mergedMap = new Map<string, OrderRecord>();
+    const refToKey = new Map<string, string>();
+
+    const registerKeys = (order: OrderRecord, canonicalKey: string) => {
+      [order.orderReference, order.purchaseId, order.transactionReference, order.id]
+        .filter((v): v is string => Boolean(v && v.trim()))
+        .forEach((v) => refToKey.set(v.trim().toLowerCase(), canonicalKey));
+    };
+
+    const isFullPhone = (val: string) =>
+      /^\d{9,15}$/.test(val.replace(/\D/g, '')) && !val.includes('*');
+
+    for (const order of state.orders) {
+      const key = (order.orderReference || order.id).toLowerCase();
+      mergedMap.set(key, { ...order });
+      registerKeys(order, key);
+    }
+
+    for (const live of liveAccountOrders) {
+      const candidateKeys = [
+        live.orderReference,
+        live.purchaseId,
+        live.transactionReference,
+        live.id,
+      ]
+        .filter((v): v is string => Boolean(v && v.trim()))
+        .map((v) => v.trim().toLowerCase());
+
+      let existingKey: string | undefined;
+      for (const ck of candidateKeys) {
+        const hit = refToKey.get(ck);
+        if (hit) {
+          existingKey = hit;
+          break;
+        }
+      }
+
+      if (existingKey) {
+        const existing = mergedMap.get(existingKey)!;
+        const recipient = isFullPhone(existing.recipient)
+          ? existing.recipient
+          : isFullPhone(live.recipient)
+          ? live.recipient
+          : existing.recipient && existing.recipient !== '—'
+          ? existing.recipient
+          : live.recipient;
+        const merged: OrderRecord = {
+          ...existing,
+          recipient,
+          status: live.status,
+          updatedAt: live.updatedAt || existing.updatedAt,
+          orderReference: live.orderReference || existing.orderReference,
+          purchaseId: live.purchaseId || existing.purchaseId,
+          transactionReference: live.transactionReference || existing.transactionReference,
+          processingMethod: live.processingMethod || existing.processingMethod,
+        };
+        mergedMap.set(existingKey, merged);
+        registerKeys(merged, existingKey);
+      } else {
+        const key = (live.orderReference || live.id).toLowerCase();
+        mergedMap.set(key, live);
+        registerKeys(live, key);
+      }
+    }
+
+    return Array.from(mergedMap.values()).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+  }, [state.orders, liveAccountOrders]);
+
+  const todayStats = useMemo(() => {
+    const todayStr = new Date().toDateString();
+    const todaysOrders = allAccountOrders.filter(
+      (o) => new Date(o.createdAt).toDateString() === todayStr
+    );
+    const activeTodaysOrders = todaysOrders.filter(
+      (o) => o.status !== 'Cancelled' && o.status !== 'Failed' && o.status !== 'Refunded'
+    );
+    return {
+      ordersToday: todaysOrders.length,
+      gbSoldToday: activeTodaysOrders.reduce(
+        (sum, o) => sum + (Number.isFinite(o.gb) ? o.gb : 0),
+        0
+      ),
+      revenueToday: Number(
+        activeTodaysOrders
+          .reduce((sum, o) => sum + (Number.isFinite(o.amount) ? o.amount : 0), 0)
+          .toFixed(2)
+      ),
+    };
+  }, [allAccountOrders]);
+
+  const handleConfirmDeposit = ({
+    amount,
+    method,
+    phone,
+    reference,
+  }: {
+    amount: number;
+    method: string;
+    phone: string;
+    reference?: string;
+  }) => {
+    const txRef = reference?.trim() || generateId('DEP');
+    const nextBalance = Number((state.balance + amount).toFixed(2));
+    const tx: TransactionRecord = {
+      id: generateId('TX'),
+      type: 'deposit',
+      method,
+      description: `Wallet deposit (${phone})`,
+      amount,
+      balanceAfter: nextBalance,
+      createdAt: new Date().toISOString(),
+      reference: txRef,
+    };
+
+    setState((prev) => {
+      if (prev.transactions.some((t) => t.reference === txRef)) {
+        return prev;
+      }
+      const resolvedBalance = Number((prev.balance + amount).toFixed(2));
+      return {
+        ...prev,
+        balance: resolvedBalance,
+        transactions: [{ ...tx, balanceAfter: resolvedBalance }, ...prev.transactions],
+        notifications: [
+          {
+            id: generateId('N'),
+            title: 'Wallet Credited',
+            message: `GHS ${amount.toFixed(2)} added to your wallet via ${method}.`,
+            time: 'Just now',
+            read: false,
+          },
+          ...prev.notifications.slice(0, 9),
+        ],
+      };
+    });
+
+    void syncTxToCloud(tx);
+  };
+
+
+  const handleSubmitOrder = async ({
+    network,
+    plan,
+    recipient,
+    quantity,
+    idempotencyKey,
+    skipSms,
+    customRef,
+  }: {
+    network: NetworkId;
+    plan: BundlePlan;
+    recipient: string;
+    quantity: number;
+    idempotencyKey?: string;
+    skipSms?: boolean;
+    customRef?: string;
+  }): Promise<{
+    ok: boolean;
+    error?: string;
+    orderReference?: string;
+    chargedAmount?: number;
+    balanceAfter?: number;
+    cards?: CheckerCard[];
+  }> => {
+    // Live Result Checkers purchase (single or bulk 1-20) when DATAMART_API_KEY is configured
+    if (network === 'Checkers' && apiConfigured) {
+      const checkerType = plan.label.toUpperCase().includes('BECE') ? 'BECE' : 'WAEC';
+
+      if (quantity === 1) {
+        const res = await purchaseCheckerCard({
+          checkerType,
+          phoneNumber: recipient,
+          ...(customRef ? { ref: customRef } : {}),
+          skipSms: Boolean(skipSms),
+        });
+        if (!res.ok || !res.payload.data) {
+          return {
+            ok: false,
+            error: res.payload.message || 'Checker purchase failed. Nothing was charged if server returned an error.',
+          };
+        }
+        const card = res.payload.data;
+        const now = card.createdAt || new Date().toISOString();
+        const orderRecord: OrderRecord = {
+          id: card.reference || card.purchaseId || generateId('CHK'),
+          network: 'Checkers',
+          planLabel: `${card.checkerType} Checker`,
+          recipient,
+          gb: 0,
+          amount: Number(card.price ?? plan.price),
+          status: 'Completed',
+          createdAt: now,
+          source: 'Checker',
+          pinSerial: `SN:${card.serialNumber} · PIN:${card.pin}`,
+          orderReference: card.reference,
+          purchaseId: card.purchaseId,
+          transactionReference: card.transactionId,
+        };
+        const nextBalance = Number.isFinite(Number(card.balanceAfter))
+          ? Number(card.balanceAfter)
+          : state.balance;
+        const tx: TransactionRecord = {
+          id: generateId('TX'),
+          type: 'order',
+          method: 'DataMart Checkers',
+          description: `${card.checkerType} Checker → ${recipient}`,
+          amount: Number(card.price ?? plan.price),
+          balanceAfter: nextBalance,
+          createdAt: now,
+          reference: card.reference || card.transactionId || orderRecord.id,
+        };
+
+        // Persist BEFORE returning card to UI
+        setState((prev) => ({
+          ...prev,
+          balance: nextBalance,
+          orders: [orderRecord, ...prev.orders],
+          transactions: [tx, ...prev.transactions],
+        }));
+
+        void syncOrderToCloud(orderRecord);
+        void syncTxToCloud(tx);
+
+        return {
+          ok: true,
+          orderReference: card.reference,
+          chargedAmount: Number(card.price ?? plan.price),
+          cards: [card],
+        };
+      }
+
+      // Bulk checker purchase (2..20 cards of one type)
+      const res = await purchaseCheckerBulk({
+        checkerType,
+        phoneNumber: recipient,
+        quantity,
+        ...(customRef ? { ref: customRef } : {}),
+        skipSms: Boolean(skipSms),
+      });
+      if (!res.ok || !res.payload.data) {
+        return {
+          ok: false,
+          error:
+            res.status === 429
+              ? 'Another bulk checker purchase is already running. Please wait for it to finish.'
+              : res.payload.message || 'Bulk checker purchase failed.',
+        };
+      }
+      const d = res.payload.data;
+      const now = new Date().toISOString();
+      const cards = d.cards ?? [];
+      const newOrders: OrderRecord[] = cards.map((card) => ({
+        id: card.reference || card.purchaseId || generateId('CHK'),
+        network: 'Checkers',
+        planLabel: `${card.checkerType} Checker`,
+        recipient,
+        gb: 0,
+        amount: Number(card.price ?? d.pricePerCard),
+        status: 'Completed',
+        createdAt: card.createdAt || now,
+        source: 'Checker',
+        pinSerial: `SN:${card.serialNumber} · PIN:${card.pin}`,
+        orderReference: card.reference,
+        purchaseId: card.purchaseId,
+      }));
+      const nextBalance = Number.isFinite(Number(d.balanceAfter))
+        ? Number(d.balanceAfter)
+        : state.balance;
+      const tx: TransactionRecord = {
+        id: generateId('TX'),
+        type: 'order',
+        method: 'DataMart Checkers',
+        description: `${quantity}x ${d.checkerType} Checker → ${recipient}`,
+        amount: Number(d.totalCost),
+        balanceAfter: nextBalance,
+        createdAt: now,
+        reference: cards[0]?.reference || generateId('CHKB'),
+      };
+
+      setState((prev) => ({
+        ...prev,
+        balance: nextBalance,
+        orders: [...newOrders, ...prev.orders],
+        transactions: [tx, ...prev.transactions],
+      }));
+
+      newOrders.forEach((o) => {
+        void syncOrderToCloud(o);
+      });
+      void syncTxToCloud(tx);
+
+      return {
+        ok: true,
+        orderReference: cards[0]?.reference,
+        chargedAmount: Number(d.totalCost),
+        cards,
+      };
+    }
+
+    // Live DataMart API purchase when DATAMART_API_KEY is configured in Secrets
+    if (network !== 'Checkers' && apiConfigured && idempotencyKey) {
+      const res = await purchaseDataBundle({
+        phoneNumber: recipient,
+        network,
+        capacity: plan.gb,
+        idempotencyKey,
+      });
+
+      if (!res.ok || !res.payload.data) {
+        void loadServiceAvailability();
+        const p = res.payload;
+        if (res.status === 409 || p.code === 'REQUEST_IN_PROGRESS') {
+          return {
+            ok: false,
+            error: 'This purchase is already being processed. Please wait a moment.',
+          };
+        }
+        if (p.currentBalance !== undefined && p.requiredAmount !== undefined) {
+          return {
+            ok: false,
+            error: `${p.message || 'Insufficient wallet balance'} (Balance: ₵${p.currentBalance.toFixed(2)}, Required: ₵${p.requiredAmount.toFixed(2)}).`,
+          };
+        }
+        return {
+          ok: false,
+          error: p.message || 'Purchase failed. Please retry safely.',
+        };
+      }
+
+      const d = res.payload.data;
+      const now = new Date().toISOString();
+      const chargedAmount = Number.isFinite(Number(d.price)) ? Number(d.price) : plan.price;
+      const computedFallbackBalance = Number(Math.max(0, state.balance - chargedAmount).toFixed(2));
+      const resolvedBalanceAfter = Number.isFinite(Number(d.balanceAfter))
+        ? Number(Number(d.balanceAfter).toFixed(2))
+        : computedFallbackBalance;
+      const orderRecord: OrderRecord = {
+        id: d.orderReference || d.purchaseId || generateId('ORD'),
+        network,
+        planLabel: `${d.capacity}GB`,
+        recipient,
+        gb: d.capacity,
+        amount: chargedAmount,
+        status: mapOrderStatusLabel(d.orderStatus),
+        createdAt: now,
+        processingMethod: d.processingMethod,
+        source: 'Single',
+        orderReference: d.orderReference,
+        purchaseId: d.purchaseId,
+        transactionReference: d.transactionReference,
+      };
+      const tx: TransactionRecord = {
+        id: generateId('TX'),
+        type: 'order',
+        method: 'DataMart Wallet',
+        description: `${network} ${d.capacity}GB → ${recipient}`,
+        amount: chargedAmount,
+        balanceAfter: resolvedBalanceAfter,
+        createdAt: now,
+        reference: d.orderReference || d.transactionReference,
+      };
+
+      setState((prev) => ({
+        ...prev,
+        balance: Number.isFinite(Number(d.balanceAfter))
+          ? Number(Number(d.balanceAfter).toFixed(2))
+          : Number(Math.max(0, prev.balance - chargedAmount).toFixed(2)),
+        orders: [orderRecord, ...prev.orders],
+        transactions: [tx, ...prev.transactions],
+      }));
+
+      void syncOrderToCloud(orderRecord);
+      void syncTxToCloud(tx);
+
+      // Sync main DataMart account balance and order history right after deduction
+      void refreshLiveAccountData();
+
+      return {
+        ok: true,
+        orderReference: d.orderReference,
+        chargedAmount,
+        balanceAfter: resolvedBalanceAfter,
+      };
+    }
+
+    // Local preview fallback when DATAMART_API_KEY is not yet configured (or Checkers)
+    const fallbackCharged = Number((plan.price * quantity).toFixed(2));
+    const fallbackBalanceAfter = Number(Math.max(0, state.balance - fallbackCharged).toFixed(2));
+    const now = new Date().toISOString();
+    const newOrders: OrderRecord[] = [];
+    for (let i = 0; i < quantity; i++) {
+      newOrders.push({
+        id: generateId(network === 'Checkers' ? 'CHK' : 'ORD'),
+        network,
+        planLabel: plan.label,
+        recipient,
+        gb: plan.gb,
+        amount: plan.price,
+        status: 'Delivered',
+        createdAt: now,
+        source: network === 'Checkers' ? 'Checker' : 'Single',
+        pinSerial: network === 'Checkers' ? generateCheckerPin() : undefined,
+      });
+    }
+    const tx: TransactionRecord = {
+      id: generateId('TX'),
+      type: 'order',
+      method: 'Wallet',
+      description: `${network} ${plan.label}${quantity > 1 ? ` x${quantity}` : ''} → ${recipient}`,
+      amount: fallbackCharged,
+      balanceAfter: fallbackBalanceAfter,
+      createdAt: now,
+      reference: newOrders[0].id,
+    };
+
+    setState((prev) => {
+      const nextBalance = Number(Math.max(0, prev.balance - fallbackCharged).toFixed(2));
+      return {
+        ...prev,
+        balance: nextBalance,
+        orders: [...newOrders, ...prev.orders],
+        transactions: [{ ...tx, balanceAfter: nextBalance }, ...prev.transactions],
+      };
+    });
+
+    newOrders.forEach((o) => {
+      void syncOrderToCloud(o);
+    });
+    void syncTxToCloud(tx);
+
+    return {
+      ok: true,
+      chargedAmount: fallbackCharged,
+      balanceAfter: fallbackBalanceAfter,
+    };
+  };
+
+  const handleSelectNetwork = (network: NetworkId) => {
+    if (network === 'MTN') {
+      setActiveView('mtn');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+    if (network === 'ATigo') {
+      setActiveView('atigo');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+    if (network === 'Telecel') {
+      setActiveView('telecel');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+    setSelectedNetwork(network);
+  };
+
+  const handleQuickAction = (action: QuickActionId) => {
+    switch (action) {
+      case 'order':
+      case 'data':
+        handleSelectNetwork('MTN');
+        break;
+      case 'deposit':
+        openDepositPage();
+        break;
+      case 'trans':
+        setActiveView('transactions');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        break;
+      case 'bulk':
+        setActiveView('bulk');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        break;
+      case 'security':
+        setSecurityOpen(true);
+        break;
+    }
+  };
+
+  const handleChangeTheme = (theme: AccentTheme) => {
+    setState((prev) => ({ ...prev, theme }));
+    void syncSettingsToCloud(state.profile, theme);
+  };
+
+  const handleSaveProfile = (profile: UserProfile) => {
+    setState((prev) => ({ ...prev, profile }));
+    void syncSettingsToCloud(profile, state.theme);
+  };
+
+  const handleMarkAllRead = () => {
+    setState((prev) => ({
+      ...prev,
+      notifications: prev.notifications.map((n) => ({ ...n, read: true })),
+    }));
+  };
+
+  const handleUpdateOrderStatus = (reference: string, data: OrderStatusData) => {
+    const refLower = reference.trim().toLowerCase();
+    setState((prev) => ({
+      ...prev,
+      orders: prev.orders.map((order) => {
+        const matches =
+          order.orderReference?.toLowerCase() === refLower ||
+          order.id.toLowerCase() === refLower ||
+          (data.reference && order.orderReference?.toLowerCase() === data.reference.toLowerCase()) ||
+          (data.orderId && order.purchaseId === data.orderId);
+        if (!matches) return order;
+        const updatedOrder: OrderRecord = {
+          ...order,
+          status: mapOrderStatusLabel(data.orderStatus),
+          processingMethod: data.processingMethod ?? order.processingMethod,
+          updatedAt: data.updatedAt ?? new Date().toISOString(),
+          orderReference: data.reference || order.orderReference,
+          purchaseId: data.orderId || order.purchaseId,
+          amount: Number.isFinite(data.price) ? data.price : order.amount,
+          gb: Number.isFinite(data.capacity) ? data.capacity : order.gb,
+        };
+        void syncOrderToCloud(updatedOrder);
+        return updatedOrder;
+      }),
+    }));
+  };
+
+  const handleOrderCancelled = (reference: string, data: CancelOrderData) => {
+    const refLower = reference.trim().toLowerCase();
+    const cancelledAt = data.cancelledAt || new Date().toISOString();
+    setState((prev) => {
+      const updatedOrders = prev.orders.map((order) => {
+        const matches =
+          order.orderReference?.toLowerCase() === refLower ||
+          order.id.toLowerCase() === refLower ||
+          (data.reference && order.orderReference?.toLowerCase() === data.reference.toLowerCase()) ||
+          (data.orderId && order.purchaseId === data.orderId);
+        if (!matches) return order;
+        const updatedOrder: OrderRecord = {
+          ...order,
+          status: 'Cancelled' as const,
+          updatedAt: cancelledAt,
+          orderReference: data.reference || order.orderReference,
+          purchaseId: data.orderId || order.purchaseId,
+        };
+        void syncOrderToCloud(updatedOrder);
+        return updatedOrder;
+      });
+
+      const refundRef = data.refundReference || `API-CANCEL-${data.orderId || reference}`;
+      const shouldAddRefund =
+        Boolean(data.refunded) &&
+        !data.alreadyCancelled &&
+        Number.isFinite(data.refundAmount) &&
+        (data.refundAmount ?? 0) > 0 &&
+        !prev.transactions.some((t) => t.reference === refundRef);
+
+      const nextBalance =
+        Number.isFinite(data.balanceAfter) && !data.alreadyCancelled
+          ? Number(data.balanceAfter)
+          : shouldAddRefund
+          ? Number((prev.balance + (data.refundAmount ?? 0)).toFixed(2))
+          : prev.balance;
+
+      const refundTx: TransactionRecord | null = shouldAddRefund
+        ? {
+            id: generateId('TX'),
+            type: 'refund' as const,
+            method: 'DataMart Refund',
+            description: `Order cancelled (${data.reference || reference})`,
+            amount: Number(data.refundAmount ?? 0),
+            balanceAfter: nextBalance,
+            createdAt: cancelledAt,
+            reference: refundRef,
+          }
+        : null;
+
+      if (refundTx) {
+        void syncTxToCloud(refundTx);
+      }
+
+      const nextTransactions = refundTx
+        ? [refundTx, ...prev.transactions]
+        : prev.transactions;
+
+      return {
+        ...prev,
+        balance: nextBalance,
+        orders: updatedOrders,
+        transactions: nextTransactions,
+      };
+    });
+  };
+
+  const handleBalanceUpdate = (nextBalance: number) => {
+    if (!Number.isFinite(nextBalance) || nextBalance < 0) return;
+    setState((prev) => ({
+      ...prev,
+      balance: Number(nextBalance.toFixed(2)),
+    }));
+  };
+
+  const handleRecordWithdrawalTx = (record: WithdrawalRecord, isLocalPreview: boolean) => {
+    const charged = Number(record.totalCharged ?? record.amount + (record.fee ?? 0));
+    const fallbackBalance = Number.isFinite(Number(record.balanceAfter))
+      ? Number(record.balanceAfter)
+      : Number(Math.max(0, state.balance - charged).toFixed(2));
+    const tx: TransactionRecord = {
+      id: generateId('TX'),
+      type: 'withdrawal',
+      method: isLocalPreview ? 'MoMo (Preview)' : `MoMo (${record.recipient.network})`,
+      description: `Withdrawal → ${record.recipient.phone}${
+        record.recipient.name ? ` (${record.recipient.name})` : ''
+      }`,
+      amount: charged,
+      balanceAfter: fallbackBalance,
+      createdAt: record.createdAt || new Date().toISOString(),
+      reference: record.reference,
+    };
+
+    setState((prev) => {
+      const nextBalance = Number.isFinite(Number(record.balanceAfter))
+        ? Number(record.balanceAfter)
+        : Number(Math.max(0, prev.balance - charged).toFixed(2));
+      if (prev.transactions.some((t) => t.reference === record.reference)) {
+        return { ...prev, balance: nextBalance };
+      }
+      return {
+        ...prev,
+        balance: nextBalance,
+        transactions: [{ ...tx, balanceAfter: nextBalance }, ...prev.transactions],
+      };
+    });
+
+    void syncTxToCloud(tx);
+  };
+
+  const handleResetDemoData = () => {
+    setState(DEFAULT_STATE);
+    localStorage.removeItem(STORAGE_KEY);
+    setProfileOpen(false);
+    setActiveView('dashboard');
+  };
+
+  return (
+    <div className="min-h-screen bg-[#09111f] text-white flex flex-col">
+      <Header
+        activeView={activeView}
+        onNavigate={(view) => {
+          setWhatsAppOpen(false);
+          setChatOpen(false);
+          setActiveView(view);
+        }}
+        onOpenDeposit={() => openDepositPage()}
+        onOpenProfile={() => setProfileOpen(true)}
+        onOpenHelp={() => setHelpOpen(true)}
+        onOpenWhatsApp={() => {
+          setChatOpen(false);
+          setWhatsAppOpen((prev) => !prev);
+        }}
+        onOpenChat={() => {
+          setWhatsAppOpen(false);
+          setChatOpen((prev) => !prev);
+        }}
+        notifications={state.notifications}
+        onMarkAllRead={handleMarkAllRead}
+        balance={state.balance}
+        userName={state.profile.name}
+      />
+
+      <main className="flex-1 w-full max-w-[1280px] mx-auto px-3.5 sm:px-6 lg:px-8 pt-3.5 sm:pt-4 pb-6">
+        {(activeView === 'mtn' || activeView === 'atigo' || activeView === 'telecel') && (
+          <div className="mb-3">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveView('dashboard');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              className="inline-flex items-center gap-2 text-sm font-semibold text-slate-300 hover:text-white cursor-pointer"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              Back to Dashboard
+            </button>
+          </div>
+        )}
+        {customerNotice && (
+          <div
+            className={`mb-3.5 rounded-xl border px-4 py-3 text-xs font-medium flex items-center justify-between gap-3 ${
+              customerNotice.kind === 'success'
+                ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-200'
+                : 'bg-rose-500/15 border-rose-500/35 text-rose-200'
+            }`}
+          >
+            <span>{customerNotice.text}</span>
+            <button
+              type="button"
+              onClick={() => setCustomerNotice(null)}
+              className="text-white/80 hover:text-white font-bold shrink-0 cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {activeView === 'dashboard' && (
+          <div className="space-y-3.5 sm:space-y-4">
+            <HeroBanner
+              profile={state.profile}
+              theme={state.theme}
+              onChangeTheme={handleChangeTheme}
+              onOpenDeposit={() => openDepositPage()}
+              onNavigate={setActiveView}
+              onOpenHelp={() => setHelpOpen(true)}
+            />
+
+            <NetworkOrderGrid
+              serviceAvailability={serviceAvailability}
+              onSelectNetwork={handleSelectNetwork}
+            />
+
+            <StatsBanner
+              balance={state.balance}
+              ordersToday={todayStats.ordersToday}
+              gbSoldToday={todayStats.gbSoldToday}
+              revenueToday={todayStats.revenueToday}
+              onBalanceClick={() => openDepositPage()}
+              onOrdersClick={() => setActiveView('orders')}
+            />
+
+            <RecentOrdersCard
+              orders={allAccountOrders}
+              onViewAll={() => setActiveView('orders')}
+              onBuyData={() => handleSelectNetwork('MTN')}
+            />
+
+            <QuickActionsCard onAction={handleQuickAction} />
+          </div>
+        )}
+
+        {activeView === 'mtn' && (
+          <MtnBundlesView
+            balance={state.balance}
+            plans={customerDisplayPlans}
+            defaultPhone={state.profile.phone}
+            defaultEmail={state.profile.email}
+            apiConfigured={apiConfigured}
+            paystackConfigured={paystackConfigured}
+            paystackMode={paystackMode}
+            serviceStatus={serviceAvailability?.networks.MTN}
+            onRefreshAvailability={handleRefreshServiceAvailability}
+            onOpenDeposit={() => openDepositPage()}
+            onOpenHelp={() => setHelpOpen(true)}
+            onRefreshAccount={refreshLiveAccountData}
+            onCustomerOrderFulfilled={handleCustomerOrderFulfilled}
+            onSubmitOrder={({ plan, recipient, idempotencyKey }) =>
+              handleSubmitOrder({ network: 'MTN', plan, recipient, quantity: 1, idempotencyKey })
+            }
+          />
+        )}
+
+        {activeView === 'atigo' && (
+          <AtigoBundlesView
+            balance={state.balance}
+            plans={customerDisplayPlans}
+            defaultPhone={state.profile.phone}
+            defaultEmail={state.profile.email}
+            apiConfigured={apiConfigured}
+            paystackConfigured={paystackConfigured}
+            paystackMode={paystackMode}
+            serviceStatus={serviceAvailability?.networks.ATigo}
+            onRefreshAvailability={handleRefreshServiceAvailability}
+            onOpenDeposit={() => openDepositPage()}
+            onOpenHelp={() => setHelpOpen(true)}
+            onRefreshAccount={refreshLiveAccountData}
+            onCustomerOrderFulfilled={handleCustomerOrderFulfilled}
+            onSubmitOrder={({ plan, recipient, idempotencyKey }) =>
+              handleSubmitOrder({ network: 'ATigo', plan, recipient, quantity: 1, idempotencyKey })
+            }
+          />
+        )}
+
+        {activeView === 'telecel' && (
+          <TelecelBundlesView
+            balance={state.balance}
+            plans={customerDisplayPlans}
+            defaultPhone={state.profile.phone}
+            defaultEmail={state.profile.email}
+            apiConfigured={apiConfigured}
+            paystackConfigured={paystackConfigured}
+            paystackMode={paystackMode}
+            serviceStatus={serviceAvailability?.networks.Telecel}
+            onRefreshAvailability={handleRefreshServiceAvailability}
+            onOpenDeposit={() => openDepositPage()}
+            onOpenHelp={() => setHelpOpen(true)}
+            onRefreshAccount={refreshLiveAccountData}
+            onCustomerOrderFulfilled={handleCustomerOrderFulfilled}
+            onSubmitOrder={({ plan, recipient, idempotencyKey }) =>
+              handleSubmitOrder({ network: 'Telecel', plan, recipient, quantity: 1, idempotencyKey })
+            }
+          />
+        )}
+
+        {activeView === 'orders' && (
+          <PurchaseHistoryView
+            orders={state.orders}
+            apiConfigured={apiConfigured}
+            webhookConfigured={webhookConfigured}
+            datamartUserId={datamartUserId}
+            storeName={state.store.storeName}
+            supportWhatsapp={state.store.whatsapp}
+            onBack={() => setActiveView('dashboard')}
+            onPlaceNewOrder={() => handleSelectNetwork('MTN')}
+            onRefreshAccount={refreshLiveAccountData}
+            onUpdateOrderStatus={handleUpdateOrderStatus}
+            onOrderCancelled={handleOrderCancelled}
+          />
+        )}
+
+        {activeView === 'transactions' && (
+          <CustomerTransactionsView
+            transactions={state.transactions}
+            orders={allAccountOrders}
+            balance={state.balance}
+            datamartUserId={datamartUserId}
+            apiConfigured={apiConfigured}
+            onBack={() => setActiveView('dashboard')}
+            onRefreshAccount={refreshLiveAccountData}
+          />
+        )}
+
+        {activeView === 'bulk' && (
+          <BulkUnderDevelopment onBack={() => setActiveView('dashboard')} />
+        )}
+
+        {activeView === 'deposit' && (
+          <DepositView
+            balance={state.balance}
+            defaultPhone={state.profile.phone}
+            defaultEmail={state.profile.email}
+            paystackConfigured={paystackConfigured}
+            paystackMode={paystackMode}
+            serviceAvailability={serviceAvailability}
+            onBack={() => {
+              setActiveView('dashboard');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onViewHistory={() => {
+              setActiveView('transactions');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onOpenHelp={() => setHelpOpen(true)}
+            onOpenChat={() => {
+              setWhatsAppOpen(false);
+              setChatOpen(true);
+            }}
+            onOpenWhatsApp={() => {
+              setChatOpen(false);
+              setWhatsAppOpen(true);
+            }}
+            onConfirmDeposit={handleConfirmDeposit}
+          />
+        )}
+
+        {activeView === 'status' && (
+          <div className="space-y-4">
+            <button
+              type="button"
+              onClick={() => setActiveView('dashboard')}
+              className="inline-flex items-center gap-2 text-sm font-semibold text-slate-300 hover:text-white cursor-pointer"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              Back to Dashboard
+            </button>
+            <ServiceAvailabilityPanel
+              snapshot={serviceAvailability}
+              onRefresh={handleRefreshServiceAvailability}
+            />
+          </div>
+        )}
+      </main>
+
+      <Footer
+        onNavigate={setActiveView}
+        onSelectNetwork={handleSelectNetwork}
+        onOpenProfile={() => setProfileOpen(true)}
+        onOpenWhatsApp={() => {
+          setChatOpen(false);
+          setWhatsAppOpen(true);
+        }}
+        onOpenInfo={setInfoDoc}
+      />
+
+      {whatsAppOpen && <WhatsAppPopover onClose={() => setWhatsAppOpen(false)} />}
+      {chatOpen && <LiveChatPanel onClose={() => setChatOpen(false)} />}
+
+      {selectedNetwork && (
+        <OrderModal
+          network={selectedNetwork}
+          balance={state.balance}
+          plans={livePlans}
+          checkerProducts={checkerProducts}
+          defaultPhone={state.profile.phone}
+          apiConfigured={apiConfigured}
+          onClose={() => setSelectedNetwork(null)}
+          onOpenDeposit={() => openDepositPage()}
+          onSubmitOrder={handleSubmitOrder}
+        />
+      )}
+
+      {profileOpen && (
+        <ProfileModal
+          profile={state.profile}
+          onClose={() => setProfileOpen(false)}
+          onSave={handleSaveProfile}
+          onResetDemoData={handleResetDemoData}
+          firebaseUser={
+            firebaseUser
+              ? {
+                  uid: firebaseUser.uid,
+                  email: firebaseUser.email,
+                  displayName: firebaseUser.displayName,
+                }
+              : null
+          }
+          firebaseAuthBusy={firebaseAuthBusy}
+          firebaseSyncError={firebaseSyncError}
+          onFirebaseSignIn={handleFirebaseSignIn}
+          onFirebaseSignOut={handleFirebaseSignOut}
+        />
+      )}
+
+      {helpOpen && <HelpModal onClose={() => setHelpOpen(false)} />}
+
+      {securityOpen && (
+        <SecurityModal onClose={() => setSecurityOpen(false)} />
+      )}
+
+      {infoDoc && (
+        <InfoDocModal doc={infoDoc} onClose={() => setInfoDoc(null)} />
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,121 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidUserSettings(data, userId) {
+      return data.keys().hasAll(['ownerId', 'name', 'greetingStyle', 'theme', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'email', 'phone', 'greetingStyle', 'theme', 'createdAt', 'updatedAt'])
+        && data.ownerId == userId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && (!('email' in data) || (data.email is string && data.email.size() <= 160))
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 15))
+        && data.greetingStyle in ['twi', 'english']
+        && data.theme in ['gold', 'pink', 'rose', 'crimson', 'orange', 'purple', 'indigo', 'ocean', 'cyan', 'teal', 'emerald', 'lime']
+        && data.updatedAt == request.time;
+    }
+
+    function isValidUserOrder(data, userId) {
+      return data.keys().hasAll(['ownerId', 'orderId', 'network', 'recipient', 'amount', 'status', 'createdAtMs', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'orderId', 'network', 'planLabel', 'recipient', 'gb', 'amount',
+          'status', 'source', 'orderReference', 'purchaseId', 'transactionReference',
+          'paystackReference', 'createdAtIso', 'updatedAtIso', 'createdAtMs', 'updatedAt'
+        ])
+        && data.ownerId == userId
+        && data.orderId is string && data.orderId.size() >= 1 && data.orderId.size() <= 120
+        && data.network in ['MTN', 'ATigo', 'Telecel', 'Checkers']
+        && (!('planLabel' in data) || (data.planLabel is string && data.planLabel.size() <= 60))
+        && data.recipient is string && data.recipient.size() >= 1 && data.recipient.size() <= 24
+        && (!('gb' in data) || (data.gb is number && data.gb >= 0 && data.gb <= 1000))
+        && data.amount is number && data.amount >= 0 && data.amount <= 100000
+        && data.status is string && data.status.size() >= 1 && data.status.size() <= 24
+        && (!('source' in data) || (data.source is string && data.source.size() <= 24))
+        && (!('orderReference' in data) || (data.orderReference is string && data.orderReference.size() <= 120))
+        && (!('purchaseId' in data) || (data.purchaseId is string && data.purchaseId.size() <= 120))
+        && (!('transactionReference' in data) || (data.transactionReference is string && data.transactionReference.size() <= 120))
+        && (!('paystackReference' in data) || (data.paystackReference is string && data.paystackReference.size() <= 120))
+        && (!('createdAtIso' in data) || (data.createdAtIso is string && data.createdAtIso.size() <= 40))
+        && (!('updatedAtIso' in data) || (data.updatedAtIso is string && data.updatedAtIso.size() <= 40))
+        && data.createdAtMs is number && data.createdAtMs > 0
+        && data.updatedAt == request.time;
+    }
+
+    function isValidUserTransaction(data, userId) {
+      return data.keys().hasAll(['ownerId', 'txId', 'type', 'amount', 'reference', 'createdAtMs', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'txId', 'type', 'method', 'description', 'amount',
+          'balanceAfter', 'reference', 'createdAtIso', 'createdAtMs', 'updatedAt'
+        ])
+        && data.ownerId == userId
+        && data.txId is string && data.txId.size() >= 1 && data.txId.size() <= 120
+        && data.type in ['deposit', 'order', 'refund', 'withdrawal']
+        && (!('method' in data) || (data.method is string && data.method.size() <= 60))
+        && (!('description' in data) || (data.description is string && data.description.size() <= 200))
+        && data.amount is number && data.amount >= 0 && data.amount <= 100000
+        && (!('balanceAfter' in data) || (data.balanceAfter is number && data.balanceAfter >= 0))
+        && data.reference is string && data.reference.size() >= 1 && data.reference.size() <= 120
+        && (!('createdAtIso' in data) || (data.createdAtIso is string && data.createdAtIso.size() <= 40))
+        && data.createdAtMs is number && data.createdAtMs > 0
+        && data.updatedAt == request.time;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow create: if isValidId(userId) && isOwner(userId)
+        && isValidUserSettings(incoming(), userId)
+        && (!('createdAt' in incoming()) || incoming().createdAt == request.time);
+      allow update: if isValidId(userId) && isOwner(userId)
+        && isValidUserSettings(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'phone', 'greetingStyle', 'theme', 'updatedAt']);
+
+      match /orders/{orderDocId} {
+        allow get: if isValidId(userId) && isValidId(orderDocId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(orderDocId) && isOwner(userId)
+          && isValidUserOrder(incoming(), userId);
+        allow update: if isValidId(userId) && isValidId(orderDocId) && isOwner(userId)
+          && isValidUserOrder(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().orderId == existing().orderId
+          && incoming().createdAtMs == existing().createdAtMs;
+      }
+
+      match /transactions/{txDocId} {
+        allow get: if isValidId(userId) && isValidId(txDocId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(txDocId) && isOwner(userId)
+          && isValidUserTransaction(incoming(), userId);
+        allow update: if isValidId(userId) && isValidId(txDocId) && isOwner(userId)
+          && isValidUserTransaction(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().txId == existing().txId
+          && incoming().createdAtMs == existing().createdAtMs;
+      }
+    }
+  }
+}

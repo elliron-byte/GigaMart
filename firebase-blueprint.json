@@ -1,0 +1,81 @@
+{
+  "entities": {
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "User profile and theme settings synced across devices",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "email": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 15 },
+        "greetingStyle": { "type": "string", "enum": ["twi", "english"] },
+        "theme": {
+          "type": "string",
+          "enum": ["gold", "pink", "rose", "crimson", "orange", "purple", "indigo", "ocean", "cyan", "teal", "emerald", "lime"]
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "greetingStyle", "theme", "updatedAt"]
+    },
+    "UserOrder": {
+      "title": "UserOrder",
+      "description": "User data bundle order record",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "network": { "type": "string", "enum": ["MTN", "ATigo", "Telecel", "Checkers"] },
+        "planLabel": { "type": "string", "maxLength": 60 },
+        "recipient": { "type": "string", "maxLength": 24 },
+        "gb": { "type": "number" },
+        "amount": { "type": "number" },
+        "status": { "type": "string", "maxLength": 24 },
+        "source": { "type": "string", "maxLength": 24 },
+        "orderReference": { "type": "string", "maxLength": 120 },
+        "purchaseId": { "type": "string", "maxLength": 120 },
+        "transactionReference": { "type": "string", "maxLength": 120 },
+        "paystackReference": { "type": "string", "maxLength": 120 },
+        "createdAtIso": { "type": "string", "maxLength": 40 },
+        "updatedAtIso": { "type": "string", "maxLength": 40 },
+        "createdAtMs": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "orderId", "network", "recipient", "amount", "status", "createdAtMs", "updatedAt"]
+    },
+    "UserTransaction": {
+      "title": "UserTransaction",
+      "description": "User wallet transaction record",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "txId": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "type": { "type": "string", "enum": ["deposit", "order", "refund", "withdrawal"] },
+        "method": { "type": "string", "maxLength": 60 },
+        "description": { "type": "string", "maxLength": 200 },
+        "amount": { "type": "number" },
+        "balanceAfter": { "type": "number" },
+        "reference": { "type": "string", "maxLength": 120 },
+        "createdAtIso": { "type": "string", "maxLength": 40 },
+        "createdAtMs": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "txId", "type", "amount", "reference", "createdAtMs", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserSettings" },
+      "description": "Per-user private profile settings and accent theme preference"
+    },
+    "/users/{userId}/orders/{orderDocId}": {
+      "schema": { "$ref": "#/entities/UserOrder" },
+      "description": "Per-user order history records"
+    },
+    "/users/{userId}/transactions/{txDocId}": {
+      "schema": { "$ref": "#/entities/UserTransaction" },
+      "description": "Per-user wallet transaction records"
+    }
+  }
+}
