@@ -1,8 +1,12 @@
 import {
   User,
+  createUserWithEmailAndPassword,
   onAuthStateChanged,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
+  updateProfile,
 } from 'firebase/auth';
 import {
   collection,
@@ -11,10 +15,10 @@ import {
   getDocFromServer,
   getDocs,
   limit,
-  orderBy,
   query,
   serverTimestamp,
   setDoc,
+  where,
 } from 'firebase/firestore';
 import { auth, db, googleProvider } from '../../firebase';
 import { AccentTheme, OrderRecord, TransactionRecord, UserProfile } from '../types';
@@ -94,8 +98,69 @@ export async function signInWithGoogleAccount(): Promise<User> {
   return cred.user;
 }
 
+export async function signInWithEmailAccount(email: string, password: string): Promise<User> {
+  const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
+  return cred.user;
+}
+
+export async function createAccountWithEmail({
+  name,
+  email,
+  password,
+}: {
+  name: string;
+  email: string;
+  password: string;
+}): Promise<User> {
+  const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+  const trimmedName = name.trim().slice(0, 100);
+  if (trimmedName) {
+    await updateProfile(cred.user, { displayName: trimmedName }).catch(() => undefined);
+  }
+  return cred.user;
+}
+
+export async function sendPasswordReset(email: string): Promise<void> {
+  await sendPasswordResetEmail(auth, email.trim());
+}
+
 export async function signOutFirebaseAccount(): Promise<void> {
   await signOut(auth);
+}
+
+export function formatFirebaseAuthError(err: unknown, fallback = 'Authentication failed.'): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+
+  switch (code) {
+    case 'auth/invalid-email':
+      return 'Please enter a valid email address.';
+    case 'auth/user-not-found':
+    case 'auth/wrong-password':
+    case 'auth/invalid-credential':
+      return 'Invalid email or password. Please check your details and try again.';
+    case 'auth/email-already-in-use':
+      return 'An account with this email already exists. Try signing in instead.';
+    case 'auth/weak-password':
+      return 'Password is too weak. Please use at least 6 characters.';
+    case 'auth/popup-closed-by-user':
+      return 'Google sign-in popup was closed before finishing.';
+    case 'auth/popup-blocked':
+      return 'Popup was blocked by your browser. Please allow popups and try again.';
+    case 'auth/too-many-requests':
+      return 'Too many attempts. Please wait a moment and try again.';
+    case 'auth/operation-not-allowed':
+      return 'This sign-in method is not enabled yet in Firebase Console → Authentication → Sign-in method.';
+    case 'auth/network-request-failed':
+      return 'Network error while connecting to Firebase. Check your internet connection.';
+    default:
+      if (err instanceof Error && err.message) {
+        return err.message;
+      }
+      return fallback;
+  }
 }
 
 export interface CloudUserSettings {
@@ -185,29 +250,31 @@ export async function loadCloudOrders(uid: string): Promise<OrderRecord[]> {
   if (!currentUid || currentUid !== uid) return [];
   const path = `users/${uid}/orders`;
   try {
-    const q = query(collection(db, 'users', uid, 'orders'), orderBy('createdAtMs', 'desc'), limit(50));
+    const q = query(collection(db, 'users', uid, 'orders'), where('ownerId', '==', uid), limit(100));
     const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data() as Record<string, unknown>;
-      return {
-        id: String(data.orderId ?? d.id),
-        network: (String(data.network ?? 'MTN') as OrderRecord['network']),
-        planLabel: String(data.planLabel ?? ''),
-        recipient: String(data.recipient ?? '—'),
-        gb: Number(data.gb ?? 0),
-        amount: Number(data.amount ?? 0),
-        status: (String(data.status ?? 'Pending') as OrderRecord['status']),
-        createdAt: String(data.createdAtIso ?? new Date().toISOString()),
-        updatedAt: data.updatedAtIso ? String(data.updatedAtIso) : undefined,
-        source: (String(data.source ?? 'Single') as OrderRecord['source']),
-        orderReference: data.orderReference ? String(data.orderReference) : undefined,
-        purchaseId: data.purchaseId ? String(data.purchaseId) : undefined,
-        transactionReference: data.transactionReference
-          ? String(data.transactionReference)
-          : undefined,
-        paystackReference: data.paystackReference ? String(data.paystackReference) : undefined,
-      };
-    });
+    return snap.docs
+      .map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        return {
+          id: String(data.orderId ?? d.id),
+          network: (String(data.network ?? 'MTN') as OrderRecord['network']),
+          planLabel: String(data.planLabel ?? ''),
+          recipient: String(data.recipient ?? '—'),
+          gb: Number(data.gb ?? 0),
+          amount: Number(data.amount ?? 0),
+          status: (String(data.status ?? 'Pending') as OrderRecord['status']),
+          createdAt: String(data.createdAtIso ?? new Date().toISOString()),
+          updatedAt: data.updatedAtIso ? String(data.updatedAtIso) : undefined,
+          source: (String(data.source ?? 'Single') as OrderRecord['source']),
+          orderReference: data.orderReference ? String(data.orderReference) : undefined,
+          purchaseId: data.purchaseId ? String(data.purchaseId) : undefined,
+          transactionReference: data.transactionReference
+            ? String(data.transactionReference)
+            : undefined,
+          paystackReference: data.paystackReference ? String(data.paystackReference) : undefined,
+        };
+      })
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -257,23 +324,25 @@ export async function loadCloudTransactions(uid: string): Promise<TransactionRec
   try {
     const q = query(
       collection(db, 'users', uid, 'transactions'),
-      orderBy('createdAtMs', 'desc'),
-      limit(50)
+      where('ownerId', '==', uid),
+      limit(100)
     );
     const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data() as Record<string, unknown>;
-      return {
-        id: String(data.txId ?? d.id),
-        type: (String(data.type ?? 'order') as TransactionRecord['type']),
-        method: String(data.method ?? ''),
-        description: String(data.description ?? ''),
-        amount: Number(data.amount ?? 0),
-        balanceAfter: Number(data.balanceAfter ?? 0),
-        createdAt: String(data.createdAtIso ?? new Date().toISOString()),
-        reference: String(data.reference ?? d.id),
-      };
-    });
+    return snap.docs
+      .map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        return {
+          id: String(data.txId ?? d.id),
+          type: (String(data.type ?? 'order') as TransactionRecord['type']),
+          method: String(data.method ?? ''),
+          description: String(data.description ?? ''),
+          amount: Number(data.amount ?? 0),
+          balanceAfter: Number(data.balanceAfter ?? 0),
+          createdAt: String(data.createdAtIso ?? new Date().toISOString()),
+          reference: String(data.reference ?? d.id),
+        };
+      })
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }

@@ -38,17 +38,23 @@ import {
   PurchaseHistoryItem,
 } from './lib/datamartApi';
 import {
+  createAccountWithEmail,
+  formatFirebaseAuthError,
   loadCloudOrders,
   loadCloudTransactions,
   loadCloudUserSettings,
   saveCloudOrder,
   saveCloudTransaction,
   saveCloudUserSettings,
+  sendPasswordReset,
+  signInWithEmailAccount,
   signInWithGoogleAccount,
   signOutFirebaseAccount,
   subscribeFirebaseAuth,
   testFirestoreConnection,
 } from './lib/firebaseSync';
+import { AuthPage } from './components/AuthPage';
+import { DatamartLogo } from './components/BrandLogos';
 import { Header } from './components/Header';
 import { HeroBanner } from './components/HeroBanner';
 import { NetworkOrderGrid } from './components/NetworkOrderGrid';
@@ -83,8 +89,8 @@ const DEFAULT_STATE: AppState = {
   orders: [],
   transactions: [],
   profile: {
-    name: 'Benedict Bentum',
-    email: 'bentumbenedict1@gmail.com',
+    name: 'Customer',
+    email: '',
     phone: '',
     greetingStyle: 'twi',
   },
@@ -211,6 +217,9 @@ export default function App() {
   const [firebaseAuthBusy, setFirebaseAuthBusy] = useState(false);
   const [firebaseSyncError, setFirebaseSyncError] = useState<string | null>(null);
   const firebaseUidRef = useRef<string | null>(null);
+  const pendingSignupProfileRef = useRef<{ name: string; email: string; phone: string } | null>(
+    null
+  );
 
   const extractFirebaseErrorMessage = (err: unknown, fallback: string): string => {
     if (err instanceof Error) {
@@ -271,8 +280,64 @@ export default function App() {
       await signInWithGoogleAccount();
     } catch (err) {
       setFirebaseSyncError(
-        extractFirebaseErrorMessage(err, 'Google sign-in failed. Please try again.')
+        formatFirebaseAuthError(err, 'Google sign-in failed. Please try again.')
       );
+    } finally {
+      setFirebaseAuthBusy(false);
+    }
+  };
+
+  const handleEmailSignIn = async (email: string, password: string) => {
+    setFirebaseAuthBusy(true);
+    setFirebaseSyncError(null);
+    try {
+      await signInWithEmailAccount(email, password);
+    } catch (err) {
+      setFirebaseSyncError(
+        formatFirebaseAuthError(err, 'Could not sign in with that email and password.')
+      );
+    } finally {
+      setFirebaseAuthBusy(false);
+    }
+  };
+
+  const handleEmailSignUp = async ({
+    name,
+    email,
+    phone,
+    password,
+  }: {
+    name: string;
+    email: string;
+    phone: string;
+    password: string;
+  }) => {
+    setFirebaseAuthBusy(true);
+    setFirebaseSyncError(null);
+    pendingSignupProfileRef.current = { name, email, phone };
+    try {
+      await createAccountWithEmail({ name, email, password });
+    } catch (err) {
+      pendingSignupProfileRef.current = null;
+      setFirebaseSyncError(
+        formatFirebaseAuthError(err, 'Could not create your account. Please try again.')
+      );
+    } finally {
+      setFirebaseAuthBusy(false);
+    }
+  };
+
+  const handleForgotPassword = async (email: string): Promise<boolean> => {
+    setFirebaseAuthBusy(true);
+    setFirebaseSyncError(null);
+    try {
+      await sendPasswordReset(email);
+      return true;
+    } catch (err) {
+      setFirebaseSyncError(
+        formatFirebaseAuthError(err, 'Could not send password reset email.')
+      );
+      return false;
     } finally {
       setFirebaseAuthBusy(false);
     }
@@ -283,9 +348,16 @@ export default function App() {
     setFirebaseSyncError(null);
     try {
       await signOutFirebaseAccount();
+      setProfileOpen(false);
+      setActiveView('dashboard');
+      localStorage.removeItem(STORAGE_KEY);
+      setState((prev) => ({
+        ...DEFAULT_STATE,
+        balance: apiConfigured ? prev.balance : 0,
+      }));
     } catch (err) {
       setFirebaseSyncError(
-        extractFirebaseErrorMessage(err, 'Sign-out failed. Please try again.')
+        formatFirebaseAuthError(err, 'Sign-out failed. Please try again.')
       );
     } finally {
       setFirebaseAuthBusy(false);
@@ -526,6 +598,25 @@ export default function App() {
         if (cancelled) return;
 
         setFirebaseSyncError(null);
+        const pendingSignup = pendingSignupProfileRef.current;
+        pendingSignupProfileRef.current = null;
+        const resolvedFallbackName =
+          pendingSignup?.name ||
+          firebaseUser.displayName ||
+          firebaseUser.email?.split('@')[0] ||
+          'Customer';
+        const resolvedFallbackEmail = pendingSignup?.email || firebaseUser.email || '';
+        const resolvedFallbackPhone = pendingSignup?.phone || '';
+
+        if (!cloudSettings) {
+          const initialProfile: UserProfile = {
+            name: resolvedFallbackName,
+            email: resolvedFallbackEmail,
+            phone: resolvedFallbackPhone,
+            greetingStyle: state.profile.greetingStyle || 'twi',
+          };
+          void syncSettingsToCloud(initialProfile, state.theme);
+        }
         setState((prev) => {
           const orderMap = new Map<string, OrderRecord>();
           for (const localOrder of prev.orders) {
@@ -571,15 +662,16 @@ export default function App() {
             theme: cloudSettings?.theme ?? prev.theme,
             profile: cloudSettings
               ? {
-                  name: cloudSettings.name || prev.profile.name,
-                  email: cloudSettings.email || prev.profile.email,
+                  name: cloudSettings.name || resolvedFallbackName,
+                  email: cloudSettings.email || resolvedFallbackEmail,
                   phone: cloudSettings.phone || prev.profile.phone,
                   greetingStyle: cloudSettings.greetingStyle ?? prev.profile.greetingStyle,
                 }
               : {
                   ...prev.profile,
-                  name: firebaseUser.displayName || prev.profile.name,
-                  email: firebaseUser.email || prev.profile.email,
+                  name: resolvedFallbackName,
+                  email: resolvedFallbackEmail,
+                  phone: resolvedFallbackPhone || prev.profile.phone,
                 },
             orders: mergedOrders,
             transactions: mergedTransactions,
@@ -1314,6 +1406,29 @@ export default function App() {
     setActiveView('dashboard');
   };
 
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-[#09111f] text-white flex flex-col items-center justify-center gap-4 px-4">
+        <DatamartLogo accentWord />
+        <div className="w-7 h-7 rounded-full border-2 border-[#ffc107] border-t-transparent animate-spin" />
+      </div>
+    );
+  }
+
+  if (!firebaseUser) {
+    return (
+      <AuthPage
+        busy={firebaseAuthBusy}
+        error={firebaseSyncError}
+        onClearError={() => setFirebaseSyncError(null)}
+        onEmailSignIn={handleEmailSignIn}
+        onEmailSignUp={handleEmailSignUp}
+        onGoogleSignIn={handleFirebaseSignIn}
+        onForgotPassword={handleForgotPassword}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen bg-[#09111f] text-white flex flex-col">
       <Header
@@ -1338,6 +1453,7 @@ export default function App() {
         onMarkAllRead={handleMarkAllRead}
         balance={state.balance}
         userName={state.profile.name}
+        onSignOut={() => void handleFirebaseSignOut()}
       />
 
       <main className="flex-1 w-full max-w-[1280px] mx-auto px-3.5 sm:px-6 lg:px-8 pt-3.5 sm:pt-4 pb-6">

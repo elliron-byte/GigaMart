@@ -14,6 +14,7 @@ import {
   Wallet,
   CheckCheck,
   MessageSquare,
+  LogOut,
 } from 'lucide-react';
 import { DatamartLogo, WhatsAppGlyph } from './BrandLogos';
 import { ActiveView, NotificationItem } from '../types';
@@ -30,6 +31,7 @@ interface HeaderProps {
   onMarkAllRead: () => void;
   balance: number;
   userName: string;
+  onSignOut?: () => void;
 }
 
 export function Header({
@@ -44,6 +46,7 @@ export function Header({
   onMarkAllRead,
   balance,
   userName,
+  onSignOut,
 }: HeaderProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
@@ -287,6 +290,19 @@ export function Header({
                   <HelpCircle className="w-4 h-4 shrink-0" />
                   <span>Need Help & Guides</span>
                 </button>
+                {onSignOut && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDrawerOpen(false);
+                      onSignOut();
+                    }}
+                    className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-rose-300 hover:bg-rose-500/10 cursor-pointer"
+                  >
+                    <LogOut className="w-4 h-4 shrink-0" />
+                    <span>Sign Out</span>
+                  </button>
+                )}
               </div>
             </nav>
 
