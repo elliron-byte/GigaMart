@@ -127,8 +127,7 @@ export function DepositView({
       ? `${amountValue.toFixed(2)}|${trimmedEmail}|${cleanPhone.length === 10 ? cleanPhone : ''}`
       : '';
   const preInitReady = Boolean(
-    paystackConfigured &&
-      paystackInit &&
+    paystackInit &&
       initKey &&
       paystackInitKey === initKey &&
       isSafePaystackUrl(paystackInit.authorizationUrl)
@@ -139,13 +138,7 @@ export function DepositView({
   // Pre-initialize Paystack checkout once a valid deposit amount and email are entered
   // so tapping Pay opens the Paystack gateway directly in a single click.
   useEffect(() => {
-    if (
-      step !== 'amount' ||
-      !paystackConfigured ||
-      !initKey ||
-      waitingForPaystack ||
-      doneInfo
-    ) {
+    if (step !== 'amount' || !initKey || waitingForPaystack || doneInfo) {
       return;
     }
     if (paystackInit && paystackInitKey === initKey) return;
@@ -166,6 +159,9 @@ export function DepositView({
 
         if (!res.ok || !res.payload.data || !isSafePaystackUrl(res.payload.data.authorizationUrl)) {
           failedInitKeyRef.current = initKey;
+          if (res.payload.code === 'MISSING_PAYSTACK_KEY' && res.payload.message) {
+            setError(res.payload.message);
+          }
           return;
         }
 
@@ -188,7 +184,6 @@ export function DepositView({
     };
   }, [
     step,
-    paystackConfigured,
     initKey,
     waitingForPaystack,
     doneInfo,
@@ -234,71 +229,56 @@ export function DepositView({
       return;
     }
 
-    if (paystackConfigured) {
-      if (!hasValidCurrentEmail) {
-        setError('Enter a valid email address for your Paystack receipt.');
-        return;
-      }
-
-      if (preInitReady && paystackInit) {
-        if (!inIframe) {
-          window.location.assign(paystackInit.authorizationUrl);
-          return;
-        }
-        setWaitingForPaystack(true);
-        return;
-      }
-
-      failedInitKeyRef.current = '';
-      setSubmitting(true);
-      try {
-        const res = await initializePaystackPayment({
-          amount: amountValue,
-          email: trimmedEmail,
-          channel: 'mobile_money',
-          includeFee: true,
-          ...(cleanPhone.length === 10 ? { phone: cleanPhone } : {}),
-        });
-
-        if (!res.ok || !res.payload.data) {
-          setError(res.payload.message || 'Could not start Paystack checkout. Please try again.');
-          return;
-        }
-
-        const checkoutUrl = res.payload.data.authorizationUrl;
-        if (!isSafePaystackUrl(checkoutUrl)) {
-          setError('Received an invalid checkout URL from Paystack.');
-          return;
-        }
-
-        setPaystackInit(res.payload.data);
-        setPaystackInitKey(initKey);
-
-        // Navigate straight to Paystack when outside an iframe; otherwise show handoff card
-        if (!inIframe) {
-          window.location.assign(checkoutUrl);
-          return;
-        }
-        setWaitingForPaystack(true);
-      } catch {
-        setError('Network error while connecting to Paystack. Please try again.');
-      } finally {
-        setSubmitting(false);
-      }
+    if (!hasValidCurrentEmail) {
+      setError('Enter a valid email address for your Paystack receipt.');
       return;
     }
 
-    // Local preview fallback if PAYSTACK_SECRET_KEY is not configured
-    onConfirmDeposit({
-      amount: amountValue,
-      method: 'Paystack',
-      phone: defaultPhone || 'Paystack Checkout',
-    });
-    setDoneInfo({
-      amount: amountValue,
-      method: 'Paystack',
-      simulated: true,
-    });
+    if (preInitReady && paystackInit) {
+      if (!inIframe) {
+        window.location.assign(paystackInit.authorizationUrl);
+        return;
+      }
+      setWaitingForPaystack(true);
+      return;
+    }
+
+    failedInitKeyRef.current = '';
+    setSubmitting(true);
+    try {
+      const res = await initializePaystackPayment({
+        amount: amountValue,
+        email: trimmedEmail,
+        channel: 'mobile_money',
+        includeFee: true,
+        ...(cleanPhone.length === 10 ? { phone: cleanPhone } : {}),
+      });
+
+      if (!res.ok || !res.payload.data) {
+        setError(res.payload.message || 'Could not start Paystack checkout. Please try again.');
+        return;
+      }
+
+      const checkoutUrl = res.payload.data.authorizationUrl;
+      if (!isSafePaystackUrl(checkoutUrl)) {
+        setError('Received an invalid checkout URL from Paystack.');
+        return;
+      }
+
+      setPaystackInit(res.payload.data);
+      setPaystackInitKey(initKey);
+
+      // Navigate straight to Paystack when outside an iframe; otherwise show handoff card
+      if (!inIframe) {
+        window.location.assign(checkoutUrl);
+        return;
+      }
+      setWaitingForPaystack(true);
+    } catch {
+      setError('Network error while connecting to Paystack. Please try again.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   // Automatically check Paystack payment status while awaiting checkout completion
@@ -692,7 +672,7 @@ export function DepositView({
           </div>
 
           {/* Only show email input if account has no valid default email */}
-          {paystackConfigured && !hasValidDefaultEmail && (
+          {!hasValidDefaultEmail && (
             <div>
               <label
                 htmlFor="deposit-email-input"

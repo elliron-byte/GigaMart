@@ -218,6 +218,13 @@ export default function App() {
     setSelectedNetwork(null);
     setActiveView('deposit');
     window.scrollTo({ top: 0, behavior: 'smooth' });
+    void getApiConfigStatus().then((status) => {
+      setApiConfigured(status.configured);
+      setWithdrawalConfigured(status.withdrawalConfigured);
+      setWebhookConfigured(status.webhookConfigured);
+      setPaystackConfigured(status.paystackConfigured);
+      setPaystackMode(status.paystackMode);
+    });
   };
   const [profileOpen, setProfileOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
@@ -517,14 +524,25 @@ export default function App() {
       }
     });
 
-    getApiConfigStatus().then((status) => {
+    let cancelled = false;
+    let retryTimer: number | undefined;
+
+    const checkStatus = async (attempt = 0) => {
+      const status = await getApiConfigStatus();
+      if (cancelled) return;
       setApiConfigured(status.configured);
       setWithdrawalConfigured(status.withdrawalConfigured);
       setWebhookConfigured(status.webhookConfigured);
       setPaystackConfigured(status.paystackConfigured);
       setPaystackMode(status.paystackMode);
-      if (status.configured) {
+      if (status.configured && attempt === 0) {
         refreshLiveAccountData();
+      }
+
+      if (!status.paystackConfigured && attempt < 2) {
+        retryTimer = window.setTimeout(() => {
+          void checkStatus(attempt + 1);
+        }, attempt === 0 ? 2500 : 6000);
       }
 
       if (status.paystackConfigured && !paystackCallbackCheckedRef.current) {
@@ -583,7 +601,14 @@ export default function App() {
           }
         }
       }
-    });
+    };
+
+    void checkStatus();
+
+    const handleWindowFocus = () => {
+      void checkStatus(3);
+    };
+    window.addEventListener('focus', handleWindowFocus);
 
     void loadServiceAvailability();
     const availabilityInterval = setInterval(() => {
@@ -592,7 +617,14 @@ export default function App() {
       }
     }, 30_000);
 
-    return () => clearInterval(availabilityInterval);
+    return () => {
+      cancelled = true;
+      if (retryTimer !== undefined) {
+        window.clearTimeout(retryTimer);
+      }
+      window.removeEventListener('focus', handleWindowFocus);
+      clearInterval(availabilityInterval);
+    };
   }, []);
 
   useEffect(() => {

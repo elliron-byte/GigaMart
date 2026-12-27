@@ -77,7 +77,6 @@ export function BundlePaymentModal({
   phoneNumber,
   balance,
   defaultEmail = '',
-  paystackConfigured = false,
   onClose,
   onOpenDeposit,
   onDirectOwnerOrder,
@@ -190,11 +189,6 @@ export function BundlePaymentModal({
 
   const prepareMomoCheckout = useCallback(
     async (emailToUse: string): Promise<CustomerOrderInitData | null> => {
-      if (!paystackConfigured) {
-        setError('Paystack is not configured yet. Please use GigaMart Wallet or configure Paystack secrets.');
-        failedInitEmailRef.current = emailToUse;
-        return null;
-      }
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailToUse)) {
         setError('Enter a valid email address for your Paystack receipt.');
         return null;
@@ -240,13 +234,13 @@ export function BundlePaymentModal({
         setInitializingMomo(false);
       }
     },
-    [paystackConfigured, network, plan.gb, phoneNumber]
+    [network, plan.gb, phoneNumber]
   );
 
   // Pre-initialize Paystack checkout as soon as user opens Confirm MoMo Payment
   // so tapping Pay navigates directly with zero second payment prompt.
   useEffect(() => {
-    if (step !== 'confirm-momo' || !paystackConfigured || !hasValidCurrentEmail) return;
+    if (step !== 'confirm-momo' || !hasValidCurrentEmail) return;
     if (paystackInit && lastInitEmailRef.current === trimmedEmail) return;
     if (failedInitEmailRef.current === trimmedEmail) return;
     if (initializingMomo) return;
@@ -259,7 +253,6 @@ export function BundlePaymentModal({
     return () => window.clearTimeout(timer);
   }, [
     step,
-    paystackConfigured,
     hasValidCurrentEmail,
     hasValidDefaultEmail,
     defaultEmail,
@@ -572,7 +565,7 @@ export function BundlePaymentModal({
                 </p>
               </div>
 
-              {paystackConfigured && !hasValidDefaultEmail && (
+              {!hasValidDefaultEmail && (
                 <div>
                   <label className="block text-xs font-bold text-slate-300 mb-1.5">
                     Email Address (Paystack Receipt)
