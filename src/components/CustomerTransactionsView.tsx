@@ -459,7 +459,7 @@ export function CustomerTransactionsView({
                 }}
                 className={`px-4 py-2 rounded-xl text-[13.5px] font-bold transition-colors cursor-pointer ${
                   active
-                    ? 'bg-[#1a3353] text-white shadow-sm'
+                    ? 'dm-keep-dark bg-[#1a3353] text-white shadow-sm'
                     : 'text-slate-400 hover:text-white hover:bg-white/[0.04]'
                 }`}
               >
@@ -475,7 +475,7 @@ export function CustomerTransactionsView({
           aria-label="Filter transactions"
           className={`w-9 h-9 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
             filterOpen || statusFilter !== 'ALL' || searchQuery
-              ? 'bg-[#1a3353] text-white'
+              ? 'dm-keep-dark bg-[#1a3353] text-white'
               : 'text-slate-400 hover:text-white hover:bg-white/[0.05]'
           }`}
         >
@@ -529,7 +529,7 @@ export function CustomerTransactionsView({
       {(activeTab === 'deposits' || activeTab === 'all') && (
         <>
           {/* WALLET BALANCE Dark Navy Banner */}
-          <section className="rounded-[18px] bg-gradient-to-br from-[#173254] to-[#112642] border border-white/[0.08] py-6 px-5 text-center shadow-lg shadow-black/25">
+          <section className="dm-keep-dark rounded-[18px] bg-gradient-to-br from-[#173254] to-[#112642] border border-white/[0.08] py-6 px-5 text-center shadow-lg shadow-black/25">
             <p className="text-[11px] font-bold uppercase tracking-widest text-slate-300/80">
               Wallet Balance
             </p>

@@ -226,7 +226,7 @@ export function OrdersView({
       const res = await checkOrderStatus(ref);
       setStatusError(
         res.payload.message ||
-          'Add DATAMART_API_KEY in AI Studio Secrets to look up live DataMart order references.'
+          'Add DATAMART_API_KEY in AI Studio Secrets to look up live GigaMart order references.'
       );
     } catch {
       setStatusError('Could not reach the order status server. Please retry.');
@@ -1726,7 +1726,7 @@ export function AgentStoreView({
   const [copied, setCopied] = useState(false);
   const [savedToast, setSavedToast] = useState(false);
 
-  const storeUrl = `https://datamartgh.shop/store/${draft.slug || 'my-shop'}`;
+  const storeUrl = `https://gigamartgh.shop/store/${draft.slug || 'my-shop'}`;
 
   const samplePlans = plans.filter((p) =>
     ['mtn-1', 'mtn-5', 'mtn-10', 'atigo-5', 'at-5', 'telecel-10', 'tc-10', 'chk-wassce'].includes(

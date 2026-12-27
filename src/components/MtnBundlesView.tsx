@@ -246,7 +246,7 @@ export function MtnBundlesView({
   return (
     <div className="space-y-3.5 sm:space-y-4">
       {/* 1. Golden MTN Hero Banner */}
-      <section className="bg-gradient-to-br from-[#ffc400] via-[#ffb300] to-[#ff9f00] rounded-[18px] px-4 py-4 sm:px-6 sm:py-5 shadow-xl shadow-black/25">
+      <section className="dm-keep-dark bg-gradient-to-br from-[#ffc400] via-[#ffb300] to-[#ff9f00] rounded-[18px] px-4 py-4 sm:px-6 sm:py-5 shadow-xl shadow-black/25">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3.5 min-w-0">
             <div className="w-[62px] h-[38px] sm:w-[70px] sm:h-[42px] rounded-full border-[2.6px] border-[#0a0a0a] flex items-center justify-center shrink-0">
@@ -342,7 +342,7 @@ export function MtnBundlesView({
           className="w-full px-4 py-3.5 flex items-center justify-between gap-3 hover:bg-white/[0.02] transition-colors text-left cursor-pointer"
         >
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-[#272a33] flex items-center justify-center shrink-0 text-[#ffc107]">
+            <div className="dm-keep-dark w-10 h-10 rounded-xl bg-[#272a33] flex items-center justify-center shrink-0 text-[#ffc107]">
               <SearchCheck className="w-5 h-5" />
             </div>
             <div className="min-w-0">
@@ -444,7 +444,7 @@ export function MtnBundlesView({
       </section>
 
       {/* 3. December Promo Countdown Banner */}
-      <section className="rounded-[14px] bg-[#161e2e] border-[1.5px] border-[#ef4444]/85 px-4 py-3.5 sm:px-5 sm:py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
+      <section className="dm-keep-dark rounded-[14px] bg-[#161e2e] border-[1.5px] border-[#ef4444]/85 px-4 py-3.5 sm:px-5 sm:py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
         <div>
           <div className="flex items-center gap-1.5 text-[14px] font-extrabold text-[#ef4444]">
             <Flame className="w-4 h-4 fill-[#f97316] text-[#f97316] shrink-0" />
@@ -479,7 +479,7 @@ export function MtnBundlesView({
       </section>
 
       {/* 4. Custom Green Delivery Tracker Box (live-polled from GET /api/delivery-tracker when configured) */}
-      <section className="rounded-[14px] bg-[#0a2224] border border-[#00c853]/35 p-4 sm:p-5 space-y-3">
+      <section className="dm-keep-dark rounded-[14px] bg-[#0a2224] border border-[#00c853]/35 p-4 sm:p-5 space-y-3">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div>
             <p className="text-[13.5px] sm:text-[14.5px] font-bold text-[#22c55e]">
@@ -641,7 +641,7 @@ export function MtnBundlesView({
       </section>
 
       {/* 5. Warning Strip */}
-      <div className="rounded-[12px] bg-[#26141a]/80 border border-[#ef4444]/40 px-4 py-2.5 text-center text-[12.5px] text-rose-200/90">
+      <div className="dm-keep-dark rounded-[12px] bg-[#26141a]/80 border border-[#ef4444]/40 px-4 py-2.5 text-center text-[12.5px] text-rose-200/90">
         Delivery times vary • No refunds for wrong numbers •{' '}
         <button
           type="button"

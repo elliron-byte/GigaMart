@@ -57,7 +57,7 @@ function isSafeHttpsUrl(rawUrl: string): boolean {
 function PaystackMark() {
   return (
     <div
-      className="w-12 h-12 rounded-2xl bg-[#041d2e] border border-sky-400/25 flex flex-col items-start justify-center gap-[4px] px-2.5 shrink-0 shadow-inner"
+      className="dm-keep-dark w-12 h-12 rounded-2xl bg-[#041d2e] border border-sky-400/25 flex flex-col items-start justify-center gap-[4px] px-2.5 shrink-0 shadow-inner"
       aria-hidden="true"
     >
       <span className="h-[3.5px] w-7 rounded-full bg-[#38bdf8]" />

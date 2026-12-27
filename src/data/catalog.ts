@@ -119,7 +119,7 @@ export const DEPOSIT_PRESETS = [10, 20, 50, 100, 200, 500];
 export const INITIAL_NOTIFICATIONS: NotificationItem[] = [
   {
     id: 'n-1',
-    title: 'Welcome to Datamart GH',
+    title: 'Welcome to GigaMart',
     message: 'Top up your wallet anytime using Mobile Money to start placing instant data orders.',
     time: 'Just now',
     read: false,
@@ -142,7 +142,7 @@ export const INITIAL_NOTIFICATIONS: NotificationItem[] = [
 
 export const FAQ_ITEMS = [
   {
-    q: 'How do I fund my Datamart wallet?',
+    q: 'How do I fund my GigaMart wallet?',
     a: 'Click the green Deposit Now button on your dashboard, select your preferred Mobile Money network or card, enter the amount in GHS, and confirm to credit your balance.',
   },
   {

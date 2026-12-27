@@ -1,6 +1,8 @@
 import {
   User,
   createUserWithEmailAndPassword,
+  deleteUser,
+  getAdditionalUserInfo,
   onAuthStateChanged,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
@@ -93,8 +95,25 @@ export function subscribeFirebaseAuth(cb: (user: User | null) => void): () => vo
   return onAuthStateChanged(auth, cb);
 }
 
+export const ACCOUNT_NOT_REGISTERED_CODE = 'ACCOUNT_NOT_REGISTERED';
+
 export async function signInWithGoogleAccount(): Promise<User> {
   const cred = await signInWithPopup(auth, googleProvider);
+  return cred.user;
+}
+
+export async function signInWithGoogleIfRegistered(): Promise<User> {
+  const cred = await signInWithPopup(auth, googleProvider);
+  const info = getAdditionalUserInfo(cred);
+  const existingSettings = await loadCloudUserSettings(cred.user.uid);
+  if (!existingSettings) {
+    if (info?.isNewUser) {
+      await deleteUser(cred.user).catch(() => signOut(auth));
+    } else {
+      await signOut(auth).catch(() => undefined);
+    }
+    throw new Error(ACCOUNT_NOT_REGISTERED_CODE);
+  }
   return cred.user;
 }
 
@@ -151,11 +170,18 @@ export function formatFirebaseAuthError(err: unknown, fallback = 'Authentication
       return 'Popup was blocked by your browser. Please allow popups and try again.';
     case 'auth/too-many-requests':
       return 'Too many attempts. Please wait a moment and try again.';
+    case 'auth/unauthorized-domain': {
+      const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+      return `Google sign-in is blocked because "${host}" is not listed in Firebase Authorized Domains. Add it in Firebase Console → Authentication → Settings → Authorized domains.`;
+    }
     case 'auth/operation-not-allowed':
       return 'This sign-in method is not enabled yet in Firebase Console → Authentication → Sign-in method.';
     case 'auth/network-request-failed':
       return 'Network error while connecting to Firebase. Check your internet connection.';
     default:
+      if (err instanceof Error && err.message === ACCOUNT_NOT_REGISTERED_CODE) {
+        return 'No account found for this Google email. Please create an account first before signing in with Google.';
+      }
       if (err instanceof Error && err.message) {
         return err.message;
       }

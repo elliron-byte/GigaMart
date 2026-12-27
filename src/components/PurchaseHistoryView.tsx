@@ -196,7 +196,7 @@ export function PurchaseHistoryView({
   apiConfigured = false,
   webhookConfigured = false,
   datamartUserId = '',
-  storeName = 'Datamart GH',
+  storeName = 'GigaMart',
   supportWhatsapp = '',
   onBack,
   onPlaceNewOrder,
@@ -638,7 +638,7 @@ export function PurchaseHistoryView({
         return;
       }
 
-      setLookupError('Connect DATAMART_API_KEY in Secrets to look up live DataMart order references.');
+      setLookupError('Connect DATAMART_API_KEY in Secrets to look up live GigaMart order references.');
     } catch {
       setLookupError('Could not reach the order status server. Please retry.');
     } finally {
@@ -815,7 +815,7 @@ export function PurchaseHistoryView({
               : trackerError
               ? trackerError
               : apiConfigured
-              ? 'Loading live delivery queue status from DataMart...'
+              ? 'Loading live delivery queue status from GigaMart...'
               : 'Connect DATAMART_API_KEY in Secrets to see live delivery progress and queue speeds.'}
           </p>
         </div>

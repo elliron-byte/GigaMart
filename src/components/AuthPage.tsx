@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Eye,
   EyeOff,
@@ -7,14 +7,20 @@ import {
   Phone,
   ShieldCheck,
   Sparkles,
+  Sun,
+  Moon,
   User as UserIcon,
   Zap,
 } from 'lucide-react';
-import { DatamartLogo } from './BrandLogos';
+import { GigaMartLogo } from './BrandLogos';
+import { ColorMode } from '../types';
 
 interface AuthPageProps {
   busy: boolean;
   error: string | null;
+  colorMode: ColorMode;
+  onToggleColorMode: () => void;
+  switchToSignupSignal?: number;
   onClearError: () => void;
   onEmailSignIn: (email: string, password: string) => Promise<void>;
   onEmailSignUp: (payload: {
@@ -23,13 +29,16 @@ interface AuthPageProps {
     phone: string;
     password: string;
   }) => Promise<void>;
-  onGoogleSignIn: () => Promise<void>;
+  onGoogleSignIn: (mode: 'signin' | 'signup') => Promise<void>;
   onForgotPassword: (email: string) => Promise<boolean>;
 }
 
 export function AuthPage({
   busy,
   error,
+  colorMode,
+  onToggleColorMode,
+  switchToSignupSignal = 0,
   onClearError,
   onEmailSignIn,
   onEmailSignUp,
@@ -45,6 +54,12 @@ export function AuthPage({
   const [showPassword, setShowPassword] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [resetNotice, setResetNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (switchToSignupSignal > 0) {
+      setMode('signup');
+    }
+  }, [switchToSignupSignal]);
 
   const switchMode = (next: 'signin' | 'signup') => {
     setMode(next);
@@ -117,11 +132,32 @@ export function AuthPage({
     <div className="min-h-screen bg-[#09111f] text-white flex flex-col">
       <div className="dm-rainbow-strip h-[4px]" aria-hidden="true" />
 
-      <main className="flex-1 w-full max-w-[1060px] mx-auto px-4 sm:px-6 py-8 sm:py-12 flex items-center">
+      <div className="w-full max-w-[1060px] mx-auto px-4 sm:px-6 pt-5 flex items-center justify-between gap-4">
+        <GigaMartLogo />
+        <button
+          type="button"
+          onClick={onToggleColorMode}
+          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#131d2f] border border-white/10 text-xs font-bold text-slate-200 hover:bg-white/[0.06] transition-colors cursor-pointer"
+          aria-label={colorMode === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+        >
+          {colorMode === 'dark' ? (
+            <>
+              <Sun className="w-4 h-4 text-[#ffc107]" />
+              <span>Light Mode</span>
+            </>
+          ) : (
+            <>
+              <Moon className="w-4 h-4 text-slate-700" />
+              <span>Dark Mode</span>
+            </>
+          )}
+        </button>
+      </div>
+
+      <main className="flex-1 w-full max-w-[1060px] mx-auto px-4 sm:px-6 py-6 sm:py-10 flex items-center">
         <div className="w-full grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-center">
           {/* Left Showcase */}
           <div className="lg:col-span-6 space-y-6">
-            <DatamartLogo accentWord />
 
             <div className="space-y-3">
               <h1 className="text-3xl sm:text-4xl font-black tracking-tight text-white leading-[1.12]">
@@ -129,7 +165,7 @@ export function AuthPage({
                 <span className="text-[#ffc107]">Smart Wallet Portal</span>
               </h1>
               <p className="text-sm sm:text-base text-slate-300 leading-relaxed max-w-lg">
-                Sign in or create your Datamart GH account to buy MTN, ATigo &amp; Telecel data
+                Sign in or create your GigaMart account to buy MTN, ATigo &amp; Telecel data
                 bundles, verify recipient numbers, and sync your orders and wallet transactions
                 across devices.
               </p>
@@ -384,9 +420,9 @@ export function AuthPage({
                     setLocalError(null);
                     setResetNotice(null);
                     onClearError();
-                    void onGoogleSignIn();
+                    void onGoogleSignIn(mode);
                   }}
-                  className="w-full py-2.5 px-4 rounded-xl bg-white text-[#111827] hover:bg-slate-100 active:scale-[0.99] transition text-sm font-bold flex items-center justify-center gap-2.5 shadow-sm disabled:opacity-60 cursor-pointer"
+                  className="w-full py-2.5 px-4 rounded-xl bg-white text-[#111827] border border-white/15 hover:bg-slate-100 active:scale-[0.99] transition text-sm font-bold flex items-center justify-center gap-2.5 shadow-sm disabled:opacity-60 cursor-pointer"
                 >
                   <svg viewBox="0 0 24 24" className="w-4.5 h-4.5 shrink-0" aria-hidden="true">
                     <path
@@ -408,6 +444,11 @@ export function AuthPage({
                   </svg>
                   <span>Continue with Google</span>
                 </button>
+                <p className="mt-2.5 text-center text-[11px] text-slate-400">
+                  {mode === 'signin'
+                    ? 'Only registered accounts can continue with Google here. New? Switch to Create Account.'
+                    : 'Create your account with the form above or register with Google.'}
+                </p>
               </div>
             </div>
           </div>

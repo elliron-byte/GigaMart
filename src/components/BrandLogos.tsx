@@ -1,54 +1,33 @@
-export function DatamartLogo({ showHat = true, accentWord = false }: { showHat?: boolean; accentWord?: boolean } = {}) {
+export function GigaMartLogo({
+  size = 'md',
+}: {
+  showHat?: boolean;
+  accentWord?: boolean;
+  size?: 'sm' | 'md' | 'lg';
+} = {}) {
+  const heightClass =
+    size === 'sm'
+      ? 'h-6 sm:h-7'
+      : size === 'lg'
+      ? 'h-9 sm:h-11'
+      : 'h-7 sm:h-8';
+  const paddingClass =
+    size === 'lg' ? 'px-3.5 py-1.5 rounded-2xl' : 'px-2.5 py-1 rounded-xl';
+
   return (
-    <div className="flex items-center gap-1.5 select-none whitespace-nowrap shrink-0">
-      <div className="relative w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center">
-        {/* Main dark blue circular chart icon */}
-        <svg viewBox="0 0 44 44" className="w-8 h-8 sm:w-9 sm:h-9" aria-hidden="true">
-          <defs>
-            <linearGradient id="dmCircleGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-              <stop offset="0%" stopColor="#2563eb" />
-              <stop offset="100%" stopColor="#0f3f9e" />
-            </linearGradient>
-          </defs>
-          <circle cx="22" cy={showHat ? '24' : '22'} r="15.5" fill="url(#dmCircleGrad)" stroke="#38bdf8" strokeWidth="1.2" />
-          {/* Rising bars */}
-          <rect x="13.5" y={showHat ? '25' : '23'} width="3.8" height="7" rx="1.2" fill="#ffffff" />
-          <rect x="19.6" y={showHat ? '21' : '19'} width="3.8" height="11" rx="1.2" fill="#ffffff" />
-          <rect x="25.7" y={showHat ? '17' : '15'} width="3.8" height="15" rx="1.2" fill="#ffffff" />
-          {/* Gold swoosh arrow */}
-          <path
-            d={
-              showHat
-                ? 'M11.5 24.5 C16 28.5, 25 27.5, 31.5 19'
-                : 'M11.5 22.5 C16 26.5, 25 25.5, 31.5 17'
-            }
-            fill="none"
-            stroke="#ffc107"
-            strokeWidth="2.4"
-            strokeLinecap="round"
-          />
-          <circle cx="31.5" cy={showHat ? '18.6' : '16.6'} r="1.9" fill="#ffc107" />
-          {showHat && (
-            <g transform="translate(2, 1) rotate(-18 15 10)">
-              <path
-                d="M5 14 C7 4, 17 1, 26 8 C23 9, 20 11, 18 14 Z"
-                fill="#e11d48"
-              />
-              <circle cx="26.5" cy="8.5" r="2.8" fill="#ffffff" />
-              <rect x="3.5" y="12.5" width="16" height="4.2" rx="2.1" fill="#ffffff" />
-            </g>
-          )}
-        </svg>
-      </div>
-      <div className="flex items-baseline leading-none">
-        <span className="text-[18px] sm:text-[19px] font-extrabold tracking-tight text-white">
-          Data<span className={accentWord ? 'text-[#f59e0b]' : ''}>mart</span>
-        </span>
-        <span className="text-[11px] font-bold tracking-wide text-slate-300 ml-1">GH</span>
-      </div>
+    <div
+      className={`inline-flex items-center justify-center bg-white border border-slate-200/80 shadow-sm select-none shrink-0 ${paddingClass}`}
+    >
+      <img
+        src="/assets/aistudio/IMG-20261226-WA0004_a34ccfbc.jpg"
+        alt="GigaMart"
+        className={`${heightClass} w-auto object-contain block`}
+      />
     </div>
   );
 }
+
+export const DatamartLogo = GigaMartLogo;
 
 export function MtnLogo({ compact = false }: { compact?: boolean } = {}) {
   return (

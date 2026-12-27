@@ -53,7 +53,7 @@ export function QuickActionsCard({ onAction }: QuickActionsCardProps) {
             const iconBoxClass =
               variant === 'gold-icon'
                 ? 'text-[#0c1424]'
-                : 'bg-[#121a28] text-[#ffc107]';
+                : 'dm-keep-dark bg-[#121a28] text-[#ffc107]';
 
             return (
               <button

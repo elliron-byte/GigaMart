@@ -33,7 +33,7 @@ export function NetworkMaintenanceNotice({
               Temporarily Under Maintenance
             </h2>
             <p className="text-[12.5px] text-amber-100/90 mt-1 leading-relaxed">
-              {networkLabel} data orders are temporarily paused while DataMart completes network
+              {networkLabel} data orders are temporarily paused while GigaMart completes network
               maintenance. Other operational networks remain available and ordering will resume
               automatically once service returns.
             </p>

@@ -1,5 +1,5 @@
 import { Mail, MapPin, Clock } from 'lucide-react';
-import { DatamartLogo, WhatsAppGlyph } from './BrandLogos';
+import { GigaMartLogo, WhatsAppGlyph } from './BrandLogos';
 import { ActiveView, NetworkId } from '../types';
 
 interface FooterProps {
@@ -23,7 +23,7 @@ export function Footer({
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-8">
           {/* Column 1: Brand & WhatsApp Channel CTA */}
           <div>
-            <DatamartLogo showHat={false} accentWord />
+            <GigaMartLogo />
             <p className="mt-3 text-[13px] text-slate-400 leading-relaxed max-w-[260px]">
               Your trusted source for affordable data bundles in Ghana. Fast, reliable, and secure.
             </p>
@@ -160,21 +160,21 @@ export function Footer({
             </h3>
             <ul className="space-y-3 text-[13px]">
               <li className="flex items-start gap-2.5">
-                <span className="w-7 h-7 rounded-lg bg-[#162033] border border-white/[0.06] flex items-center justify-center shrink-0 mt-0.5">
+                <span className="dm-keep-dark w-7 h-7 rounded-lg bg-[#162033] border border-white/[0.06] flex items-center justify-center shrink-0 mt-0.5">
                   <Mail className="w-3.5 h-3.5" style={{ color: 'var(--dm-accent-solid)' }} />
                 </span>
                 <div>
                   <span className="block text-[11px] text-slate-400">Email</span>
                   <a
-                    href="mailto:support@datamartgh.shop"
+                    href="mailto:support@gigamartgh.shop"
                     className="text-slate-200 hover:text-white font-medium"
                   >
-                    support@datamartgh.shop
+                    support@gigamartgh.shop
                   </a>
                 </div>
               </li>
               <li className="flex items-start gap-2.5">
-                <span className="w-7 h-7 rounded-lg bg-[#162033] border border-white/[0.06] flex items-center justify-center shrink-0 mt-0.5">
+                <span className="dm-keep-dark w-7 h-7 rounded-lg bg-[#162033] border border-white/[0.06] flex items-center justify-center shrink-0 mt-0.5">
                   <MapPin className="w-3.5 h-3.5" style={{ color: 'var(--dm-accent-solid)' }} />
                 </span>
                 <div>
@@ -183,7 +183,7 @@ export function Footer({
                 </div>
               </li>
               <li className="flex items-start gap-2.5">
-                <span className="w-7 h-7 rounded-lg bg-[#162033] border border-white/[0.06] flex items-center justify-center shrink-0 mt-0.5">
+                <span className="dm-keep-dark w-7 h-7 rounded-lg bg-[#162033] border border-white/[0.06] flex items-center justify-center shrink-0 mt-0.5">
                   <Clock className="w-3.5 h-3.5" style={{ color: 'var(--dm-accent-solid)' }} />
                 </span>
                 <div>
@@ -196,7 +196,7 @@ export function Footer({
         </div>
 
         <div className="mt-8 pt-5 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-3 text-[12px] text-slate-400">
-          <span>© 2026 DataMart Ghana. All rights reserved.</span>
+          <span>© 2026 GigaMart Ghana. All rights reserved.</span>
           <div className="flex items-center gap-5">
             <button
               type="button"

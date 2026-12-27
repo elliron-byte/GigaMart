@@ -15,12 +15,16 @@ import {
   CheckCheck,
   MessageSquare,
   LogOut,
+  Sun,
+  Moon,
 } from 'lucide-react';
-import { DatamartLogo, WhatsAppGlyph } from './BrandLogos';
-import { ActiveView, NotificationItem } from '../types';
+import { GigaMartLogo, WhatsAppGlyph } from './BrandLogos';
+import { ActiveView, ColorMode, NotificationItem } from '../types';
 
 interface HeaderProps {
   activeView: ActiveView;
+  colorMode: ColorMode;
+  onToggleColorMode: () => void;
   onNavigate: (view: ActiveView) => void;
   onOpenDeposit: () => void;
   onOpenProfile: () => void;
@@ -36,6 +40,8 @@ interface HeaderProps {
 
 export function Header({
   activeView,
+  colorMode,
+  onToggleColorMode,
   onNavigate,
   onOpenDeposit,
   onOpenProfile,
@@ -85,9 +91,9 @@ export function Header({
             type="button"
             onClick={() => onNavigate('dashboard')}
             className="flex items-center focus-visible:outline-2 focus-visible:outline-offset-4 rounded-lg transition-opacity hover:opacity-90 cursor-pointer"
-            aria-label="Go to Datamart GH dashboard"
+            aria-label="Go to GigaMart dashboard"
           >
-            <DatamartLogo />
+            <GigaMartLogo />
           </button>
 
           <div className="flex items-center gap-1 sm:gap-2 shrink-0">
@@ -181,6 +187,21 @@ export function Header({
               <CreditCard className="w-[20px] h-[20px]" strokeWidth={1.85} />
             </button>
 
+            {/* Dark / Light Mode Toggle */}
+            <button
+              type="button"
+              onClick={onToggleColorMode}
+              className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl flex items-center justify-center text-slate-200 hover:bg-white/[0.07] transition-colors cursor-pointer"
+              aria-label={colorMode === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+              title={colorMode === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+            >
+              {colorMode === 'dark' ? (
+                <Sun className="w-[19px] h-[19px] text-[#ffc107]" strokeWidth={1.95} />
+              ) : (
+                <Moon className="w-[19px] h-[19px] text-slate-700" strokeWidth={1.95} />
+              )}
+            </button>
+
             <div className="w-px h-6 bg-white/15 mx-1" aria-hidden="true" />
 
             {/* Golden Hamburger Menu Button */}
@@ -206,7 +227,7 @@ export function Header({
           />
           <aside className="relative w-full max-w-[300px] h-full bg-[#0e1729] border-l border-white/10 shadow-2xl flex flex-col">
             <div className="px-5 h-[68px] border-b border-white/[0.08] flex items-center justify-between">
-              <DatamartLogo />
+              <GigaMartLogo />
               <button
                 type="button"
                 onClick={() => setDrawerOpen(false)}
@@ -270,6 +291,23 @@ export function Header({
               <div className="pt-3 mt-3 border-t border-white/[0.08] space-y-1">
                 <button
                   type="button"
+                  onClick={onToggleColorMode}
+                  className="w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-slate-200 hover:bg-white/[0.06] cursor-pointer"
+                >
+                  <span className="flex items-center gap-3">
+                    {colorMode === 'dark' ? (
+                      <Sun className="w-4 h-4 shrink-0 text-[#ffc107]" />
+                    ) : (
+                      <Moon className="w-4 h-4 shrink-0" />
+                    )}
+                    <span>{colorMode === 'dark' ? 'Light Mode' : 'Dark Mode'}</span>
+                  </span>
+                  <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-white/[0.08] text-slate-300">
+                    {colorMode === 'dark' ? 'Dark' : 'Light'}
+                  </span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => {
                     setDrawerOpen(false);
                     onOpenProfile();
@@ -307,7 +345,7 @@ export function Header({
             </nav>
 
             <div className="px-5 py-3.5 border-t border-white/[0.08] text-xs text-slate-400">
-              DataMart Ghana · Instant 24/7 Portal
+              GigaMart Ghana · Instant 24/7 Portal
             </div>
           </aside>
         </div>

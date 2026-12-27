@@ -67,7 +67,7 @@ export function HeroBanner({
       : 'Welcome back to GigaMart';
 
   return (
-    <section className="dm-accent-banner rounded-[18px] px-4 py-4 sm:px-6 sm:py-5 shadow-xl shadow-black/25">
+    <section className="dm-accent-banner dm-keep-dark rounded-[18px] px-4 py-4 sm:px-6 sm:py-5 shadow-xl shadow-black/25">
       {/* Top Row: Greeting & Circular Action Icons */}
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">

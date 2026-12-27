@@ -112,8 +112,8 @@ export function BundlePaymentModal({
     network === 'MTN'
       ? 'bg-[#ffc107] text-[#0c1424]'
       : network === 'Telecel'
-      ? 'bg-[#e60000] text-white'
-      : 'bg-[#0070d1] text-white';
+      ? 'dm-keep-dark bg-[#e60000] text-white'
+      : 'dm-keep-dark bg-[#0070d1] text-white';
 
   const headerSubClass =
     network === 'MTN' ? 'text-[#0c1424]/75' : 'text-white/80';
@@ -121,21 +121,21 @@ export function BundlePaymentModal({
   const closeBtnClass =
     network === 'MTN'
       ? 'bg-black/10 hover:bg-black/20 text-[#0c1424]'
-      : 'bg-white/15 hover:bg-white/25 text-white';
+      : 'dm-keep-dark bg-white/15 hover:bg-white/25 text-white';
 
   const highlightCardClass =
     network === 'MTN'
       ? 'bg-[#ffc107] text-[#0c1424]'
       : network === 'Telecel'
-      ? 'bg-[#e60000] text-white'
-      : 'bg-[#0070d1] text-white';
+      ? 'dm-keep-dark bg-[#e60000] text-white'
+      : 'dm-keep-dark bg-[#0070d1] text-white';
 
   const primaryPayBtnClass =
     network === 'MTN'
       ? 'bg-[#ffc107] hover:brightness-105 text-[#0c1424]'
       : network === 'Telecel'
-      ? 'bg-[#e60000] hover:bg-[#cf0010] text-white'
-      : 'bg-[#0070d1] hover:bg-[#005fb3] text-white';
+      ? 'dm-keep-dark bg-[#e60000] hover:bg-[#cf0010] text-white'
+      : 'dm-keep-dark bg-[#0070d1] hover:bg-[#005fb3] text-white';
 
   const logo =
     network === 'MTN' ? (
@@ -174,7 +174,7 @@ export function BundlePaymentModal({
           : Number(Math.max(0, balance - charged).toFixed(2));
       setDoneInfo({
         title: 'Successful!',
-        subtitle: `${networkDisplayName} ${plan.label} has been sent to ${phoneNumber}. GH₵ ${charged.toFixed(2)} deducted from your DataMart wallet.`,
+        subtitle: `${networkDisplayName} ${plan.label} has been sent to ${phoneNumber}. GH₵ ${charged.toFixed(2)} deducted from your GigaMart wallet.`,
         reference: res.orderReference,
         remainingBalance: nextBal,
       });
@@ -189,7 +189,7 @@ export function BundlePaymentModal({
   const prepareMomoCheckout = useCallback(
     async (emailToUse: string): Promise<CustomerOrderInitData | null> => {
       if (!paystackConfigured) {
-        setError('Paystack is not configured yet. Please use DataMart Wallet or configure Paystack secrets.');
+        setError('Paystack is not configured yet. Please use GigaMart Wallet or configure Paystack secrets.');
         failedInitEmailRef.current = emailToUse;
         return null;
       }
@@ -374,7 +374,7 @@ export function BundlePaymentModal({
               </p>
 
               <div className="space-y-3">
-                {/* Option 1: DataMart Wallet */}
+                {/* Option 1: GigaMart Wallet */}
                 <button
                   type="button"
                   disabled={!hasEnoughBalance || submittingWallet}
@@ -406,7 +406,7 @@ export function BundlePaymentModal({
                             hasEnoughBalance ? 'text-white' : 'text-slate-300'
                           }`}
                         >
-                          DataMart Wallet
+                          GigaMart Wallet
                         </p>
                         <p className="text-[12.5px] text-slate-400 tabular-nums mt-0.5">
                           Balance: GH₵ {balance.toFixed(2)}

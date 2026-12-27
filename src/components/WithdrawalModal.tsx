@@ -452,7 +452,7 @@ export function WithdrawalModal({
                 <div className="rounded-xl bg-rose-500/10 border border-rose-500/35 p-3 text-xs text-rose-200 leading-relaxed">
                   <span className="font-bold text-rose-300">Stuck in processing?</span> If this
                   payout remains processing for more than 15 minutes, <strong>do not retry</strong>{' '}
-                  with a new payout — contact DataMart support with reference{' '}
+                  with a new payout — contact GigaMart support with reference{' '}
                   <span className="font-mono font-semibold text-white">
                     {activeRecord.reference}
                   </span>

@@ -429,7 +429,7 @@ export function CustomerCheckoutModal({
                 <>
                   <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-[11.5px] text-amber-200 leading-relaxed">
                     Add <span className="font-mono font-bold text-amber-100">PAYSTACK_SECRET_KEY</span>{' '}
-                    in AI Studio <strong>Secrets</strong> so customers pay first before DataMart
+                    in AI Studio <strong>Secrets</strong> so customers pay first before GigaMart
                     deducts wholesale from your wallet.
                   </div>
                   <div className="flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-[#0c1526] border border-white/[0.08]">

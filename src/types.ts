@@ -1,5 +1,7 @@
 export type NetworkId = 'MTN' | 'ATigo' | 'Telecel' | 'Checkers';
 
+export type ColorMode = 'dark' | 'light';
+
 export type AccentTheme =
   | 'gold'
   | 'pink'

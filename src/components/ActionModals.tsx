@@ -145,7 +145,7 @@ export function GamesModal({
   };
 
   return (
-    <ModalShell title="Datamart Lucky Games" icon={Target} onClose={onClose}>
+    <ModalShell title="GigaMart Lucky Games" icon={Target} onClose={onClose}>
       <p className="text-xs text-slate-300 text-center mb-4">
         Pick a mystery box to reveal a bonus credit.
       </p>
@@ -287,7 +287,7 @@ export function InfoDocModal({
   onClose: () => void;
 }) {
   const [copied, setCopied] = useState(false);
-  const referralLink = 'https://datamartgh.shop/ref/benedict';
+  const referralLink = 'https://gigamartgh.shop/ref/benedict';
 
   const copyRef = () => {
     navigator.clipboard?.writeText(referralLink);
@@ -297,7 +297,7 @@ export function InfoDocModal({
 
   const titleMap = {
     refer: 'Refer & Earn',
-    blog: 'Datamart GH Updates & Blog',
+    blog: 'GigaMart Updates & Blog',
     terms: 'Terms of Service',
     privacy: 'Privacy Policy',
   };
@@ -307,7 +307,7 @@ export function InfoDocModal({
       {doc === 'refer' && (
         <div className="space-y-3 text-xs text-slate-300 leading-relaxed">
           <p>
-            Invite fellow resellers to DataMart Ghana and earn a bonus commission on every bundle they purchase.
+            Invite fellow resellers to GigaMart Ghana and earn a bonus commission on every bundle they purchase.
           </p>
           <div className="flex items-center gap-2 p-2.5 rounded-xl bg-[#0c1526] border border-white/10">
             <span className="flex-1 font-mono text-[11px] text-[#ffc107] truncate">
@@ -342,7 +342,7 @@ export function InfoDocModal({
       )}
       {doc === 'terms' && (
         <p className="text-xs text-slate-300 leading-relaxed">
-          DataMart Ghana provides wholesale data bundles and WAEC result checkers for personal and reseller use. Always verify recipient numbers before confirming orders, as delivered network bundles cannot be reversed.
+          GigaMart Ghana provides wholesale data bundles and WAEC result checkers for personal and reseller use. Always verify recipient numbers before confirming orders, as delivered network bundles cannot be reversed.
         </p>
       )}
       {doc === 'privacy' && (

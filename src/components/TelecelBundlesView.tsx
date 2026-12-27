@@ -147,7 +147,7 @@ export function TelecelBundlesView({
   return (
     <div className="space-y-3.5 sm:space-y-4">
       {/* 1. Vibrant Red Telecel Hero Banner */}
-      <section className="rounded-[18px] bg-[#e60000] px-4 py-4 sm:px-6 sm:py-5 shadow-xl shadow-black/25">
+      <section className="dm-keep-dark rounded-[18px] bg-[#e60000] px-4 py-4 sm:px-6 sm:py-5 shadow-xl shadow-black/25">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3.5 min-w-0">
             <TelecelGhanaBadge size="md" />
@@ -229,7 +229,7 @@ export function TelecelBundlesView({
       />
 
       {/* 2. Custom Green Live Delivery Tracker Box */}
-      <section className="rounded-[14px] bg-[#0a2224] border border-[#00c853]/35 p-4 sm:p-5 space-y-3">
+      <section className="dm-keep-dark rounded-[14px] bg-[#0a2224] border border-[#00c853]/35 p-4 sm:p-5 space-y-3">
         <div>
           <p className="text-[13.5px] sm:text-[14.5px] font-bold text-[#22c55e]">
             {trackerData?.message ||
@@ -351,7 +351,7 @@ export function TelecelBundlesView({
       </section>
 
       {/* 3. Red Refund Notice Strip */}
-      <div className="rounded-[12px] bg-[#26141a]/80 border border-[#ef4444]/40 px-4 py-2.5 text-center text-[12.5px] text-rose-200/90">
+      <div className="dm-keep-dark rounded-[12px] bg-[#26141a]/80 border border-[#ef4444]/40 px-4 py-2.5 text-center text-[12.5px] text-rose-200/90">
         No refunds for wrong numbers ·{' '}
         <button
           type="button"
@@ -377,8 +377,8 @@ export function TelecelBundlesView({
                   isMaintenance
                     ? 'bg-[#1c2330] border border-amber-500/30 opacity-70 cursor-not-allowed'
                     : isExpanded
-                    ? 'bg-[#e60000] ring-2 ring-white/80 cursor-pointer'
-                    : 'bg-[#e60000] hover:bg-[#d60000] hover:-translate-y-0.5 active:translate-y-0 cursor-pointer'
+                    ? 'dm-keep-dark bg-[#e60000] ring-2 ring-white/80 cursor-pointer'
+                    : 'dm-keep-dark bg-[#e60000] hover:bg-[#d10000] hover:-translate-y-0.5 active:translate-y-0 cursor-pointer'
                 }`}
               >
                 <div className="px-4 pt-4 pb-5 sm:px-5 sm:pt-5 sm:pb-6 flex items-center justify-between gap-2">

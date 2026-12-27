@@ -8,8 +8,10 @@ import {
   MessageCircle,
   Cloud,
   LogOut,
+  Sun,
+  Moon,
 } from 'lucide-react';
-import { UserProfile } from '../types';
+import { ColorMode, UserProfile } from '../types';
 import { FAQ_ITEMS } from '../data/catalog';
 import { WhatsAppGlyph } from './BrandLogos';
 
@@ -22,6 +24,8 @@ interface FirebaseUserSummary {
 
 interface ProfileModalProps {
   profile: UserProfile;
+  colorMode?: ColorMode;
+  onChangeColorMode?: (mode: ColorMode) => void;
   onClose: () => void;
   onSave: (profile: UserProfile) => void;
   onResetDemoData: () => void;
@@ -34,6 +38,8 @@ interface ProfileModalProps {
 
 export function ProfileModal({
   profile,
+  colorMode = 'dark',
+  onChangeColorMode,
   onClose,
   onSave,
   onResetDemoData,
@@ -172,6 +178,40 @@ export function ProfileModal({
               </div>
             </div>
 
+            {onChangeColorMode && (
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                  Appearance
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onChangeColorMode('dark')}
+                    className={`py-2 rounded-xl text-xs font-bold border inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+                      colorMode === 'dark'
+                        ? 'bg-[#ffc107] text-[#0c1424] border-[#ffc107]'
+                        : 'bg-[#0c1526] text-slate-300 border-white/[0.08]'
+                    }`}
+                  >
+                    <Moon className="w-3.5 h-3.5" />
+                    Dark Mode
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onChangeColorMode('light')}
+                    className={`py-2 rounded-xl text-xs font-bold border inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+                      colorMode === 'light'
+                        ? 'bg-[#ffc107] text-[#0c1424] border-[#ffc107]'
+                        : 'bg-[#0c1526] text-slate-300 border-white/[0.08]'
+                    }`}
+                  >
+                    <Sun className="w-3.5 h-3.5" />
+                    Light Mode
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="pt-3 border-t border-white/[0.08] flex items-center justify-between gap-3">
               <button
                 type="button"
@@ -212,7 +252,7 @@ export function HelpModal({ onClose }: HelpModalProps) {
           <div className="flex items-center justify-between mb-4">
             <div>
               <h3 className="text-lg font-extrabold text-white">Help & Reseller Guides</h3>
-              <p className="text-xs text-slate-400">Quick answers for using Datamart GH</p>
+              <p className="text-xs text-slate-400">Quick answers for using GigaMart</p>
             </div>
             <button
               type="button"
@@ -277,13 +317,13 @@ interface WhatsAppPopoverProps {
 export function WhatsAppPopover({ onClose }: WhatsAppPopoverProps) {
   return (
     <div className="fixed top-[76px] right-4 sm:right-6 lg:right-8 z-50 w-[300px] max-w-[calc(100vw-2rem)] rounded-2xl bg-[#131d2f] border border-[#00c853]/35 shadow-2xl overflow-hidden">
-      <div className="bg-[#00c853] px-4 py-3 flex items-center justify-between">
+      <div className="dm-keep-dark bg-[#00c853] px-4 py-3 flex items-center justify-between">
         <div className="flex items-center gap-2.5">
           <div className="w-8 h-8 rounded-full bg-white/20 flex items-center justify-center">
             <WhatsAppGlyph />
           </div>
           <div>
-            <p className="text-sm font-bold text-white">Datamart WhatsApp</p>
+            <p className="text-sm font-bold text-white">GigaMart WhatsApp</p>
             <p className="text-[11px] text-white/90">Reseller community & alerts</p>
           </div>
         </div>
@@ -298,7 +338,7 @@ export function WhatsAppPopover({ onClose }: WhatsAppPopoverProps) {
       </div>
       <div className="p-4 space-y-3 text-xs text-slate-200">
         <p className="leading-relaxed">
-          Join the official Datamart GH WhatsApp channel for instant price drops, stock updates, and reseller announcements.
+          Join the official GigaMart WhatsApp channel for instant price drops, stock updates, and reseller announcements.
         </p>
         <div className="p-3 rounded-xl bg-[#0c1526] border border-white/[0.08]">
           <p className="font-bold text-[#ffc107]">Alert</p>
@@ -331,7 +371,7 @@ export function LiveChatPanel({ onClose }: LiveChatPanelProps) {
     {
       id: 1,
       from: 'agent',
-      text: 'Hello! Welcome to Datamart GH Support. How can we help with your orders or wallet today?',
+      text: 'Hello! Welcome to GigaMart Support. How can we help with your orders or wallet today?',
     },
   ]);
   const [input, setInput] = useState('');
@@ -359,9 +399,9 @@ export function LiveChatPanel({ onClose }: LiveChatPanelProps) {
 
   return (
     <div className="fixed top-[76px] right-4 sm:right-6 lg:right-8 z-50 w-[320px] max-w-[calc(100vw-2rem)] rounded-2xl bg-[#131d2f] border border-[#4f1bd8]/50 shadow-2xl overflow-hidden flex flex-col max-h-[420px]">
-      <div className="bg-[#4f1bd8] px-4 py-3 flex items-center justify-between">
+      <div className="dm-keep-dark bg-[#4f1bd8] px-4 py-3 flex items-center justify-between">
         <div>
-          <p className="text-sm font-bold text-white">Datamart Live Chat</p>
+          <p className="text-sm font-bold text-white">GigaMart Live Chat</p>
           <p className="text-[11px] text-white/85">Quick replies 24/7</p>
         </div>
         <button

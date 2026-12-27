@@ -42,7 +42,7 @@ export function NetworkOrderGrid({
                 key={id}
                 type="button"
                 onClick={() => onSelectNetwork(id)}
-                className={`group relative flex flex-col items-center justify-center rounded-[13px] border ${
+                className={`dm-keep-dark group relative flex flex-col items-center justify-center rounded-[13px] border ${
                   isMaintenance
                     ? 'bg-[#2a1a10]/80 border-amber-500/45 hover:border-amber-400/70'
                     : `${meta.cardBg} ${meta.cardBorder} ${meta.hoverBorder}`

@@ -145,7 +145,7 @@ export function WebhookEventsCard({
         {events.length === 0 ? (
           <div className="py-6 text-center border border-dashed border-white/10 rounded-2xl text-xs text-slate-400">
             {webhookConfigured
-              ? 'Listening for signed DataMart order events. Updates will appear here and sync your order list automatically.'
+              ? 'Listening for signed GigaMart order events. Updates will appear here and sync your order list automatically.'
               : 'No webhook events received yet.'}
           </div>
         ) : (

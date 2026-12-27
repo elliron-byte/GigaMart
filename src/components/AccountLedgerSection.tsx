@@ -57,7 +57,7 @@ export function AccountLedgerSection({
         setTxPagination(res.payload.data.pagination ?? null);
         setTxPage(page);
       } else {
-        setError(res.payload.message || 'Could not load DataMart transactions.');
+        setError(res.payload.message || 'Could not load GigaMart transactions.');
       }
     } catch {
       setError('Could not reach the transactions endpoint.');
@@ -69,7 +69,7 @@ export function AccountLedgerSection({
   const loadPurchases = async (page: number) => {
     if (!apiConfigured) return;
     if (!datamartUserId) {
-      setError('Sync your wallet balance first to detect your DataMart account ID.');
+      setError('Sync your wallet balance first to detect your GigaMart account ID.');
       return;
     }
     setLoading(true);
@@ -87,7 +87,7 @@ export function AccountLedgerSection({
         }
         setPurchasePage(page);
       } else {
-        setError(res.payload.message || 'Could not load DataMart purchase history.');
+        setError(res.payload.message || 'Could not load GigaMart purchase history.');
       }
     } catch {
       setError('Could not reach the purchase history endpoint.');
@@ -158,7 +158,7 @@ export function AccountLedgerSection({
       <div className="p-5 sm:p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h3 className="text-base font-extrabold text-white">DataMart Account Ledger</h3>
+            <h3 className="text-base font-extrabold text-white">GigaMart Account Ledger</h3>
             <p className="text-xs text-slate-400 mt-0.5">
               Live transactions, detailed purchase balance tracking &amp; referral bonus claims
             </p>

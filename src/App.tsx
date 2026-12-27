@@ -6,6 +6,7 @@ import {
   ActiveView,
   AppState,
   BundlePlan,
+  ColorMode,
   NetworkId,
   OrderRecord,
   ServiceAvailabilitySnapshot,
@@ -38,6 +39,7 @@ import {
   PurchaseHistoryItem,
 } from './lib/datamartApi';
 import {
+  ACCOUNT_NOT_REGISTERED_CODE,
   createAccountWithEmail,
   formatFirebaseAuthError,
   loadCloudOrders,
@@ -49,12 +51,13 @@ import {
   sendPasswordReset,
   signInWithEmailAccount,
   signInWithGoogleAccount,
+  signInWithGoogleIfRegistered,
   signOutFirebaseAccount,
   subscribeFirebaseAuth,
   testFirestoreConnection,
 } from './lib/firebaseSync';
 import { AuthPage } from './components/AuthPage';
-import { DatamartLogo } from './components/BrandLogos';
+import { GigaMartLogo } from './components/BrandLogos';
 import { Header } from './components/Header';
 import { HeroBanner } from './components/HeroBanner';
 import { NetworkOrderGrid } from './components/NetworkOrderGrid';
@@ -83,6 +86,15 @@ import {
 } from './components/ActionModals';
 
 const STORAGE_KEY = 'datamart_gh_state_v1';
+const COLOR_MODE_KEY = 'datamart_color_mode_v1';
+
+function loadInitialColorMode(): ColorMode {
+  try {
+    return localStorage.getItem(COLOR_MODE_KEY) === 'light' ? 'light' : 'dark';
+  } catch {
+    return 'dark';
+  }
+}
 
 const DEFAULT_STATE: AppState = {
   balance: 0,
@@ -106,22 +118,41 @@ const DEFAULT_STATE: AppState = {
   notifications: INITIAL_NOTIFICATIONS,
 };
 
+function replaceDatamartBrand(value: string): string {
+  return value.replace(/\bdata\s*mart(?:\s+gh(?:ana)?)?\b/gi, 'GigaMart');
+}
+
 function loadInitialState(): AppState {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_STATE;
     const parsed = JSON.parse(raw) as Partial<AppState>;
+    const normalizedTxs = Array.isArray(parsed.transactions)
+      ? parsed.transactions.map((tx) => ({
+          ...tx,
+          method: typeof tx.method === 'string' ? replaceDatamartBrand(tx.method) : tx.method,
+          description:
+            typeof tx.description === 'string'
+              ? replaceDatamartBrand(tx.description)
+              : tx.description,
+        }))
+      : [];
+    const normalizedNotifications =
+      Array.isArray(parsed.notifications) && parsed.notifications.length > 0
+        ? parsed.notifications.map((n) => ({
+            ...n,
+            title: typeof n.title === 'string' ? replaceDatamartBrand(n.title) : n.title,
+            message: typeof n.message === 'string' ? replaceDatamartBrand(n.message) : n.message,
+          }))
+        : INITIAL_NOTIFICATIONS;
     return {
       ...DEFAULT_STATE,
       ...parsed,
       profile: { ...DEFAULT_STATE.profile, ...(parsed.profile ?? {}) },
       store: { ...DEFAULT_STATE.store, ...(parsed.store ?? {}) },
       orders: Array.isArray(parsed.orders) ? parsed.orders : [],
-      transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
-      notifications:
-        Array.isArray(parsed.notifications) && parsed.notifications.length > 0
-          ? parsed.notifications
-          : INITIAL_NOTIFICATIONS,
+      transactions: normalizedTxs,
+      notifications: normalizedNotifications,
     };
   } catch {
     return DEFAULT_STATE;
@@ -178,6 +209,7 @@ function mapHistoryItemToOrderRecord(raw: PurchaseHistoryItem): OrderRecord | nu
 
 export default function App() {
   const [state, setState] = useState<AppState>(loadInitialState);
+  const [colorMode, setColorMode] = useState<ColorMode>(loadInitialColorMode);
   const [activeView, setActiveView] = useState<ActiveView>('dashboard');
   const [selectedNetwork, setSelectedNetwork] = useState<NetworkId | null>(null);
   const openDepositPage = () => {
@@ -215,6 +247,8 @@ export default function App() {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [firebaseAuthBusy, setFirebaseAuthBusy] = useState(false);
+  const [googleAuthPending, setGoogleAuthPending] = useState(false);
+  const [switchToSignupSignal, setSwitchToSignupSignal] = useState(0);
   const [firebaseSyncError, setFirebaseSyncError] = useState<string | null>(null);
   const firebaseUidRef = useRef<string | null>(null);
   const pendingSignupProfileRef = useRef<{ name: string; email: string; phone: string } | null>(
@@ -273,16 +307,27 @@ export default function App() {
     }
   };
 
-  const handleFirebaseSignIn = async () => {
+  const handleFirebaseSignIn = async (mode: 'signin' | 'signup' = 'signin') => {
     setFirebaseAuthBusy(true);
+    setGoogleAuthPending(true);
     setFirebaseSyncError(null);
     try {
-      await signInWithGoogleAccount();
+      if (mode === 'signin') {
+        await signInWithGoogleIfRegistered();
+      } else {
+        await signInWithGoogleAccount();
+      }
     } catch (err) {
+      if (err instanceof Error && err.message === ACCOUNT_NOT_REGISTERED_CODE) {
+        firebaseUidRef.current = null;
+        setFirebaseUser(null);
+        setSwitchToSignupSignal((prev) => prev + 1);
+      }
       setFirebaseSyncError(
         formatFirebaseAuthError(err, 'Google sign-in failed. Please try again.')
       );
     } finally {
+      setGoogleAuthPending(false);
       setFirebaseAuthBusy(false);
     }
   };
@@ -574,6 +619,19 @@ export default function App() {
   }, [state.theme]);
 
   useEffect(() => {
+    document.documentElement.setAttribute('data-color-mode', colorMode);
+    try {
+      localStorage.setItem(COLOR_MODE_KEY, colorMode);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [colorMode]);
+
+  const toggleColorMode = () => {
+    setColorMode((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  };
+
+  useEffect(() => {
     void testFirestoreConnection();
     const unsubscribe = subscribeFirebaseAuth((user) => {
       firebaseUidRef.current = user?.uid ?? null;
@@ -584,7 +642,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!authReady || !firebaseUser) return;
+    if (!authReady || !firebaseUser || googleAuthPending) return;
     let cancelled = false;
     const uid = firebaseUser.uid;
 
@@ -650,7 +708,11 @@ export default function App() {
           for (const cloudTx of cloudTransactions) {
             const key = (cloudTx.reference || cloudTx.id).toLowerCase();
             if (!txMap.has(key)) {
-              txMap.set(key, cloudTx);
+              txMap.set(key, {
+                ...cloudTx,
+                method: replaceDatamartBrand(cloudTx.method),
+                description: replaceDatamartBrand(cloudTx.description),
+              });
             }
           }
           const mergedTransactions = Array.from(txMap.values()).sort(
@@ -693,7 +755,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [authReady, firebaseUser]);
+  }, [authReady, firebaseUser, googleAuthPending]);
 
   const customerDisplayPlans = useMemo(() => {
     if (Object.keys(retailPriceMap).length === 0) return livePlans;
@@ -970,7 +1032,7 @@ export default function App() {
         const tx: TransactionRecord = {
           id: generateId('TX'),
           type: 'order',
-          method: 'DataMart Checkers',
+          method: 'GigaMart Checkers',
           description: `${card.checkerType} Checker → ${recipient}`,
           amount: Number(card.price ?? plan.price),
           balanceAfter: nextBalance,
@@ -1037,7 +1099,7 @@ export default function App() {
       const tx: TransactionRecord = {
         id: generateId('TX'),
         type: 'order',
-        method: 'DataMart Checkers',
+        method: 'GigaMart Checkers',
         description: `${quantity}x ${d.checkerType} Checker → ${recipient}`,
         amount: Number(d.totalCost),
         balanceAfter: nextBalance,
@@ -1120,7 +1182,7 @@ export default function App() {
       const tx: TransactionRecord = {
         id: generateId('TX'),
         type: 'order',
-        method: 'DataMart Wallet',
+        method: 'GigaMart Wallet',
         description: `${network} ${d.capacity}GB → ${recipient}`,
         amount: chargedAmount,
         balanceAfter: resolvedBalanceAfter,
@@ -1330,7 +1392,7 @@ export default function App() {
         ? {
             id: generateId('TX'),
             type: 'refund' as const,
-            method: 'DataMart Refund',
+            method: 'GigaMart Refund',
             description: `Order cancelled (${data.reference || reference})`,
             amount: Number(data.refundAmount ?? 0),
             balanceAfter: nextBalance,
@@ -1409,17 +1471,20 @@ export default function App() {
   if (!authReady) {
     return (
       <div className="min-h-screen bg-[#09111f] text-white flex flex-col items-center justify-center gap-4 px-4">
-        <DatamartLogo accentWord />
+        <GigaMartLogo size="lg" />
         <div className="w-7 h-7 rounded-full border-2 border-[#ffc107] border-t-transparent animate-spin" />
       </div>
     );
   }
 
-  if (!firebaseUser) {
+  if (!firebaseUser || googleAuthPending) {
     return (
       <AuthPage
         busy={firebaseAuthBusy}
         error={firebaseSyncError}
+        colorMode={colorMode}
+        onToggleColorMode={toggleColorMode}
+        switchToSignupSignal={switchToSignupSignal}
         onClearError={() => setFirebaseSyncError(null)}
         onEmailSignIn={handleEmailSignIn}
         onEmailSignUp={handleEmailSignUp}
@@ -1433,6 +1498,8 @@ export default function App() {
     <div className="min-h-screen bg-[#09111f] text-white flex flex-col">
       <Header
         activeView={activeView}
+        colorMode={colorMode}
+        onToggleColorMode={toggleColorMode}
         onNavigate={(view) => {
           setWhatsAppOpen(false);
           setChatOpen(false);
@@ -1699,6 +1766,8 @@ export default function App() {
       {profileOpen && (
         <ProfileModal
           profile={state.profile}
+          colorMode={colorMode}
+          onChangeColorMode={setColorMode}
           onClose={() => setProfileOpen(false)}
           onSave={handleSaveProfile}
           onResetDemoData={handleResetDemoData}
