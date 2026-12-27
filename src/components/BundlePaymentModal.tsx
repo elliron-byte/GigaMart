@@ -45,10 +45,12 @@ interface BundlePaymentModalProps {
 
 const FEE_RATE = 0.03;
 
-function isSafeHttpsUrl(rawUrl: string): boolean {
+function isSafePaystackUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
-    return parsed.protocol === 'https:';
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 'paystack.com' || host.endsWith('.paystack.com');
   } catch {
     return false;
   }
@@ -220,7 +222,7 @@ export function BundlePaymentModal({
         }
 
         const initData = res.payload.data;
-        if (!isSafeHttpsUrl(initData.authorizationUrl)) {
+        if (!isSafePaystackUrl(initData.authorizationUrl)) {
           lastInitEmailRef.current = '';
           failedInitEmailRef.current = emailToUse;
           setError('Received an invalid checkout link from Paystack.');
@@ -272,6 +274,11 @@ export function BundlePaymentModal({
     failedInitEmailRef.current = '';
     const initData = await prepareMomoCheckout(trimmedEmail);
     if (!initData) return;
+
+    if (!isSafePaystackUrl(initData.authorizationUrl)) {
+      setError('Received an invalid checkout link from Paystack.');
+      return;
+    }
 
     if (!inIframe) {
       window.location.assign(initData.authorizationUrl);
@@ -589,7 +596,7 @@ export function BundlePaymentModal({
               )}
 
               <p className="text-[12px] text-center text-slate-400">
-                You&apos;ll be redirected to Paystack to complete payment
+                You&apos;ll be taken straight to Paystack to complete payment
               </p>
 
               {error && (
@@ -614,7 +621,7 @@ export function BundlePaymentModal({
                   Cancel
                 </button>
 
-                {paystackInit && isSafeHttpsUrl(paystackInit.authorizationUrl) ? (
+                {paystackInit && isSafePaystackUrl(paystackInit.authorizationUrl) ? (
                   <a
                     href={paystackInit.authorizationUrl}
                     target={inIframe ? '_blank' : undefined}
@@ -680,15 +687,17 @@ export function BundlePaymentModal({
                 </button>
               </div>
 
-              <a
-                href={paystackInit.authorizationUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-300 hover:text-amber-200 underline underline-offset-2"
-              >
-                Didn&apos;t open? Tap here
-                <ExternalLink className="w-3.5 h-3.5" />
-              </a>
+              {isSafePaystackUrl(paystackInit.authorizationUrl) && (
+                <a
+                  href={paystackInit.authorizationUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-300 hover:text-amber-200 underline underline-offset-2"
+                >
+                  Didn&apos;t open? Tap here
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              )}
             </div>
           )}
 

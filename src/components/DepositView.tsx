@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -45,12 +45,22 @@ const FEE_RATE = 0.03;
 const MIN_DEPOSIT = 10;
 const MAX_DEPOSIT = 10000;
 
-function isSafeHttpsUrl(rawUrl: string): boolean {
+function isSafePaystackUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
-    return parsed.protocol === 'https:';
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 'paystack.com' || host.endsWith('.paystack.com');
   } catch {
     return false;
+  }
+}
+
+function isRunningInIframe(): boolean {
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
   }
 }
 
@@ -87,8 +97,13 @@ export function DepositView({
   const [email, setEmail] = useState(defaultEmail);
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [initializing, setInitializing] = useState(false);
+  const [waitingForPaystack, setWaitingForPaystack] = useState(false);
   const [copiedRef, setCopiedRef] = useState(false);
   const [paystackInit, setPaystackInit] = useState<PaystackInitData | null>(null);
+  const [paystackInitKey, setPaystackInitKey] = useState('');
+  const failedInitKeyRef = useRef('');
+  const inIframe = isRunningInIframe();
   const [doneInfo, setDoneInfo] = useState<{
     amount: number;
     method: string;
@@ -104,8 +119,85 @@ export function DepositView({
   const meetsMinimum = hasValidNumber && amountValue >= MIN_DEPOSIT && amountValue <= MAX_DEPOSIT;
 
   const hasValidDefaultEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(defaultEmail.trim());
+  const trimmedEmail = (email || defaultEmail).trim();
+  const hasValidCurrentEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail);
+  const cleanPhone = defaultPhone.replace(/\D/g, '');
+  const initKey =
+    meetsMinimum && hasValidCurrentEmail
+      ? `${amountValue.toFixed(2)}|${trimmedEmail}|${cleanPhone.length === 10 ? cleanPhone : ''}`
+      : '';
+  const preInitReady = Boolean(
+    paystackConfigured &&
+      paystackInit &&
+      initKey &&
+      paystackInitKey === initKey &&
+      isSafePaystackUrl(paystackInit.authorizationUrl)
+  );
   const isPaystackTest = paystackConfigured && paystackMode === 'test';
   const isPaystackLive = paystackConfigured && paystackMode === 'live';
+
+  // Pre-initialize Paystack checkout once a valid deposit amount and email are entered
+  // so tapping Pay opens the Paystack gateway directly in a single click.
+  useEffect(() => {
+    if (
+      step !== 'amount' ||
+      !paystackConfigured ||
+      !initKey ||
+      waitingForPaystack ||
+      doneInfo
+    ) {
+      return;
+    }
+    if (paystackInit && paystackInitKey === initKey) return;
+    if (failedInitKeyRef.current === initKey) return;
+
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setInitializing(true);
+      try {
+        const res = await initializePaystackPayment({
+          amount: amountValue,
+          email: trimmedEmail,
+          channel: 'mobile_money',
+          includeFee: true,
+          ...(cleanPhone.length === 10 ? { phone: cleanPhone } : {}),
+        });
+        if (cancelled) return;
+
+        if (!res.ok || !res.payload.data || !isSafePaystackUrl(res.payload.data.authorizationUrl)) {
+          failedInitKeyRef.current = initKey;
+          return;
+        }
+
+        setPaystackInit(res.payload.data);
+        setPaystackInitKey(initKey);
+      } catch {
+        if (!cancelled) {
+          failedInitKeyRef.current = initKey;
+        }
+      } finally {
+        if (!cancelled) {
+          setInitializing(false);
+        }
+      }
+    }, 350);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    step,
+    paystackConfigured,
+    initKey,
+    waitingForPaystack,
+    doneInfo,
+    paystackInit,
+    paystackInitKey,
+    amountValue,
+    trimmedEmail,
+    cleanPhone,
+  ]);
 
   const networkAvailabilityCards = [
     {
@@ -143,12 +235,21 @@ export function DepositView({
     }
 
     if (paystackConfigured) {
-      const trimmedEmail = (email || defaultEmail).trim();
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      if (!hasValidCurrentEmail) {
         setError('Enter a valid email address for your Paystack receipt.');
         return;
       }
 
+      if (preInitReady && paystackInit) {
+        if (!inIframe) {
+          window.location.assign(paystackInit.authorizationUrl);
+          return;
+        }
+        setWaitingForPaystack(true);
+        return;
+      }
+
+      failedInitKeyRef.current = '';
       setSubmitting(true);
       try {
         const res = await initializePaystackPayment({
@@ -156,9 +257,7 @@ export function DepositView({
           email: trimmedEmail,
           channel: 'mobile_money',
           includeFee: true,
-          ...(defaultPhone.replace(/\D/g, '').length === 10
-            ? { phone: defaultPhone.replace(/\D/g, '') }
-            : {}),
+          ...(cleanPhone.length === 10 ? { phone: cleanPhone } : {}),
         });
 
         if (!res.ok || !res.payload.data) {
@@ -167,21 +266,20 @@ export function DepositView({
         }
 
         const checkoutUrl = res.payload.data.authorizationUrl;
-        if (!isSafeHttpsUrl(checkoutUrl)) {
+        if (!isSafePaystackUrl(checkoutUrl)) {
           setError('Received an invalid checkout URL from Paystack.');
           return;
         }
 
         setPaystackInit(res.payload.data);
+        setPaystackInitKey(initKey);
 
-        // Let Paystack take over immediately when running outside an iframe
-        try {
-          if (window.self === window.top) {
-            window.location.assign(checkoutUrl);
-          }
-        } catch {
-          // Running inside a cross-origin iframe; show handoff button below
+        // Navigate straight to Paystack when outside an iframe; otherwise show handoff card
+        if (!inIframe) {
+          window.location.assign(checkoutUrl);
+          return;
         }
+        setWaitingForPaystack(true);
       } catch {
         setError('Network error while connecting to Paystack. Please try again.');
       } finally {
@@ -205,7 +303,7 @@ export function DepositView({
 
   // Automatically check Paystack payment status while awaiting checkout completion
   useEffect(() => {
-    if (!paystackInit || doneInfo) return;
+    if (!waitingForPaystack || !paystackInit || doneInfo) return;
 
     let cancelled = false;
     let inFlight = false;
@@ -223,7 +321,7 @@ export function DepositView({
           onConfirmDeposit({
             amount: d.amount,
             method: methodLabel,
-            phone: d.customerEmail || (email || defaultEmail).trim() || 'Paystack Checkout',
+            phone: d.customerEmail || trimmedEmail || 'Paystack Checkout',
             reference: d.reference,
           });
           setDoneInfo({
@@ -245,7 +343,7 @@ export function DepositView({
       cancelled = true;
       clearInterval(interval);
     };
-  }, [paystackInit, doneInfo, email, defaultEmail, onConfirmDeposit]);
+  }, [waitingForPaystack, paystackInit, doneInfo, trimmedEmail, onConfirmDeposit]);
 
   const handleCopyReference = async () => {
     if (!paystackInit?.reference) return;
@@ -265,13 +363,17 @@ export function DepositView({
         <button
           type="button"
           onClick={() => {
-            if (paystackInit && !doneInfo) {
-              setPaystackInit(null);
+            if (waitingForPaystack && !doneInfo) {
+              setWaitingForPaystack(false);
               setError('');
               return;
             }
             if (step === 'amount' && !doneInfo) {
               setStep('method');
+              setPaystackInit(null);
+              setPaystackInitKey('');
+              setInitializing(false);
+              failedInitKeyRef.current = '';
               setError('');
               return;
             }
@@ -335,7 +437,7 @@ export function DepositView({
             </button>
           </div>
         </section>
-      ) : paystackInit ? (
+      ) : waitingForPaystack && paystackInit ? (
         /* Paystack Checkout Handoff View */
         <section className="rounded-[22px] bg-[#141d2e] border border-white/[0.08] p-5 sm:p-6 space-y-5 shadow-xl shadow-black/25">
           <div className="flex items-center gap-3.5">
@@ -398,19 +500,21 @@ export function DepositView({
             </div>
           </div>
 
-          <a
-            href={paystackInit.authorizationUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="w-full py-3.5 rounded-2xl text-[15px] font-extrabold flex items-center justify-center gap-2 transition-all hover:brightness-105 active:scale-[0.98]"
-            style={{
-              backgroundColor: 'var(--dm-accent-solid)',
-              color: 'var(--dm-accent-ink)',
-            }}
-          >
-            Continue to Paystack · GH₵ {paystackInit.amount.toFixed(2)}
-            <ExternalLink className="w-4 h-4" />
-          </a>
+          {isSafePaystackUrl(paystackInit.authorizationUrl) && (
+            <a
+              href={paystackInit.authorizationUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="w-full py-3.5 rounded-2xl text-[15px] font-extrabold flex items-center justify-center gap-2 transition-all hover:brightness-105 active:scale-[0.98]"
+              style={{
+                backgroundColor: 'var(--dm-accent-solid)',
+                color: 'var(--dm-accent-ink)',
+              }}
+            >
+              Open Paystack Checkout · GH₵ {paystackInit.amount.toFixed(2)}
+              <ExternalLink className="w-4 h-4" />
+            </a>
+          )}
 
           <div className="flex items-center justify-center gap-2 text-xs text-slate-300">
             <Loader2
@@ -548,6 +652,10 @@ export function DepositView({
               value={amountStr}
               onChange={(e) => {
                 setAmountStr(e.target.value);
+                setPaystackInit(null);
+                setPaystackInitKey('');
+                setInitializing(false);
+                failedInitKeyRef.current = '';
                 if (error) setError('');
               }}
               className="w-full px-4 py-3.5 rounded-2xl bg-[#0c1526] border border-white/15 text-[18px] font-bold font-mono text-white placeholder:text-slate-500 placeholder:font-sans placeholder:font-medium focus:border-white/40 focus:outline-none tabular-nums"
@@ -562,6 +670,12 @@ export function DepositView({
                     type="button"
                     onClick={() => {
                       setAmountStr(String(preset));
+                      if (String(preset) !== amountStr) {
+                        setPaystackInit(null);
+                        setPaystackInitKey('');
+                        setInitializing(false);
+                        failedInitKeyRef.current = '';
+                      }
                       if (error) setError('');
                     }}
                     className={`px-4 py-1.5 rounded-full text-[13px] font-bold tabular-nums border transition-all cursor-pointer ${
@@ -592,7 +706,14 @@ export function DepositView({
                 required
                 placeholder="you@example.com"
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  setPaystackInit(null);
+                  setPaystackInitKey('');
+                  setInitializing(false);
+                  failedInitKeyRef.current = '';
+                  if (error) setError('');
+                }}
                 className="w-full px-4 py-3 rounded-2xl bg-[#0c1526] border border-white/10 text-sm text-white placeholder:text-slate-500 focus:border-white/35 focus:outline-none"
               />
             </div>
@@ -664,28 +785,48 @@ export function DepositView({
             </p>
           )}
 
-          {/* Pay Now Primary Button */}
-          <button
-            type="submit"
-            disabled={submitting || !meetsMinimum}
-            className="w-full py-3.5 rounded-2xl text-[16px] font-extrabold flex items-center justify-center gap-2 transition-all active:scale-[0.98] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer shadow-lg shadow-black/20"
-            style={{
-              backgroundColor: 'var(--dm-accent-solid)',
-              color: 'var(--dm-accent-ink)',
-            }}
-          >
-            {submitting ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin" />
-                Opening Paystack...
-              </>
-            ) : (
-              `Pay GH₵ ${totalAmount.toFixed(2)}`
-            )}
-          </button>
+          {/* Pay Now Primary Action: direct <a> handoff once Paystack link is ready */}
+          {preInitReady && paystackInit ? (
+            <a
+              href={paystackInit.authorizationUrl}
+              target={inIframe ? '_blank' : undefined}
+              rel={inIframe ? 'noopener noreferrer' : undefined}
+              onClick={() => {
+                if (inIframe) {
+                  setWaitingForPaystack(true);
+                }
+              }}
+              className="w-full py-3.5 rounded-2xl text-[16px] font-extrabold flex items-center justify-center gap-2 transition-all hover:brightness-105 active:scale-[0.98] cursor-pointer shadow-lg shadow-black/20"
+              style={{
+                backgroundColor: 'var(--dm-accent-solid)',
+                color: 'var(--dm-accent-ink)',
+              }}
+            >
+              {`Pay GH₵ ${totalAmount.toFixed(2)}`}
+            </a>
+          ) : (
+            <button
+              type="submit"
+              disabled={submitting || initializing || !meetsMinimum}
+              className="w-full py-3.5 rounded-2xl text-[16px] font-extrabold flex items-center justify-center gap-2 transition-all active:scale-[0.98] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer shadow-lg shadow-black/20"
+              style={{
+                backgroundColor: 'var(--dm-accent-solid)',
+                color: 'var(--dm-accent-ink)',
+              }}
+            >
+              {submitting || initializing ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  {submitting ? 'Opening Paystack...' : 'Preparing Paystack...'}
+                </>
+              ) : (
+                `Pay GH₵ ${totalAmount.toFixed(2)}`
+              )}
+            </button>
+          )}
 
           <p className="text-[12.5px] text-center text-slate-400">
-            3% processing fee applies
+            You&apos;ll be taken straight to Paystack · 3% processing fee applies
           </p>
         </form>
       )}
