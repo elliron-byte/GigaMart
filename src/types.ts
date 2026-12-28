@@ -25,7 +25,12 @@ export type ActiveView =
   | 'transactions'
   | 'bulk'
   | 'deposit'
-  | 'status';
+  | 'status'
+  | 'about'
+  | 'faqs'
+  | 'terms'
+  | 'privacy'
+  | 'refund-policy';
 
 export interface BundlePlan {
   id: string;

@@ -362,12 +362,21 @@ export function WhatsAppPopover({ onClose }: WhatsAppPopoverProps) {
 }
 
 /* ----------------------------- Live Chat Panel ---------------------------- */
+const SUPPORT_EMAIL = 'ellironforson@icloud.com';
+
+interface LiveChatMessage {
+  id: number;
+  from: 'agent' | 'user';
+  text: string;
+  showSupportEmail?: boolean;
+}
+
 interface LiveChatPanelProps {
   onClose: () => void;
 }
 
 export function LiveChatPanel({ onClose }: LiveChatPanelProps) {
-  const [messages, setMessages] = useState([
+  const [messages, setMessages] = useState<LiveChatMessage[]>([
     {
       id: 1,
       from: 'agent',
@@ -385,20 +394,48 @@ export function LiveChatPanel({ onClose }: LiveChatPanelProps) {
 
     setTimeout(() => {
       const lower = trimmed.toLowerCase();
-      let reply = 'Thanks for reaching out! Our team reviews every ticket quickly. You can also check the Need Help guide for step-by-step instructions.';
-      if (lower.includes('deposit') || lower.includes('momo') || lower.includes('wallet')) {
-        reply = 'To deposit, click the green Deposit Now button on your dashboard and choose MTN MoMo, Telecel Cash, ATigo Cash, or Card.';
+      let reply =
+        'To speak directly with a GigaMart support agent, please email our customer care team below and we will assist you promptly.';
+      let showSupportEmail = true;
+
+      if (
+        lower.includes('agent') ||
+        lower.includes('human') ||
+        lower.includes('person') ||
+        lower.includes('representative') ||
+        lower.includes('customer care') ||
+        lower.includes('speak') ||
+        lower.includes('talk to') ||
+        lower.includes('contact') ||
+        lower.includes('email') ||
+        lower.includes('support')
+      ) {
+        reply =
+          'To speak with a GigaMart customer care agent, please email us with your name and order or payment details:';
+        showSupportEmail = true;
+      } else if (lower.includes('deposit') || lower.includes('momo') || lower.includes('wallet')) {
+        reply =
+          'To deposit, click the green Deposit Now button on your dashboard and choose Paystack (Card or Mobile Money).';
+        showSupportEmail = false;
       } else if (lower.includes('price') || lower.includes('mtn') || lower.includes('rate')) {
-        reply = 'MTN 1GB starts at GHS 4.50, ATigo 1GB at GHS 4.10, and Telecel 5GB at GHS 19.50. Click any network card to view all rates.';
+        reply =
+          'Select any network card (MTN, AirtelTigo, or Telecel) on your dashboard to view the latest available rates and bundles.';
+        showSupportEmail = false;
       } else if (lower.includes('bulk')) {
-        reply = 'Open the Bulk tab and enter one phone number and GB size per line (e.g. 0241234567 5) to submit multiple orders at once.';
+        reply =
+          'Open the Bulk tab to check current bulk ordering availability.';
+        showSupportEmail = false;
       }
-      setMessages((prev) => [...prev, { id: nextId + 1, from: 'agent', text: reply }]);
+
+      setMessages((prev) => [
+        ...prev,
+        { id: nextId + 1, from: 'agent', text: reply, showSupportEmail },
+      ]);
     }, 350);
   };
 
   return (
-    <div className="fixed top-[76px] right-4 sm:right-6 lg:right-8 z-50 w-[320px] max-w-[calc(100vw-2rem)] rounded-2xl bg-[#131d2f] border border-[#4f1bd8]/50 shadow-2xl overflow-hidden flex flex-col max-h-[420px]">
+    <div className="fixed top-[76px] right-4 sm:right-6 lg:right-8 z-50 w-[320px] max-w-[calc(100vw-2rem)] rounded-2xl bg-[#131d2f] border border-[#4f1bd8]/50 shadow-2xl overflow-hidden flex flex-col max-h-[440px]">
       <div className="dm-keep-dark bg-[#4f1bd8] px-4 py-3 flex items-center justify-between">
         <div>
           <p className="text-sm font-bold text-white">GigaMart Live Chat</p>
@@ -414,6 +451,16 @@ export function LiveChatPanel({ onClose }: LiveChatPanelProps) {
         </button>
       </div>
 
+      <div className="px-3.5 py-2 bg-[#0e1729] border-b border-white/[0.08] flex items-center justify-between gap-2 text-[11px]">
+        <span className="text-slate-400">Customer care:</span>
+        <a
+          href={`mailto:${SUPPORT_EMAIL}`}
+          className="font-semibold text-[#ffc107] hover:underline truncate"
+        >
+          {SUPPORT_EMAIL}
+        </a>
+      </div>
+
       <div className="flex-1 overflow-y-auto p-3.5 space-y-2.5 text-xs">
         {messages.map((m) => (
           <div
@@ -424,11 +471,19 @@ export function LiveChatPanel({ onClose }: LiveChatPanelProps) {
                 : 'bg-[#0c1526] text-slate-200 border border-white/[0.08]'
             }`}
           >
-            {m.text}
+            <p>{m.text}</p>
+            {m.showSupportEmail && (
+              <a
+                href={`mailto:${SUPPORT_EMAIL}`}
+                className="mt-1.5 inline-block font-bold text-[#ffc107] hover:underline break-all"
+              >
+                {SUPPORT_EMAIL}
+              </a>
+            )}
           </div>
         ))}
         <div className="flex flex-wrap gap-1.5 pt-1">
-          {['How to deposit?', 'MTN prices', 'Bulk orders'].map((q) => (
+          {['Speak to an agent', 'How to deposit?', 'MTN prices', 'Bulk orders'].map((q) => (
             <button
               key={q}
               type="button"

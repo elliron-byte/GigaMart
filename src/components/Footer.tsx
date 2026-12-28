@@ -17,10 +17,15 @@ export function Footer({
   onOpenWhatsApp,
   onOpenInfo,
 }: FooterProps) {
+  const navigateToTop = (view: ActiveView) => {
+    onNavigate(view);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
   return (
     <footer className="bg-[#0b1322] border-t border-white/[0.06] mt-6">
       <div className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 pt-9 pb-7">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-8">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[1.4fr_0.9fr_1.15fr_1fr_1.2fr] gap-8">
           {/* Column 1: Brand & WhatsApp Channel CTA */}
           <div>
             <GigaMartLogo />
@@ -60,10 +65,7 @@ export function Footer({
               <li>
                 <button
                   type="button"
-                  onClick={() => {
-                    onNavigate('dashboard');
-                    window.scrollTo({ top: 0, behavior: 'smooth' });
-                  }}
+                  onClick={() => navigateToTop('dashboard')}
                   className="hover:text-white transition-colors cursor-pointer"
                 >
                   Home
@@ -72,7 +74,7 @@ export function Footer({
               <li>
                 <button
                   type="button"
-                  onClick={() => onNavigate('transactions')}
+                  onClick={() => navigateToTop('transactions')}
                   className="hover:text-white transition-colors cursor-pointer"
                 >
                   Transactions
@@ -108,7 +110,64 @@ export function Footer({
             </ul>
           </div>
 
-          {/* Column 3: Data Bundles */}
+          {/* Column 3: Information & Policies */}
+          <div>
+            <h3
+              className="text-[12.5px] font-extrabold tracking-wide uppercase mb-3.5"
+              style={{ color: 'var(--dm-accent-solid)' }}
+            >
+              Info &amp; Policies
+            </h3>
+            <ul className="space-y-2.5 text-[13px] text-slate-300">
+              <li>
+                <button
+                  type="button"
+                  onClick={() => navigateToTop('about')}
+                  className="hover:text-white transition-colors cursor-pointer text-left"
+                >
+                  About Us
+                </button>
+              </li>
+              <li>
+                <button
+                  type="button"
+                  onClick={() => navigateToTop('faqs')}
+                  className="hover:text-white transition-colors cursor-pointer text-left"
+                >
+                  Frequently Asked Questions
+                </button>
+              </li>
+              <li>
+                <button
+                  type="button"
+                  onClick={() => navigateToTop('terms')}
+                  className="hover:text-white transition-colors cursor-pointer text-left"
+                >
+                  Terms of Service
+                </button>
+              </li>
+              <li>
+                <button
+                  type="button"
+                  onClick={() => navigateToTop('privacy')}
+                  className="hover:text-white transition-colors cursor-pointer text-left"
+                >
+                  Privacy Policy
+                </button>
+              </li>
+              <li>
+                <button
+                  type="button"
+                  onClick={() => navigateToTop('refund-policy')}
+                  className="hover:text-white transition-colors cursor-pointer text-left"
+                >
+                  Returns &amp; Refund Policy
+                </button>
+              </li>
+            </ul>
+          </div>
+
+          {/* Column 4: Data Bundles */}
           <div>
             <h3
               className="text-[12.5px] font-extrabold tracking-wide uppercase mb-3.5"
@@ -150,7 +209,7 @@ export function Footer({
             </ul>
           </div>
 
-          {/* Column 4: Contact Us */}
+          {/* Column 5: Contact Us */}
           <div>
             <h3
               className="text-[12.5px] font-extrabold tracking-wide uppercase mb-3.5"
@@ -166,10 +225,10 @@ export function Footer({
                 <div>
                   <span className="block text-[11px] text-slate-400">Email</span>
                   <a
-                    href="mailto:support@gigamartgh.shop"
+                    href="mailto:ellironforson@icloud.com"
                     className="text-slate-200 hover:text-white font-medium"
                   >
-                    support@gigamartgh.shop
+                    ellironforson@icloud.com
                   </a>
                 </div>
               </li>
@@ -197,20 +256,41 @@ export function Footer({
 
         <div className="mt-8 pt-5 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-3 text-[12px] text-slate-400">
           <span>© 2026 GigaMart Ghana. All rights reserved.</span>
-          <div className="flex items-center gap-5">
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
             <button
               type="button"
-              onClick={() => onOpenInfo('terms')}
+              onClick={() => navigateToTop('about')}
+              className="hover:text-white transition-colors cursor-pointer"
+            >
+              About Us
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateToTop('faqs')}
+              className="hover:text-white transition-colors cursor-pointer"
+            >
+              FAQs
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateToTop('terms')}
               className="hover:text-white transition-colors cursor-pointer"
             >
               Terms
             </button>
             <button
               type="button"
-              onClick={() => onOpenInfo('privacy')}
+              onClick={() => navigateToTop('privacy')}
               className="hover:text-white transition-colors cursor-pointer"
             >
               Privacy
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateToTop('refund-policy')}
+              className="hover:text-white transition-colors cursor-pointer"
+            >
+              Refund Policy
             </button>
           </div>
         </div>

@@ -74,6 +74,7 @@ import { CustomerTransactionsView } from './components/CustomerTransactionsView'
 import { BulkUnderDevelopment } from './components/BulkUnderDevelopment';
 import { ServiceAvailabilityPanel } from './components/ServiceAvailabilityPanel';
 import { PurchaseHistoryView } from './components/PurchaseHistoryView';
+import { InfoPagesView, InfoPageId } from './components/InfoPagesView';
 import {
   ProfileModal,
   HelpModal,
@@ -210,7 +211,47 @@ function mapHistoryItemToOrderRecord(raw: PurchaseHistoryItem): OrderRecord | nu
 export default function App() {
   const [state, setState] = useState<AppState>(loadInitialState);
   const [colorMode, setColorMode] = useState<ColorMode>(loadInitialColorMode);
-  const [activeView, setActiveView] = useState<ActiveView>('dashboard');
+  const INFO_PAGES: InfoPageId[] = ['about', 'faqs', 'terms', 'privacy', 'refund-policy'];
+  const readInfoPageFromHash = (): InfoPageId | null => {
+    const raw = window.location.hash.replace(/^#\/?/, '').trim().toLowerCase();
+    return INFO_PAGES.includes(raw as InfoPageId) ? (raw as InfoPageId) : null;
+  };
+  const isInfoPage = (view: ActiveView): view is InfoPageId =>
+    INFO_PAGES.includes(view as InfoPageId);
+
+  const [activeView, setActiveView] = useState<ActiveView>(
+    () => readInfoPageFromHash() ?? 'dashboard'
+  );
+
+  const navigateToView = (view: ActiveView) => {
+    setActiveView(view);
+    if (isInfoPage(view)) {
+      const nextHash = `#/${view}`;
+      if (window.location.hash !== nextHash) {
+        window.history.pushState(null, '', `${window.location.pathname}${window.location.search}${nextHash}`);
+      }
+    } else if (readInfoPageFromHash()) {
+      window.history.pushState(null, '', `${window.location.pathname}${window.location.search}`);
+    }
+  };
+
+  useEffect(() => {
+    const syncFromHash = () => {
+      const hashPage = readInfoPageFromHash();
+      if (hashPage) {
+        setActiveView(hashPage);
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } else {
+        setActiveView((prev) => (isInfoPage(prev) ? 'dashboard' : prev));
+      }
+    };
+    window.addEventListener('hashchange', syncFromHash);
+    window.addEventListener('popstate', syncFromHash);
+    return () => {
+      window.removeEventListener('hashchange', syncFromHash);
+      window.removeEventListener('popstate', syncFromHash);
+    };
+  }, []);
   const [selectedNetwork, setSelectedNetwork] = useState<NetworkId | null>(null);
   const openDepositPage = () => {
     setWhatsAppOpen(false);
@@ -1765,17 +1806,45 @@ export default function App() {
             />
           </div>
         )}
+        {isInfoPage(activeView) && (
+          <InfoPagesView
+            page={activeView}
+            onSelectPage={(nextPage) => {
+              navigateToView(nextPage);
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onBack={() => {
+              navigateToView('dashboard');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onOpenChat={() => {
+              setWhatsAppOpen(false);
+              setChatOpen(true);
+            }}
+            onOpenWhatsApp={() => {
+              setChatOpen(false);
+              setWhatsAppOpen(true);
+            }}
+          />
+        )}
       </main>
 
       <Footer
-        onNavigate={setActiveView}
+        onNavigate={navigateToView}
         onSelectNetwork={handleSelectNetwork}
         onOpenProfile={() => setProfileOpen(true)}
         onOpenWhatsApp={() => {
           setChatOpen(false);
           setWhatsAppOpen(true);
         }}
-        onOpenInfo={setInfoDoc}
+        onOpenInfo={(doc) => {
+          if (doc === 'terms' || doc === 'privacy') {
+            navigateToView(doc);
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+            return;
+          }
+          setInfoDoc(doc);
+        }}
       />
 
       {whatsAppOpen && <WhatsAppPopover onClose={() => setWhatsAppOpen(false)} />}
