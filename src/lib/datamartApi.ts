@@ -552,6 +552,7 @@ export interface DataPackageItem {
   mb?: number;
   network: string;
   price: number;
+  inStock?: boolean;
 }
 
 export interface DataPackagesResponse {
@@ -588,6 +589,7 @@ export interface MappedBundlePlan {
   price: number;
   validity: string;
   category: 'standard';
+  inStock: boolean;
 }
 
 export function mapDataPackagesToPlans(
@@ -638,6 +640,7 @@ export function mapDataPackagesToPlans(
       const gb = Number(item.capacity);
       const price = Number(item.price);
       if (gb <= 0 || price < 0) continue;
+      if (network === 'MTN' && gb === 100) continue;
       const id = `${network.toLowerCase()}-${gb}`;
       const existing = planMap.get(id);
       if (!existing || priority > existing.priority) {
@@ -651,6 +654,8 @@ export function mapDataPackagesToPlans(
             price,
             validity: 'No Expiry',
             category: 'standard',
+            // Never assume a bundle is in stock simply because it appears in the catalogue
+            inStock: item.inStock === true,
           },
         });
       }
@@ -1429,6 +1434,7 @@ export interface RetailPricingData {
   markupPercent: number;
   hasCustomOverrides: boolean;
   prices: Record<string, number>;
+  checkerPrices?: Record<string, number>;
 }
 
 export interface CustomerOrderInitData {

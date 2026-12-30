@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState } from 'react';
 import {
   Bell,
   CreditCard,
@@ -12,11 +12,11 @@ import {
   HelpCircle,
   User,
   Wallet,
-  CheckCheck,
   MessageSquare,
   LogOut,
   Sun,
   Moon,
+  ShieldCheck,
 } from 'lucide-react';
 import { GigaMartLogo, WhatsAppGlyph } from './BrandLogos';
 import { ActiveView, ColorMode, NotificationItem } from '../types';
@@ -30,13 +30,45 @@ interface HeaderProps {
   onOpenProfile: () => void;
   onOpenHelp: () => void;
   onOpenWhatsApp: () => void;
-  onOpenChat: () => void;
   notifications: NotificationItem[];
-  onMarkAllRead: () => void;
   balance: number;
   userName: string;
   onSignOut?: () => void;
 }
+
+const INFO_VIEW_IDS: ActiveView[] = [
+  'about',
+  'faqs',
+  'terms',
+  'privacy',
+  'refund-policy',
+];
+
+const MENU_NETWORKS: {
+  id: 'mtn' | 'atigo' | 'telecel';
+  label: string;
+  subLabel: string;
+  image: string;
+}[] = [
+  {
+    id: 'mtn',
+    label: 'MTN',
+    subLabel: 'Non-Expiry Bundles',
+    image: '/assets/aistudio/IMG-20261221-WA0028_8acbe4fd.jpg',
+  },
+  {
+    id: 'atigo',
+    label: 'ATigo',
+    subLabel: 'AT iShare Bundles',
+    image: '/assets/aistudio/IMG-20261221-WA0025_795dcf71.jpg',
+  },
+  {
+    id: 'telecel',
+    label: 'Telecel',
+    subLabel: '60-Day Rollover',
+    image: '/assets/aistudio/IMG-20261221-WA0029_4d287d38.jpg',
+  },
+];
 
 export function Header({
   activeView,
@@ -47,28 +79,15 @@ export function Header({
   onOpenProfile,
   onOpenHelp,
   onOpenWhatsApp,
-  onOpenChat,
   notifications,
-  onMarkAllRead,
   balance,
   userName,
   onSignOut,
 }: HeaderProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [notifOpen, setNotifOpen] = useState(false);
-  const notifRef = useRef<HTMLDivElement>(null);
 
   const unreadCount = notifications.filter((n) => !n.read).length;
-
-  useEffect(() => {
-    const handleClickOutside = (e: MouseEvent) => {
-      if (notifRef.current && !notifRef.current.contains(e.target as Node)) {
-        setNotifOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, []);
+  const isInfoActive = INFO_VIEW_IDS.includes(activeView);
 
   const navItems: { id: ActiveView; label: string; icon: typeof Home }[] = [
     { id: 'dashboard', label: 'Dashboard', icon: Home },
@@ -81,110 +100,94 @@ export function Header({
   const handleNavClick = (view: ActiveView) => {
     onNavigate(view);
     setDrawerOpen(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   return (
     <>
       <header className="sticky top-0 z-40 bg-[#09111f]/95 backdrop-blur-md border-b border-white/[0.06]">
-        <div className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 h-[68px] flex items-center justify-between gap-4">
+        <div className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 h-[68px] flex items-center justify-between gap-2 sm:gap-4">
           <button
             type="button"
-            onClick={() => onNavigate('dashboard')}
-            className="flex items-center focus-visible:outline-2 focus-visible:outline-offset-4 rounded-lg transition-opacity hover:opacity-90 cursor-pointer"
+            onClick={() => handleNavClick('dashboard')}
+            className="flex items-center focus-visible:outline-2 focus-visible:outline-offset-4 rounded-lg transition-opacity hover:opacity-90 cursor-pointer shrink-0"
             aria-label="Go to GigaMart dashboard"
           >
             <GigaMartLogo />
           </button>
 
-          <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+          <div className="flex items-center gap-0.5 sm:gap-1.5 shrink-0">
             {/* WhatsApp Support Shortcut */}
             <button
               type="button"
-              onClick={() => {
-                setNotifOpen(false);
-                onOpenWhatsApp();
-              }}
+              onClick={onOpenWhatsApp}
               className="relative w-9 h-9 sm:w-10 sm:h-10 rounded-xl flex items-center justify-center hover:bg-white/[0.07] transition-colors cursor-pointer"
               aria-label="WhatsApp Support"
               title="WhatsApp Support"
             >
-              <WhatsAppGlyph className="w-[21px] h-[21px] fill-[#00e676]" />
+              <WhatsAppGlyph className="w-[20px] h-[20px] fill-[#00e676]" />
             </button>
 
-            {/* Live Chat Shortcut */}
+            {/* Live Chat Page Shortcut */}
             <button
               type="button"
-              onClick={() => {
-                setNotifOpen(false);
-                onOpenChat();
-              }}
-              className="relative w-9 h-9 sm:w-10 sm:h-10 rounded-xl flex items-center justify-center text-[#a78bfa] hover:bg-white/[0.07] transition-colors cursor-pointer"
+              onClick={() => handleNavClick('chat')}
+              className={`relative w-9 h-9 sm:w-10 sm:h-10 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
+                activeView === 'chat'
+                  ? 'bg-[#4f1bd8]/25 text-[#c4b5fd]'
+                  : 'text-[#a78bfa] hover:bg-white/[0.07]'
+              }`}
               aria-label="Live Support Chat"
               title="Live Support Chat"
+              aria-current={activeView === 'chat' ? 'page' : undefined}
             >
               <MessageSquare className="w-[19px] h-[19px]" strokeWidth={1.95} />
             </button>
 
-            {/* Notification Bell */}
-            <div className="relative" ref={notifRef}>
-              <button
-                type="button"
-                onClick={() => setNotifOpen((prev) => !prev)}
-                className="relative w-9 h-9 sm:w-10 sm:h-10 rounded-xl flex items-center justify-center text-slate-200 hover:bg-white/[0.07] transition-colors cursor-pointer"
-                aria-label="Notifications"
-              >
-                <Bell className="w-[20px] h-[20px]" strokeWidth={1.85} />
-                {unreadCount > 0 && (
-                  <span className="absolute top-2 right-2 w-2 h-2 rounded-full bg-[#ffc107] ring-2 ring-[#09111f]" />
-                )}
-              </button>
-
-              {notifOpen && (
-                <div className="absolute right-0 mt-2 w-[310px] sm:w-[340px] rounded-2xl bg-[#131d2f] border border-white/10 shadow-2xl shadow-black/50 overflow-hidden z-50">
-                  <div className="px-4 py-3 border-b border-white/[0.08] flex items-center justify-between">
-                    <span className="text-sm font-bold text-white">Notifications</span>
-                    {unreadCount > 0 && (
-                      <button
-                        type="button"
-                        onClick={onMarkAllRead}
-                        className="text-xs font-medium text-[#ffc107] hover:underline flex items-center gap-1 cursor-pointer"
-                      >
-                        <CheckCheck className="w-3.5 h-3.5" />
-                        Mark read
-                      </button>
-                    )}
-                  </div>
-                  <div className="max-h-[300px] overflow-y-auto divide-y divide-white/[0.06]">
-                    {notifications.map((item) => (
-                      <div
-                        key={item.id}
-                        className={`px-4 py-3 transition-colors ${
-                          item.read ? 'bg-transparent' : 'bg-[#ffc107]/[0.05]'
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <p className="text-sm font-semibold text-white">{item.title}</p>
-                          <span className="text-[11px] text-slate-400 whitespace-nowrap shrink-0">
-                            {item.time}
-                          </span>
-                        </div>
-                        <p className="text-xs text-slate-300 mt-1 leading-relaxed">{item.message}</p>
-                      </div>
-                    ))}
-                  </div>
-                </div>
+            {/* Notifications Page Shortcut */}
+            <button
+              type="button"
+              onClick={() => handleNavClick('notifications')}
+              className={`relative w-9 h-9 sm:w-10 sm:h-10 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
+                activeView === 'notifications'
+                  ? 'bg-white/[0.12] text-[#ffc107]'
+                  : 'text-slate-200 hover:bg-white/[0.07]'
+              }`}
+              aria-label="Notifications"
+              title="Notifications"
+              aria-current={activeView === 'notifications' ? 'page' : undefined}
+            >
+              <Bell className="w-[19px] h-[19px]" strokeWidth={1.85} />
+              {unreadCount > 0 && (
+                <span className="absolute top-2 right-2 w-2 h-2 rounded-full bg-[#ffc107] ring-2 ring-[#09111f]" />
               )}
-            </div>
+            </button>
+
+            {/* Single Info & Policies Icon (About, FAQs, Terms, Privacy, Returns & Refunds) */}
+            <button
+              type="button"
+              onClick={() => handleNavClick('about')}
+              className={`relative w-9 h-9 sm:w-10 sm:h-10 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
+                isInfoActive
+                  ? 'bg-white/[0.12] text-[#ffc107]'
+                  : 'text-slate-200 hover:bg-white/[0.07]'
+              }`}
+              aria-label="Info & Policies (About, FAQs, Terms, Privacy, Returns & Refunds)"
+              title="Info & Policies"
+              aria-current={isInfoActive ? 'page' : undefined}
+            >
+              <ShieldCheck className="w-[19px] h-[19px]" strokeWidth={1.9} />
+            </button>
 
             {/* Wallet Shortcut */}
             <button
               type="button"
               onClick={onOpenDeposit}
-              className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl flex items-center justify-center text-slate-200 hover:bg-white/[0.07] transition-colors cursor-pointer"
+              className="hidden sm:flex w-9 h-9 sm:w-10 sm:h-10 rounded-xl items-center justify-center text-slate-200 hover:bg-white/[0.07] transition-colors cursor-pointer"
               aria-label="Deposit to wallet"
               title="Deposit to wallet"
             >
-              <CreditCard className="w-[20px] h-[20px]" strokeWidth={1.85} />
+              <CreditCard className="w-[19px] h-[19px]" strokeWidth={1.85} />
             </button>
 
             {/* Dark / Light Mode Toggle */}
@@ -202,13 +205,13 @@ export function Header({
               )}
             </button>
 
-            <div className="w-px h-6 bg-white/15 mx-1" aria-hidden="true" />
+            <div className="w-px h-6 bg-white/15 mx-0.5 sm:mx-1" aria-hidden="true" />
 
             {/* Golden Hamburger Menu Button */}
             <button
               type="button"
               onClick={() => setDrawerOpen(true)}
-              className="w-10 h-10 rounded-xl flex items-center justify-center transition-transform active:scale-95 hover:brightness-105 cursor-pointer"
+              className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl flex items-center justify-center transition-transform active:scale-95 hover:brightness-105 cursor-pointer"
               style={{ backgroundColor: 'var(--dm-accent-solid)', color: 'var(--dm-accent-ink)' }}
               aria-label="Open menu"
             >
@@ -287,6 +290,120 @@ export function Header({
                   </button>
                 );
               })}
+
+              {/* Networks Section: MTN, ATigo, Telecel */}
+              <div className="pt-3 mt-3 border-t border-white/[0.08] space-y-1">
+                <p className="px-3.5 pb-1 text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                  Networks
+                </p>
+                {MENU_NETWORKS.map((net) => {
+                  const isActive = activeView === net.id;
+                  return (
+                    <button
+                      key={net.id}
+                      type="button"
+                      onClick={() => handleNavClick(net.id)}
+                      className={`w-full flex items-center gap-3 px-3.5 py-2 rounded-xl text-left transition-colors cursor-pointer ${
+                        isActive ? '' : 'text-slate-200 hover:bg-white/[0.06]'
+                      }`}
+                      style={
+                        isActive
+                          ? {
+                              backgroundColor: 'var(--dm-accent-solid)',
+                              color: 'var(--dm-accent-ink)',
+                            }
+                          : undefined
+                      }
+                    >
+                      <img
+                        src={net.image}
+                        alt={net.label}
+                        className="w-7 h-7 rounded-lg object-cover shrink-0 shadow-sm"
+                      />
+                      <div className="min-w-0">
+                        <p className="text-sm font-bold leading-tight">{net.label}</p>
+                        <p
+                          className={`text-[11px] leading-tight mt-0.5 ${
+                            isActive ? 'opacity-80' : 'text-slate-400'
+                          }`}
+                        >
+                          {net.subLabel}
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="pt-3 mt-3 border-t border-white/[0.08] space-y-1">
+                <button
+                  type="button"
+                  onClick={() => handleNavClick('notifications')}
+                  className={`w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold transition-colors cursor-pointer ${
+                    activeView === 'notifications'
+                      ? ''
+                      : 'text-slate-200 hover:bg-white/[0.06]'
+                  }`}
+                  style={
+                    activeView === 'notifications'
+                      ? {
+                          backgroundColor: 'var(--dm-accent-solid)',
+                          color: 'var(--dm-accent-ink)',
+                        }
+                      : undefined
+                  }
+                >
+                  <span className="flex items-center gap-3">
+                    <Bell className="w-4 h-4 shrink-0" />
+                    <span>Notifications</span>
+                  </span>
+                  {unreadCount > 0 && (
+                    <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-[#ffc107] text-[#0c1424] tabular-nums">
+                      {unreadCount}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleNavClick('chat')}
+                  className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold transition-colors cursor-pointer ${
+                    activeView === 'chat'
+                      ? ''
+                      : 'text-slate-200 hover:bg-white/[0.06]'
+                  }`}
+                  style={
+                    activeView === 'chat'
+                      ? {
+                          backgroundColor: 'var(--dm-accent-solid)',
+                          color: 'var(--dm-accent-ink)',
+                        }
+                      : undefined
+                  }
+                >
+                  <MessageSquare className="w-4 h-4 shrink-0" />
+                  <span>Live Chat</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleNavClick('about')}
+                  className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold transition-colors cursor-pointer ${
+                    isInfoActive
+                      ? ''
+                      : 'text-slate-200 hover:bg-white/[0.06]'
+                  }`}
+                  style={
+                    isInfoActive
+                      ? {
+                          backgroundColor: 'var(--dm-accent-solid)',
+                          color: 'var(--dm-accent-ink)',
+                        }
+                      : undefined
+                  }
+                >
+                  <ShieldCheck className="w-4 h-4 shrink-0" />
+                  <span>Info &amp; Policies</span>
+                </button>
+              </div>
 
               <div className="pt-3 mt-3 border-t border-white/[0.08] space-y-1">
                 <button

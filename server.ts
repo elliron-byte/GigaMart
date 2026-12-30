@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import crypto from 'crypto';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -43,7 +44,12 @@ const NETWORK_CODE_MAP: Record<string, string> = {
 /* ---------- Independent Service Availability Monitor (MTN / Telecel / AT) ---------- */
 
 type ServiceNetworkKey = 'MTN' | 'ATigo' | 'Telecel';
-type ServiceAvailabilityState = 'operational' | 'maintenance' | 'degraded' | 'unknown';
+type ServiceAvailabilityState =
+  | 'operational'
+  | 'out_of_stock'
+  | 'maintenance'
+  | 'degraded'
+  | 'unknown';
 
 interface NetworkServiceStatus {
   network: ServiceNetworkKey;
@@ -59,6 +65,9 @@ interface NetworkServiceStatus {
   latencyMs: number | null;
   source: 'monitor' | 'purchase' | 'startup';
   packageCount: number | null;
+  inStockCount: number | null;
+  outOfStockCount: number | null;
+  bundles: Record<string, boolean>;
   consecutiveFailures: number;
 }
 
@@ -118,7 +127,7 @@ function createInitialNetworkStatus(
     label,
     apiCode,
     status: 'unknown',
-    purchasable: true,
+    purchasable: false,
     message: 'Checking availability...',
     lastCheckedAt: null,
     lastHealthyAt: null,
@@ -126,6 +135,9 @@ function createInitialNetworkStatus(
     latencyMs: null,
     source: 'startup',
     packageCount: null,
+    inStockCount: null,
+    outOfStockCount: null,
+    bundles: {},
     consecutiveFailures: 0,
   };
 }
@@ -230,6 +242,29 @@ function detectConfirmedMaintenance(
   return null;
 }
 
+function isOutOfStockResponse(
+  httpStatus: number,
+  data: Record<string, unknown> | null | undefined
+): string | null {
+  if (!data || typeof data !== 'object') return null;
+  const code = typeof data.code === 'string' ? data.code.trim().toUpperCase() : '';
+  const msg = [
+    typeof data.message === 'string' ? data.message : '',
+    typeof data.error === 'string' ? data.error : '',
+    typeof data.reason === 'string' ? data.reason : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  if (
+    code === 'OUT_OF_STOCK' ||
+    ((httpStatus === 400 || httpStatus === 409 || httpStatus === 422 || httpStatus === 503 || data.status === 'error') &&
+      /\bout\s+of\s+stock\b/i.test(msg))
+  ) {
+    return sanitizeDetailText(msg, 'Currently marked Out of Stock by DataMart.');
+  }
+  return null;
+}
+
 function markNetworkMaintenance(
   network: ServiceNetworkKey,
   detail: string,
@@ -248,6 +283,36 @@ function markNetworkMaintenance(
     lastStatusChangeAt: prev.status === 'maintenance' ? prev.lastStatusChangeAt : now,
     latencyMs: latencyMs ?? prev.latencyMs,
     source,
+    inStockCount: 0,
+    consecutiveFailures: 0,
+  };
+}
+
+function markNetworkOutOfStock(
+  network: ServiceNetworkKey,
+  detail: string,
+  source: 'monitor' | 'purchase',
+  bundles: Record<string, boolean>,
+  packageCount: number | null,
+  outOfStockCount: number | null,
+  latencyMs: number | null = null
+): void {
+  const prev = serviceAvailability[network];
+  const now = new Date().toISOString();
+  serviceAvailability[network] = {
+    ...prev,
+    status: 'out_of_stock',
+    purchasable: false,
+    message: 'Out of Stock',
+    detail,
+    lastCheckedAt: now,
+    lastStatusChangeAt: prev.status === 'out_of_stock' ? prev.lastStatusChangeAt : now,
+    latencyMs: latencyMs ?? prev.latencyMs,
+    source,
+    packageCount: packageCount ?? prev.packageCount,
+    inStockCount: 0,
+    outOfStockCount: outOfStockCount ?? packageCount ?? prev.outOfStockCount,
+    bundles,
     consecutiveFailures: 0,
   };
 }
@@ -256,22 +321,40 @@ function markNetworkOperational(
   network: ServiceNetworkKey,
   source: 'monitor' | 'purchase',
   packageCount: number | null,
-  latencyMs: number | null
+  latencyMs: number | null,
+  bundles?: Record<string, boolean>,
+  inStockCount?: number | null,
+  outOfStockCount?: number | null
 ): void {
   const prev = serviceAvailability[network];
   const now = new Date().toISOString();
+  const nextBundles = bundles ?? prev.bundles;
+  const nextInStock =
+    inStockCount !== undefined ? inStockCount : prev.inStockCount;
+  const nextOutOfStock =
+    outOfStockCount !== undefined ? outOfStockCount : prev.outOfStockCount;
+  const isPurchasable = nextInStock === null || nextInStock > 0;
+
   serviceAvailability[network] = {
     ...prev,
-    status: 'operational',
-    purchasable: true,
-    message: 'Operational',
-    detail: undefined,
+    status: isPurchasable ? 'operational' : 'out_of_stock',
+    purchasable: isPurchasable,
+    message: isPurchasable ? 'Operational' : 'Out of Stock',
+    detail: isPurchasable
+      ? undefined
+      : 'All bundles for this network are currently marked Out of Stock by DataMart.',
     lastCheckedAt: now,
-    lastHealthyAt: now,
-    lastStatusChangeAt: prev.status === 'operational' ? prev.lastStatusChangeAt : now,
+    lastHealthyAt: isPurchasable ? now : prev.lastHealthyAt,
+    lastStatusChangeAt:
+      prev.status === (isPurchasable ? 'operational' : 'out_of_stock')
+        ? prev.lastStatusChangeAt
+        : now,
     latencyMs: latencyMs ?? prev.latencyMs,
     source,
     packageCount: packageCount ?? prev.packageCount,
+    inStockCount: nextInStock,
+    outOfStockCount: nextOutOfStock,
+    bundles: nextBundles,
     consecutiveFailures: 0,
   };
 }
@@ -284,20 +367,23 @@ function markNetworkDegraded(
 ): void {
   const prev = serviceAvailability[network];
   const now = new Date().toISOString();
-  // CRITICAL: never assume a failed/timed-out request means confirmed maintenance.
-  // Keep purchasable=true unless maintenance was explicitly confirmed earlier.
-  const keepBlocked = prev.status === 'maintenance';
+  // Fail closed: if live availability cannot be verified, do NOT automatically mark
+  // products as available. Preserve confirmed maintenance/out_of_stock states.
+  const keepMaintenance = prev.status === 'maintenance';
   serviceAvailability[network] = {
     ...prev,
-    status: keepBlocked ? 'maintenance' : 'degraded',
-    purchasable: !keepBlocked,
-    message: keepBlocked ? prev.message : message,
-    detail: keepBlocked ? prev.detail : detail,
+    status: keepMaintenance ? 'maintenance' : 'degraded',
+    purchasable: false,
+    message: keepMaintenance ? prev.message : message,
+    detail: keepMaintenance ? prev.detail : detail,
     lastCheckedAt: now,
     lastStatusChangeAt:
-      keepBlocked || prev.status === 'degraded' ? prev.lastStatusChangeAt : now,
+      keepMaintenance || prev.status === 'degraded' ? prev.lastStatusChangeAt : now,
     latencyMs: latencyMs ?? prev.latencyMs,
     source: 'monitor',
+    inStockCount: null,
+    outOfStockCount: null,
+    bundles: {},
     consecutiveFailures: prev.consecutiveFailures + 1,
   };
 }
@@ -305,13 +391,51 @@ function markNetworkDegraded(
 function recordNetworkPurchaseOutcome(
   network: ServiceNetworkKey,
   httpStatus: number,
-  data: Record<string, unknown> | null | undefined
+  data: Record<string, unknown> | null | undefined,
+  capacity?: number
 ): void {
   if (!data || typeof data !== 'object') return;
   const apiCode = serviceAvailability[network].apiCode;
 
   if (httpStatus >= 200 && httpStatus < 300 && data.status === 'success') {
-    markNetworkOperational(network, 'purchase', null, null);
+    const prev = serviceAvailability[network];
+    if (prev.status === 'maintenance') {
+      markNetworkOperational(network, 'purchase', null, null);
+    }
+    return;
+  }
+
+  const outOfStockDetail = isOutOfStockResponse(httpStatus, data);
+  if (outOfStockDetail) {
+    const prev = serviceAvailability[network];
+    if (capacity !== undefined && Object.keys(prev.bundles).length > 0) {
+      const updatedBundles = { ...prev.bundles, [String(capacity)]: false };
+      const values = Object.values(updatedBundles);
+      const inStockCount = values.filter(Boolean).length;
+      const outOfStockCount = values.length - inStockCount;
+      if (inStockCount === 0) {
+        markNetworkOutOfStock(
+          network,
+          outOfStockDetail,
+          'purchase',
+          updatedBundles,
+          values.length,
+          outOfStockCount,
+          null
+        );
+      } else {
+        serviceAvailability[network] = {
+          ...prev,
+          bundles: updatedBundles,
+          inStockCount,
+          outOfStockCount,
+          lastCheckedAt: new Date().toISOString(),
+          source: 'purchase',
+        };
+      }
+      return;
+    }
+    markNetworkOutOfStock(network, outOfStockDetail, 'purchase', {}, prev.packageCount, prev.packageCount, null);
     return;
   }
 
@@ -362,15 +486,17 @@ async function probeSingleNetwork(entry: {
     const prev = serviceAvailability[entry.key];
     serviceAvailability[entry.key] = {
       ...prev,
-      status: 'operational',
-      purchasable: true,
-      message: 'Operational (preview mode)',
-      detail: 'Add DATAMART_API_KEY in Secrets to enable live DataMart monitoring.',
+      status: 'degraded',
+      purchasable: false,
+      message: 'Live availability unavailable',
+      detail: 'Add DATAMART_API_KEY in Secrets to enable live DataMart stock synchronization.',
       lastCheckedAt: nowIso,
-      lastHealthyAt: prev.lastHealthyAt ?? nowIso,
-      lastStatusChangeAt: prev.lastStatusChangeAt ?? nowIso,
+      lastStatusChangeAt: prev.status === 'degraded' ? prev.lastStatusChangeAt : nowIso,
       latencyMs: null,
       source: 'startup',
+      inStockCount: null,
+      outOfStockCount: null,
+      bundles: {},
       consecutiveFailures: 0,
     };
     return;
@@ -403,26 +529,32 @@ async function probeSingleNetwork(entry: {
     } catch {
       markNetworkDegraded(
         entry.key,
-        'Connection issue checking status',
-        'Received an unreadable response from DataMart. Not confirmed maintenance; orders remain open.',
+        'Unable to verify availability',
+        'Received an unreadable response from DataMart. Ordering is temporarily paused until live stock can be confirmed.',
         latencyMs
       );
       return;
     }
 
-    // 1. Check explicitly confirmed maintenance first (works for both 4xx/503 and structured 200 responses)
+    // 1. Check explicit out-of-stock or confirmed maintenance responses first
+    const outOfStockDetail = isOutOfStockResponse(response.status, parsed);
+    if (outOfStockDetail) {
+      markNetworkOutOfStock(entry.key, outOfStockDetail, 'monitor', {}, 0, 0, latencyMs);
+      return;
+    }
+
     const confirmed = detectConfirmedMaintenance(response.status, parsed, entry.apiCode);
     if (confirmed) {
       markNetworkMaintenance(entry.key, confirmed.detail, 'monitor', latencyMs);
       return;
     }
 
-    // 2. Handle rate limits, auth issues, or generic 5xx without assuming maintenance
+    // 2. Handle rate limits, auth issues, or generic errors — fail closed (do not assume available)
     if (response.status === 429) {
       markNetworkDegraded(
         entry.key,
-        'Status check rate-limited',
-        'Temporary rate limit while checking DataMart. Not confirmed maintenance.',
+        'Unable to verify availability',
+        'Temporary rate limit while checking DataMart stock. Ordering is temporarily paused.',
         latencyMs
       );
       return;
@@ -432,7 +564,7 @@ async function probeSingleNetwork(entry: {
       markNetworkDegraded(
         entry.key,
         'API authentication issue',
-        'Could not authenticate status check with DataMart. Verify API credentials.',
+        'Could not authenticate live stock check with DataMart. Ordering is temporarily paused.',
         latencyMs
       );
       return;
@@ -441,24 +573,81 @@ async function probeSingleNetwork(entry: {
     if (!response.ok || !parsed) {
       markNetworkDegraded(
         entry.key,
-        'Temporary API error',
-        `DataMart returned HTTP ${response.status} without a maintenance notice. Not confirmed maintenance.`,
+        'Unable to verify availability',
+        `DataMart returned HTTP ${response.status}. Ordering is temporarily paused until live stock is verified.`,
         latencyMs
       );
       return;
     }
 
-    // 3. Evaluate structured success payload independently for this network
+    // 3. Evaluate structured success payload using DataMart's official per-bundle `inStock` field
     if (String(parsed.status ?? '').toLowerCase() === 'success') {
       const items = extractPackageArrayForNetwork(parsed.data, entry.apiCode);
       if (items && items.length > 0) {
-        markNetworkOperational(entry.key, 'monitor', items.length, latencyMs);
+        const bundles: Record<string, boolean> = {};
+        let inStockCount = 0;
+        let outOfStockCount = 0;
+        let validItemCount = 0;
+
+        for (const rawItem of items) {
+          if (!rawItem || typeof rawItem !== 'object') continue;
+          const rec = rawItem as Record<string, unknown>;
+          const cap = Number(rec.capacity);
+          if (!Number.isFinite(cap) || cap <= 0) continue;
+          if (isHiddenBundle(entry.key, cap)) continue;
+          validItemCount += 1;
+          // Only mark a bundle as available when DataMart explicitly returns inStock: true
+          const explicitInStock = rec.inStock === true;
+          bundles[String(cap)] = explicitInStock;
+          if (explicitInStock) {
+            inStockCount += 1;
+          } else {
+            outOfStockCount += 1;
+          }
+        }
+
+        if (validItemCount === 0) {
+          markNetworkDegraded(
+            entry.key,
+            'Unable to verify availability',
+            'DataMart returned no readable bundle availability records. Ordering is temporarily paused.',
+            latencyMs
+          );
+          return;
+        }
+
+        if (inStockCount === 0) {
+          markNetworkOutOfStock(
+            entry.key,
+            'All bundles for this network are currently marked Out of Stock by DataMart.',
+            'monitor',
+            bundles,
+            validItemCount,
+            outOfStockCount,
+            latencyMs
+          );
+          return;
+        }
+
+        markNetworkOperational(
+          entry.key,
+          'monitor',
+          validItemCount,
+          latencyMs,
+          bundles,
+          inStockCount,
+          outOfStockCount
+        );
         return;
       }
-      markNetworkDegraded(
+
+      markNetworkOutOfStock(
         entry.key,
-        'No packages returned',
-        'DataMart returned no active packages without a maintenance flag. Monitoring will re-check automatically.',
+        'No active bundles are currently available from DataMart for this network.',
+        'monitor',
+        {},
+        0,
+        0,
         latencyMs
       );
       return;
@@ -466,10 +655,10 @@ async function probeSingleNetwork(entry: {
 
     markNetworkDegraded(
       entry.key,
-      'Status check inconclusive',
+      'Unable to verify availability',
       sanitizeDetailText(
         parsed.message,
-        'Unexpected DataMart response without a maintenance flag. Not confirmed maintenance.'
+        'Unexpected DataMart response. Ordering is temporarily paused until live stock can be confirmed.'
       ),
       latencyMs
     );
@@ -478,10 +667,10 @@ async function probeSingleNetwork(entry: {
     const isAbort = err instanceof Error && err.name === 'AbortError';
     markNetworkDegraded(
       entry.key,
-      isAbort ? 'Status check timed out' : 'Temporary connection error',
+      isAbort ? 'Availability check timed out' : 'Unable to verify availability',
       isAbort
-        ? 'Request timed out contacting DataMart. Not confirmed maintenance; orders remain open.'
-        : 'Temporary network error contacting DataMart. Not confirmed maintenance; orders remain open.',
+        ? 'Request timed out contacting DataMart. Ordering is temporarily paused until live stock can be confirmed.'
+        : 'Temporary connection error contacting DataMart. Ordering is temporarily paused until live stock can be confirmed.',
       latencyMs
     );
   } finally {
@@ -504,14 +693,25 @@ async function checkAllNetworksAvailability(): Promise<void> {
 function getServiceAvailabilitySnapshot() {
   const list = Object.values(serviceAvailability);
   const maintenanceCount = list.filter((n) => n.status === 'maintenance').length;
+  const unavailableCount = list.filter((n) => !n.purchasable).length;
   const degradedCount = list.filter((n) => n.status === 'degraded').length;
-  const overall: 'operational' | 'partial_maintenance' | 'all_maintenance' | 'degraded' =
+  const overall:
+    | 'operational'
+    | 'partial_maintenance'
+    | 'all_maintenance'
+    | 'partial_unavailable'
+    | 'all_unavailable'
+    | 'degraded' =
     maintenanceCount === list.length
       ? 'all_maintenance'
+      : unavailableCount === list.length
+      ? 'all_unavailable'
       : maintenanceCount > 0
       ? 'partial_maintenance'
       : degradedCount > 0
       ? 'degraded'
+      : unavailableCount > 0
+      ? 'partial_unavailable'
       : 'operational';
 
   return {
@@ -528,14 +728,74 @@ function getServiceAvailabilitySnapshot() {
 
 function getNetworkMaintenanceBlockResponse(network: ServiceNetworkKey) {
   const entry = serviceAvailability[network];
-  if (entry.status !== 'maintenance') return null;
-  return {
-    status: 'error' as const,
-    code: 'NETWORK_UNDER_MAINTENANCE',
-    network,
-    message: `${entry.label} is Temporarily Under Maintenance. Please try again later or select another available network.`,
-    detail: entry.detail,
-  };
+  if (entry.status === 'maintenance') {
+    return {
+      status: 'error' as const,
+      code: 'NETWORK_UNDER_MAINTENANCE',
+      network,
+      message: `${entry.label} is Temporarily Under Maintenance. Please try again later or select another available network.`,
+      detail: entry.detail,
+    };
+  }
+  if (entry.status === 'out_of_stock') {
+    return {
+      status: 'error' as const,
+      code: 'NETWORK_OUT_OF_STOCK',
+      network,
+      message: `${entry.label} is currently Out of Stock. Please try again later or select another available network.`,
+      detail: entry.detail,
+    };
+  }
+  if (entry.status === 'degraded' || entry.status === 'unknown' || !entry.purchasable) {
+    return {
+      status: 'error' as const,
+      code: 'AVAILABILITY_UNAVAILABLE',
+      network,
+      message: `Unable to confirm live stock availability for ${entry.label} right now. Ordering is temporarily paused — please try again shortly.`,
+      detail: entry.detail,
+    };
+  }
+  return null;
+}
+
+const HIDDEN_BUNDLES: Partial<Record<ServiceNetworkKey, Set<number>>> = {
+  MTN: new Set([100]),
+};
+
+function isHiddenBundle(network: ServiceNetworkKey, capacityNum: number): boolean {
+  return Boolean(HIDDEN_BUNDLES[network]?.has(capacityNum));
+}
+
+function getBundleBlockResponse(network: ServiceNetworkKey, capacityNum: number) {
+  if (isHiddenBundle(network, capacityNum)) {
+    return {
+      status: 'error' as const,
+      code: 'BUNDLE_UNAVAILABLE',
+      network,
+      capacity: capacityNum,
+      message: `${serviceAvailability[network].label} ${capacityNum}GB is not offered on GigaMart.`,
+    };
+  }
+
+  const networkBlock = getNetworkMaintenanceBlockResponse(network);
+  if (networkBlock) return networkBlock;
+
+  const entry = serviceAvailability[network];
+  const capKey = String(capacityNum);
+  const available = Object.prototype.hasOwnProperty.call(entry.bundles, capKey)
+    ? entry.bundles[capKey] === true
+    : false;
+
+  if (!available) {
+    return {
+      status: 'error' as const,
+      code: 'BUNDLE_OUT_OF_STOCK',
+      network,
+      capacity: capacityNum,
+      message: `${entry.label} ${capacityNum}GB is currently Out of Stock. Please select another bundle or try again later.`,
+    };
+  }
+  return null;
 }
 
 const app = express();
@@ -815,6 +1075,14 @@ app.post('/api/purchase', async (req, res) => {
     return;
   }
 
+  if (displayNetwork) {
+    const bundleBlock = getBundleBlockResponse(displayNetwork, capacityNum);
+    if (bundleBlock) {
+      res.status(503).json(bundleBlock);
+      return;
+    }
+  }
+
   const clientKey =
     typeof req.headers['x-idempotency-key'] === 'string' &&
     req.headers['x-idempotency-key'].trim().length >= 8
@@ -840,7 +1108,7 @@ app.post('/api/purchase', async (req, res) => {
   }
 
   if (displayNetwork) {
-    recordNetworkPurchaseOutcome(displayNetwork, result.status, result.data);
+    recordNetworkPurchaseOutcome(displayNetwork, result.status, result.data, capacityNum);
   }
 
   res.status(result.status).json(result.data);
@@ -925,23 +1193,17 @@ app.post('/api/bulk-purchase', async (req, res) => {
     sanitizedOrders.push(orderPayload);
   }
 
-  // Block only if any requested network in this batch is confirmed under maintenance
-  const blockedNetworks = Array.from(
-    new Set(
-      sanitizedOrders
-        .map((o) => toDisplayNetwork(o.network))
-        .filter((n): n is ServiceNetworkKey => n !== null && serviceAvailability[n].status === 'maintenance')
-    )
-  );
-  if (blockedNetworks.length > 0) {
-    const labels = blockedNetworks.map((n) => serviceAvailability[n].label).join(', ');
-    res.status(503).json({
-      status: 'error',
-      code: 'NETWORK_UNDER_MAINTENANCE',
-      networks: blockedNetworks,
-      message: `${labels} ${blockedNetworks.length === 1 ? 'is' : 'are'} Temporarily Under Maintenance. Remove those orders or try again once service resumes.`,
-    });
-    return;
+  // Block any batch containing an unavailable network or out-of-stock bundle
+  for (const orderItem of sanitizedOrders) {
+    const net = toDisplayNetwork(orderItem.network);
+    const cap = Number(orderItem.capacity);
+    if (net && Number.isFinite(cap)) {
+      const block = getBundleBlockResponse(net, cap);
+      if (block) {
+        res.status(503).json(block);
+        return;
+      }
+    }
   }
 
   const batchKey =
@@ -1260,6 +1522,38 @@ app.get('/api/data-packages', async (req, res) => {
     );
   }
 
+  // Strip bundles hidden from the GigaMart storefront (e.g. MTN 100GB)
+  const payload = result.data as Record<string, unknown> | null;
+  if (result.status >= 200 && result.status < 300 && payload && payload.data) {
+    const filterHidden = (code: string, list: unknown[]): unknown[] => {
+      const upper = code.toUpperCase();
+      const disp = toDisplayNetwork(upper);
+      if (!disp) return list;
+      return list.filter((item) => {
+        if (!item || typeof item !== 'object') return true;
+        const cap = Number((item as Record<string, unknown>).capacity);
+        return !Number.isFinite(cap) || !isHiddenBundle(disp, cap);
+      });
+    };
+
+    if (Array.isArray(payload.data)) {
+      payload.data = payload.data.filter((item) => {
+        if (!item || typeof item !== 'object') return true;
+        const rec = item as Record<string, unknown>;
+        const disp = toDisplayNetwork(String(rec.network ?? '').toUpperCase());
+        const cap = Number(rec.capacity);
+        return !disp || !Number.isFinite(cap) || !isHiddenBundle(disp, cap);
+      });
+    } else if (typeof payload.data === 'object') {
+      const dataObj = payload.data as Record<string, unknown>;
+      for (const [code, val] of Object.entries(dataObj)) {
+        if (Array.isArray(val)) {
+          dataObj[code] = filterHidden(code, val);
+        }
+      }
+    }
+  }
+
   res.status(result.status).json(result.data);
 });
 
@@ -1278,6 +1572,25 @@ app.get('/api/balance', async (_req, res) => {
 
 app.get('/api/checkers/products', async (_req, res) => {
   const result = await callDatamart(`${DATAMART_CHECKERS_URL}/products`, 'GET');
+  const checkerOverrides = adminStore.checkerPriceOverrides;
+  if (
+    result.status >= 200 &&
+    result.status < 300 &&
+    result.data &&
+    Array.isArray(result.data.data) &&
+    Object.keys(checkerOverrides).length > 0
+  ) {
+    result.data.data = result.data.data.map((item: unknown) => {
+      if (!item || typeof item !== 'object') return item;
+      const rec = item as Record<string, unknown>;
+      const key = String(rec.name ?? '').trim().toUpperCase();
+      const override = checkerOverrides[key];
+      if (typeof override === 'number' && Number.isFinite(override) && override > 0) {
+        return { ...rec, price: Number(override.toFixed(2)) };
+      }
+      return rec;
+    });
+  }
   res.status(result.status).json(result.data);
 });
 
@@ -2261,19 +2574,27 @@ function getRetailMarkupPercent(): number {
 function getRetailPriceOverrides(): Map<string, number> {
   const overrides = new Map<string, number>();
   const raw = process.env.RETAIL_PRICE_OVERRIDES?.trim();
-  if (!raw) return overrides;
-  try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (parsed && typeof parsed === 'object') {
-      for (const [key, value] of Object.entries(parsed)) {
-        const num = Number(value);
-        if (Number.isFinite(num) && num > 0 && num <= 10000) {
-          overrides.set(key.trim().toUpperCase(), Number(num.toFixed(2)));
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object') {
+        for (const [key, value] of Object.entries(parsed)) {
+          const num = Number(value);
+          if (Number.isFinite(num) && num > 0 && num <= 10000) {
+            overrides.set(key.trim().toUpperCase(), Number(num.toFixed(2)));
+          }
         }
       }
+    } catch {
+      // Ignore malformed override JSON and fall back to markup/wholesale
     }
-  } catch {
-    // Ignore malformed override JSON and fall back to markup/wholesale
+  }
+  // Admin panel manual overrides always take highest priority
+  for (const [key, value] of Object.entries(adminStore.retailPriceOverrides)) {
+    const num = Number(value);
+    if (Number.isFinite(num) && num > 0 && num <= 100000) {
+      overrides.set(key.trim().toUpperCase(), Number(num.toFixed(2)));
+    }
   }
   return overrides;
 }
@@ -2343,6 +2664,15 @@ function computeRetailFromWholesale(
   markupPercent: number,
   overrides: Map<string, number>
 ): number {
+  const manualAdminOverride = adminStore.retailPriceOverrides[priceKey];
+  if (
+    typeof manualAdminOverride === 'number' &&
+    Number.isFinite(manualAdminOverride) &&
+    manualAdminOverride > 0 &&
+    manualAdminOverride <= 100000
+  ) {
+    return Number(manualAdminOverride.toFixed(2));
+  }
   const override = overrides.get(priceKey);
   if (override !== undefined && override >= wholesalePrice) {
     return Number(override.toFixed(2));
@@ -2549,8 +2879,8 @@ async function fulfillCustomerOrder(reference: string): Promise<{
       ? (dmResult.data.data as Record<string, unknown>)
       : null;
 
-  // Update independent availability state for this order's network only
-  recordNetworkPurchaseOutcome(order.displayNetwork, dmResult.status, dmResult.data);
+  // Update independent availability state for this order's network/bundle only
+  recordNetworkPurchaseOutcome(order.displayNetwork, dmResult.status, dmResult.data, order.capacity);
 
   if (dmResult.status >= 200 && dmResult.status < 300 && dmResult.data.status === 'success' && dmData) {
     const actualWholesale = Number.isFinite(Number(dmData.price))
@@ -2611,8 +2941,10 @@ app.get('/api/customer-orders/pricing', async (_req, res) => {
     status: 'success',
     data: {
       markupPercent,
-      hasCustomOverrides: overrides.size > 0,
+      hasCustomOverrides:
+        overrides.size > 0 || Object.keys(adminStore.checkerPriceOverrides).length > 0,
       prices: retailPrices,
+      checkerPrices: { ...adminStore.checkerPriceOverrides },
     },
   });
 });
@@ -2664,6 +2996,13 @@ app.post('/api/customer-orders/initialize', async (req, res) => {
       code: 'INVALID_CAPACITY',
       message: 'Select a valid data bundle size.',
     });
+    return;
+  }
+
+  // Enforce server-side live stock check before initializing payment
+  const bundleBlock = getBundleBlockResponse(displayNetwork, capacityNum);
+  if (bundleBlock) {
+    res.status(503).json(bundleBlock);
     return;
   }
 
@@ -2850,6 +3189,859 @@ app.get('/api/status', (_req, res) => {
     paystackMode: getPaystackMode(),
     retailMarkupPercent: getRetailMarkupPercent(),
   });
+});
+
+// ======================== ADMIN STORE, AUTH & SUPPORT ========================
+
+const ADMIN_STORE_DIR = path.resolve(__dirname, 'data');
+const ADMIN_STORE_FILE = path.join(ADMIN_STORE_DIR, 'gigamart_store.json');
+const ADMIN_SESSION_TTL_MS = 8 * 60 * 60 * 1000;
+const ALLOWED_ORDER_STATUSES = [
+  'Delivered',
+  'Completed',
+  'Processing',
+  'Pending',
+  'Waiting',
+  'Failed',
+  'Refunded',
+  'Cancelled',
+] as const;
+
+interface StoredOrder {
+  id: string;
+  network: string;
+  planLabel: string;
+  recipient: string;
+  gb: number;
+  amount: number;
+  status: string;
+  createdAt: string;
+  updatedAt?: string;
+  source?: string;
+  orderReference?: string;
+  purchaseId?: string;
+  transactionReference?: string;
+  paystackReference?: string;
+}
+
+interface StoredTransaction {
+  id: string;
+  type: string;
+  method: string;
+  description: string;
+  amount: number;
+  balanceAfter: number;
+  createdAt: string;
+  reference: string;
+}
+
+interface StoredAccountRecord {
+  accountId: string;
+  name: string;
+  email: string;
+  phone: string;
+  createdAt: string;
+  lastSeenAt: string;
+  orders: StoredOrder[];
+  transactions: StoredTransaction[];
+  orderStatusOverrides: Record<string, string>;
+}
+
+interface StoredSupportMessage {
+  id: string;
+  from: 'user' | 'admin';
+  text: string;
+  createdAt: string;
+  readByAdmin: boolean;
+}
+
+interface AdminCredentialHash {
+  username: string;
+  salt: string;
+  passwordHash: string;
+  createdAt: string;
+}
+
+interface AdminStoreData {
+  adminCredential: AdminCredentialHash | null;
+  retailPriceOverrides: Record<string, number>;
+  checkerPriceOverrides: Record<string, number>;
+  accounts: Record<string, StoredAccountRecord>;
+  messages: Record<string, StoredSupportMessage[]>;
+}
+
+function loadAdminStore(): AdminStoreData {
+  try {
+    if (fs.existsSync(ADMIN_STORE_FILE)) {
+      const raw = fs.readFileSync(ADMIN_STORE_FILE, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<AdminStoreData>;
+      return {
+        adminCredential: parsed.adminCredential ?? null,
+        retailPriceOverrides:
+          parsed.retailPriceOverrides && typeof parsed.retailPriceOverrides === 'object'
+            ? parsed.retailPriceOverrides
+            : {},
+        checkerPriceOverrides:
+          parsed.checkerPriceOverrides && typeof parsed.checkerPriceOverrides === 'object'
+            ? parsed.checkerPriceOverrides
+            : {},
+        accounts:
+          parsed.accounts && typeof parsed.accounts === 'object' ? parsed.accounts : {},
+        messages:
+          parsed.messages && typeof parsed.messages === 'object' ? parsed.messages : {},
+      };
+    }
+  } catch {
+    // Fall back to empty store if unreadable
+  }
+  return {
+    adminCredential: null,
+    retailPriceOverrides: {},
+    checkerPriceOverrides: {},
+    accounts: {},
+    messages: {},
+  };
+}
+
+let adminStore: AdminStoreData = loadAdminStore();
+
+function saveAdminStore() {
+  try {
+    fs.mkdirSync(ADMIN_STORE_DIR, { recursive: true });
+    const tmpFile = `${ADMIN_STORE_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(adminStore, null, 2), 'utf8');
+    fs.renameSync(tmpFile, ADMIN_STORE_FILE);
+  } catch (err) {
+    console.error('Could not persist admin store:', err instanceof Error ? err.message : err);
+  }
+}
+
+function sanitizeAccountId(raw: unknown): string {
+  const cleaned = String(raw ?? '')
+    .trim()
+    .replace(/[^a-zA-Z0-9._@-]/g, '_')
+    .slice(0, 120);
+  return cleaned;
+}
+
+function hashPassword(password: string, saltHex: string): string {
+  return crypto.scryptSync(password, Buffer.from(saltHex, 'hex'), 64).toString('hex');
+}
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function getEnvAdminCreds(): { username: string; password: string } | null {
+  const password = process.env.ADMIN_PASSWORD?.trim();
+  if (!password) return null;
+  const username = process.env.ADMIN_USERNAME?.trim() || 'admin';
+  return { username, password };
+}
+
+interface AdminSession {
+  username: string;
+  expiresAt: number;
+}
+
+const adminSessions = new Map<string, AdminSession>();
+const adminLoginAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function checkLoginRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const rec = adminLoginAttempts.get(ip);
+  if (!rec || now >= rec.resetAt) {
+    adminLoginAttempts.set(ip, { count: 1, resetAt: now + 60_000 });
+    return true;
+  }
+  if (rec.count >= 12) {
+    return false;
+  }
+  rec.count += 1;
+  return true;
+}
+
+function extractAdminSession(req: express.Request): AdminSession | null {
+  const header = String(req.headers.authorization ?? '').trim();
+  if (!header.toLowerCase().startsWith('bearer ')) return null;
+  const token = header.slice(7).trim();
+  if (!token) return null;
+  const session = adminSessions.get(token);
+  if (!session) return null;
+  if (Date.now() > session.expiresAt) {
+    adminSessions.delete(token);
+    return null;
+  }
+  return session;
+}
+
+function requireAdmin(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+) {
+  const session = extractAdminSession(req);
+  if (!session) {
+    res.status(401).json({
+      status: 'error',
+      code: 'ADMIN_UNAUTHORIZED',
+      message: 'Admin sign-in required.',
+    });
+    return;
+  }
+  next();
+}
+
+function computeAccountStats(acc: StoredAccountRecord, msgs: StoredSupportMessage[]) {
+  const ordersWithOverrides = acc.orders.map((o) => {
+    const override = acc.orderStatusOverrides[o.id];
+    return override ? { ...o, status: override } : o;
+  });
+  const activeOrders = ordersWithOverrides.filter(
+    (o) => !['Cancelled', 'Failed', 'Refunded'].includes(String(o.status))
+  );
+  const totalDeposited = acc.transactions
+    .filter((t) => t.type === 'deposit')
+    .reduce((sum, t) => sum + (Number.isFinite(Number(t.amount)) ? Number(t.amount) : 0), 0);
+  const totalGbSold = activeOrders.reduce(
+    (sum, o) => sum + (Number.isFinite(Number(o.gb)) ? Number(o.gb) : 0),
+    0
+  );
+  const totalSpent = activeOrders.reduce(
+    (sum, o) => sum + (Number.isFinite(Number(o.amount)) ? Number(o.amount) : 0),
+    0
+  );
+  const unreadMessagesCount = msgs.filter((m) => m.from === 'user' && !m.readByAdmin).length;
+
+  return {
+    ordersWithOverrides,
+    totalDeposited: Number(totalDeposited.toFixed(2)),
+    totalGbSold: Number(totalGbSold.toFixed(2)),
+    totalSpent: Number(totalSpent.toFixed(2)),
+    ordersCount: ordersWithOverrides.length,
+    messagesCount: msgs.length,
+    unreadMessagesCount,
+  };
+}
+
+// Public customer account sync (keeps admin panel up-to-date across accounts & reloads)
+app.post('/api/accounts/sync', (req, res) => {
+  const accountId = sanitizeAccountId(req.body?.accountId);
+  if (!accountId || accountId.length < 2) {
+    res.status(400).json({ status: 'error', message: 'Valid accountId required.' });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  const existing = adminStore.accounts[accountId];
+  const name = String(req.body?.name ?? existing?.name ?? 'Customer').trim().slice(0, 100) || 'Customer';
+  const email = String(req.body?.email ?? existing?.email ?? '').trim().slice(0, 160);
+  const phone = String(req.body?.phone ?? existing?.phone ?? '').trim().slice(0, 24);
+
+  const overrides = existing?.orderStatusOverrides ?? {};
+
+  let mergedOrders: StoredOrder[] = existing?.orders ?? [];
+  if (Array.isArray(req.body?.orders)) {
+    const map = new Map<string, StoredOrder>();
+    for (const o of mergedOrders) {
+      map.set(o.id, o);
+    }
+    for (const raw of req.body.orders.slice(0, 250)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const rec = raw as Record<string, unknown>;
+      const id = String(rec.id ?? rec.orderReference ?? '').trim().slice(0, 120);
+      if (!id) continue;
+      const prev = map.get(id);
+      const status = overrides[id] || String(rec.status ?? prev?.status ?? 'Pending').slice(0, 24);
+      map.set(id, {
+        id,
+        network: String(rec.network ?? prev?.network ?? 'MTN').slice(0, 24),
+        planLabel: String(rec.planLabel ?? prev?.planLabel ?? '').slice(0, 60),
+        recipient: String(rec.recipient ?? prev?.recipient ?? '—').slice(0, 24),
+        gb: Number.isFinite(Number(rec.gb)) ? Math.max(0, Number(rec.gb)) : (prev?.gb ?? 0),
+        amount: Number.isFinite(Number(rec.amount))
+          ? Math.max(0, Number(rec.amount))
+          : (prev?.amount ?? 0),
+        status,
+        createdAt: String(rec.createdAt ?? prev?.createdAt ?? nowIso).slice(0, 40),
+        updatedAt: String(rec.updatedAt ?? prev?.updatedAt ?? nowIso).slice(0, 40),
+        source: String(rec.source ?? prev?.source ?? 'Single').slice(0, 24),
+        orderReference: rec.orderReference ? String(rec.orderReference).slice(0, 120) : prev?.orderReference,
+        purchaseId: rec.purchaseId ? String(rec.purchaseId).slice(0, 120) : prev?.purchaseId,
+        transactionReference: rec.transactionReference
+          ? String(rec.transactionReference).slice(0, 120)
+          : prev?.transactionReference,
+        paystackReference: rec.paystackReference
+          ? String(rec.paystackReference).slice(0, 120)
+          : prev?.paystackReference,
+      });
+    }
+    mergedOrders = Array.from(map.values())
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+      .slice(0, 300);
+  }
+
+  let mergedTx: StoredTransaction[] = existing?.transactions ?? [];
+  if (Array.isArray(req.body?.transactions)) {
+    const map = new Map<string, StoredTransaction>();
+    for (const t of mergedTx) {
+      map.set(t.reference || t.id, t);
+    }
+    for (const raw of req.body.transactions.slice(0, 250)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const rec = raw as Record<string, unknown>;
+      const id = String(rec.id ?? rec.reference ?? '').trim().slice(0, 120);
+      const ref = String(rec.reference ?? id).trim().slice(0, 120);
+      if (!id && !ref) continue;
+      const key = ref || id;
+      map.set(key, {
+        id: id || ref,
+        type: String(rec.type ?? 'order').slice(0, 24),
+        method: String(rec.method ?? '').slice(0, 60),
+        description: String(rec.description ?? '').slice(0, 200),
+        amount: Number.isFinite(Number(rec.amount)) ? Math.max(0, Number(rec.amount)) : 0,
+        balanceAfter: Number.isFinite(Number(rec.balanceAfter))
+          ? Math.max(0, Number(rec.balanceAfter))
+          : 0,
+        createdAt: String(rec.createdAt ?? nowIso).slice(0, 40),
+        reference: key,
+      });
+    }
+    mergedTx = Array.from(map.values())
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+      .slice(0, 300);
+  }
+
+  adminStore.accounts[accountId] = {
+    accountId,
+    name,
+    email,
+    phone,
+    createdAt: existing?.createdAt ?? nowIso,
+    lastSeenAt: nowIso,
+    orders: mergedOrders,
+    transactions: mergedTx,
+    orderStatusOverrides: overrides,
+  };
+  saveAdminStore();
+
+  res.json({
+    status: 'success',
+    data: {
+      orderStatusOverrides: overrides,
+    },
+  });
+});
+
+app.get('/api/accounts/:accountId/order-statuses', (req, res) => {
+  const accountId = sanitizeAccountId(req.params.accountId);
+  const acc = adminStore.accounts[accountId];
+  res.json({
+    status: 'success',
+    data: acc ? acc.orderStatusOverrides : {},
+  });
+});
+
+// Public customer support messaging (used after Live Chat routes user to an agent)
+app.get('/api/support/messages', (req, res) => {
+  const accountId = sanitizeAccountId(req.query.accountId);
+  if (!accountId) {
+    res.json({ status: 'success', data: [] });
+    return;
+  }
+  const msgs = adminStore.messages[accountId] ?? [];
+  res.json({ status: 'success', data: msgs });
+});
+
+app.post('/api/support/messages', (req, res) => {
+  const accountId = sanitizeAccountId(req.body?.accountId);
+  const text = String(req.body?.text ?? '').trim().slice(0, 2000);
+  if (!accountId || !text) {
+    res.status(400).json({ status: 'error', message: 'Account and message text are required.' });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  const existingAcc = adminStore.accounts[accountId];
+  const senderName = String(req.body?.name ?? existingAcc?.name ?? 'Customer').trim().slice(0, 100) || 'Customer';
+  const senderEmail = String(req.body?.email ?? existingAcc?.email ?? '').trim().slice(0, 160);
+  const senderPhone = String(req.body?.phone ?? existingAcc?.phone ?? '').trim().slice(0, 24);
+
+  adminStore.accounts[accountId] = {
+    accountId,
+    name: senderName,
+    email: senderEmail,
+    phone: senderPhone,
+    createdAt: existingAcc?.createdAt ?? nowIso,
+    lastSeenAt: nowIso,
+    orders: existingAcc?.orders ?? [],
+    transactions: existingAcc?.transactions ?? [],
+    orderStatusOverrides: existingAcc?.orderStatusOverrides ?? {},
+  };
+
+  if (!adminStore.messages[accountId]) {
+    adminStore.messages[accountId] = [];
+  }
+  const message: StoredSupportMessage = {
+    id: `msg_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    from: 'user',
+    text,
+    createdAt: nowIso,
+    readByAdmin: false,
+  };
+  adminStore.messages[accountId].push(message);
+  if (adminStore.messages[accountId].length > 200) {
+    adminStore.messages[accountId] = adminStore.messages[accountId].slice(-200);
+  }
+  saveAdminStore();
+
+  res.status(201).json({ status: 'success', data: message });
+});
+
+// Admin auth status
+app.get('/api/admin/auth-status', (req, res) => {
+  const envCreds = getEnvAdminCreds();
+  const session = extractAdminSession(req);
+  const source: 'env' | 'setup' | 'unconfigured' = envCreds
+    ? 'env'
+    : adminStore.adminCredential
+    ? 'setup'
+    : 'unconfigured';
+
+  res.json({
+    status: 'success',
+    data: {
+      configured: source !== 'unconfigured',
+      source,
+      requiresSetup: source === 'unconfigured',
+      authenticated: Boolean(session),
+      username: session?.username ?? null,
+    },
+  });
+});
+
+// One-time first-run admin setup (only allowed when ADMIN_PASSWORD env is unset and no hash claimed yet)
+app.post('/api/admin/setup', (req, res) => {
+  if (getEnvAdminCreds()) {
+    res.status(409).json({
+      status: 'error',
+      message: 'Admin credentials are already managed by server environment variables.',
+    });
+    return;
+  }
+  if (adminStore.adminCredential) {
+    res.status(409).json({
+      status: 'error',
+      message: 'Admin account has already been set up. Please sign in.',
+    });
+    return;
+  }
+
+  const username = String(req.body?.username ?? '').trim();
+  const password = String(req.body?.password ?? '');
+  if (!username || username.length < 2 || username.length > 64) {
+    res.status(400).json({ status: 'error', message: 'Enter a username (2–64 characters).' });
+    return;
+  }
+  if (!password || password.length < 4 || password.length > 128) {
+    res.status(400).json({ status: 'error', message: 'Enter a password (at least 4 characters).' });
+    return;
+  }
+
+  const salt = crypto.randomBytes(16).toString('hex');
+  const passwordHash = hashPassword(password, salt);
+  adminStore.adminCredential = {
+    username,
+    salt,
+    passwordHash,
+    createdAt: new Date().toISOString(),
+  };
+  saveAdminStore();
+
+  const token = crypto.randomBytes(32).toString('hex');
+  adminSessions.set(token, { username, expiresAt: Date.now() + ADMIN_SESSION_TTL_MS });
+
+  res.status(201).json({
+    status: 'success',
+    data: { token, username },
+  });
+});
+
+// Admin login
+app.post('/api/admin/login', (req, res) => {
+  const ip = String(req.ip || req.socket.remoteAddress || 'unknown');
+  if (!checkLoginRateLimit(ip)) {
+    res.status(429).json({
+      status: 'error',
+      message: 'Too many login attempts. Please wait a minute and try again.',
+    });
+    return;
+  }
+
+  const username = String(req.body?.username ?? '').trim();
+  const password = String(req.body?.password ?? '');
+  if (!username || !password) {
+    res.status(400).json({ status: 'error', message: 'Enter both username and password.' });
+    return;
+  }
+
+  const envCreds = getEnvAdminCreds();
+  let valid = false;
+  let activeUsername = '';
+
+  if (envCreds) {
+    const userOk = timingSafeEqualStr(username, envCreds.username);
+    const passOk = timingSafeEqualStr(password, envCreds.password);
+    valid = userOk && passOk;
+    activeUsername = envCreds.username;
+  } else if (adminStore.adminCredential) {
+    const cred = adminStore.adminCredential;
+    const candidateHash = hashPassword(password, cred.salt);
+    const userOk = timingSafeEqualStr(username, cred.username);
+    const passOk = timingSafeEqualStr(candidateHash, cred.passwordHash);
+    valid = userOk && passOk;
+    activeUsername = cred.username;
+  } else {
+    res.status(409).json({
+      status: 'error',
+      code: 'ADMIN_SETUP_REQUIRED',
+      message: 'No admin account has been configured yet. Complete first-run setup first.',
+    });
+    return;
+  }
+
+  if (!valid) {
+    res.status(401).json({
+      status: 'error',
+      message: 'Invalid admin username or password.',
+    });
+    return;
+  }
+
+  const token = crypto.randomBytes(32).toString('hex');
+  adminSessions.set(token, { username: activeUsername, expiresAt: Date.now() + ADMIN_SESSION_TTL_MS });
+
+  res.json({
+    status: 'success',
+    data: { token, username: activeUsername },
+  });
+});
+
+app.post('/api/admin/logout', (req, res) => {
+  const header = String(req.headers.authorization ?? '').trim();
+  if (header.toLowerCase().startsWith('bearer ')) {
+    adminSessions.delete(header.slice(7).trim());
+  }
+  res.json({ status: 'success' });
+});
+
+// Admin: list every account with totals
+app.get('/api/admin/accounts', requireAdmin, (_req, res) => {
+  const accounts = Object.values(adminStore.accounts)
+    .map((acc) => {
+      const msgs = adminStore.messages[acc.accountId] ?? [];
+      const stats = computeAccountStats(acc, msgs);
+      return {
+        accountId: acc.accountId,
+        name: acc.name,
+        email: acc.email,
+        phone: acc.phone,
+        createdAt: acc.createdAt,
+        lastSeenAt: acc.lastSeenAt,
+        totalDeposited: stats.totalDeposited,
+        totalGbSold: stats.totalGbSold,
+        totalSpent: stats.totalSpent,
+        ordersCount: stats.ordersCount,
+        messagesCount: stats.messagesCount,
+        unreadMessagesCount: stats.unreadMessagesCount,
+      };
+    })
+    .sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt));
+
+  res.json({ status: 'success', data: accounts });
+});
+
+// Admin: deep detail page for a single account
+app.get('/api/admin/accounts/:accountId', requireAdmin, (req, res) => {
+  const accountId = sanitizeAccountId(req.params.accountId);
+  const acc = adminStore.accounts[accountId];
+  if (!acc) {
+    res.status(404).json({ status: 'error', message: 'Account not found.' });
+    return;
+  }
+  const msgs = adminStore.messages[accountId] ?? [];
+  const stats = computeAccountStats(acc, msgs);
+
+  res.json({
+    status: 'success',
+    data: {
+      accountId: acc.accountId,
+      name: acc.name,
+      email: acc.email,
+      phone: acc.phone,
+      createdAt: acc.createdAt,
+      lastSeenAt: acc.lastSeenAt,
+      totalDeposited: stats.totalDeposited,
+      totalGbSold: stats.totalGbSold,
+      totalSpent: stats.totalSpent,
+      ordersCount: stats.ordersCount,
+      unreadMessagesCount: stats.unreadMessagesCount,
+      orders: stats.ordersWithOverrides,
+      transactions: acc.transactions,
+      messages: msgs,
+    },
+  });
+});
+
+// Admin: manually override an order's status
+app.patch('/api/admin/accounts/:accountId/orders/:orderId/status', requireAdmin, (req, res) => {
+  const accountId = sanitizeAccountId(req.params.accountId);
+  const orderId = String(req.params.orderId ?? '').trim();
+  const nextStatus = String(req.body?.status ?? '').trim();
+  const acc = adminStore.accounts[accountId];
+  if (!acc) {
+    res.status(404).json({ status: 'error', message: 'Account not found.' });
+    return;
+  }
+  if (!ALLOWED_ORDER_STATUSES.includes(nextStatus as (typeof ALLOWED_ORDER_STATUSES)[number])) {
+    res.status(400).json({ status: 'error', message: 'Invalid order status.' });
+    return;
+  }
+  const targetOrder = acc.orders.find((o) => o.id === orderId);
+  if (!targetOrder) {
+    res.status(404).json({ status: 'error', message: 'Order not found for this account.' });
+    return;
+  }
+
+  acc.orderStatusOverrides[orderId] = nextStatus;
+  targetOrder.status = nextStatus;
+  targetOrder.updatedAt = new Date().toISOString();
+  saveAdminStore();
+
+  res.json({
+    status: 'success',
+    data: { orderId, status: nextStatus, updatedAt: targetOrder.updatedAt },
+  });
+});
+
+// Admin: pricing overview for all data packages and checkers
+app.get('/api/admin/pricing', requireAdmin, async (_req, res) => {
+  const wholesaleMap = await getWholesalePricesMap();
+  const markupPercent = getRetailMarkupPercent();
+  const mergedOverrides = getRetailPriceOverrides();
+
+  const bundles: {
+    key: string;
+    network: 'MTN' | 'ATigo' | 'Telecel';
+    gb: number;
+    wholesalePrice: number;
+    effectivePrice: number;
+    customOverride: number | null;
+  }[] = [];
+
+  for (const [key, wholesalePrice] of wholesaleMap.entries()) {
+    const [prefix, capStr] = key.split(':');
+    const gb = Number(capStr);
+    if (!Number.isFinite(gb) || gb <= 0) continue;
+    const network: 'MTN' | 'ATigo' | 'Telecel' | null =
+      prefix === 'MTN'
+        ? 'MTN'
+        : prefix === 'ATIGO'
+        ? 'ATigo'
+        : prefix === 'TELECEL'
+        ? 'Telecel'
+        : null;
+    if (!network || isHiddenBundle(network, gb)) continue;
+    const custom = adminStore.retailPriceOverrides[key];
+    bundles.push({
+      key,
+      network,
+      gb,
+      wholesalePrice,
+      effectivePrice: computeRetailFromWholesale(key, wholesalePrice, markupPercent, mergedOverrides),
+      customOverride: typeof custom === 'number' ? custom : null,
+    });
+  }
+  bundles.sort((a, b) => a.network.localeCompare(b.network) || a.gb - b.gb);
+
+  const checkers: {
+    name: string;
+    description: string;
+    basePrice: number;
+    effectivePrice: number;
+    customOverride: number | null;
+    inStock: boolean;
+    stockCount: number;
+  }[] = [];
+
+  if (getApiKey()) {
+    try {
+      const chkRes = await callDatamart(`${DATAMART_CHECKERS_URL}/products`, 'GET');
+      if (chkRes.status >= 200 && chkRes.status < 300 && Array.isArray(chkRes.data?.data)) {
+        for (const raw of chkRes.data.data as Record<string, unknown>[]) {
+          const name = String(raw.name ?? '').trim().toUpperCase();
+          if (!name) continue;
+          const basePrice = Number(raw.price ?? 0);
+          const custom = adminStore.checkerPriceOverrides[name];
+          checkers.push({
+            name,
+            description: String(raw.description ?? `${name} result checker`),
+            basePrice: Number.isFinite(basePrice) ? basePrice : 0,
+            effectivePrice: typeof custom === 'number' ? custom : (Number.isFinite(basePrice) ? basePrice : 0),
+            customOverride: typeof custom === 'number' ? custom : null,
+            inStock: raw.inStock === true,
+            stockCount: Number.isFinite(Number(raw.stockCount)) ? Number(raw.stockCount) : 0,
+          });
+        }
+      }
+    } catch {
+      // Keep fallback empty/existing checkers list if upstream fails momentarily
+    }
+  }
+  if (checkers.length === 0) {
+    for (const defaultName of ['WAEC', 'BECE']) {
+      const custom = adminStore.checkerPriceOverrides[defaultName];
+      checkers.push({
+        name: defaultName,
+        description: `${defaultName} result checker`,
+        basePrice: 15.7,
+        effectivePrice: typeof custom === 'number' ? custom : 15.7,
+        customOverride: typeof custom === 'number' ? custom : null,
+        inStock: false,
+        stockCount: 0,
+      });
+    }
+  }
+
+  res.json({
+    status: 'success',
+    data: { markupPercent, bundles, checkers },
+  });
+});
+
+app.put('/api/admin/pricing/bundle', requireAdmin, (req, res) => {
+  const key = String(req.body?.key ?? '').trim().toUpperCase();
+  if (!/^(MTN|ATIGO|TELECEL):\d+$/.test(key)) {
+    res.status(400).json({ status: 'error', message: 'Invalid bundle key.' });
+    return;
+  }
+
+  if (req.body?.price === null || req.body?.price === '') {
+    delete adminStore.retailPriceOverrides[key];
+    saveAdminStore();
+    res.json({ status: 'success', data: { key, customOverride: null } });
+    return;
+  }
+
+  const price = Number(req.body?.price);
+  if (!Number.isFinite(price) || price <= 0 || price > 100000) {
+    res.status(400).json({ status: 'error', message: 'Enter a valid price in GHS.' });
+    return;
+  }
+  adminStore.retailPriceOverrides[key] = Number(price.toFixed(2));
+  saveAdminStore();
+  res.json({ status: 'success', data: { key, customOverride: adminStore.retailPriceOverrides[key] } });
+});
+
+app.put('/api/admin/pricing/checker', requireAdmin, (req, res) => {
+  const name = String(req.body?.name ?? '').trim().toUpperCase();
+  if (!/^[A-Z0-9_-]{2,24}$/.test(name)) {
+    res.status(400).json({ status: 'error', message: 'Invalid checker name.' });
+    return;
+  }
+
+  if (req.body?.price === null || req.body?.price === '') {
+    delete adminStore.checkerPriceOverrides[name];
+    saveAdminStore();
+    res.json({ status: 'success', data: { name, customOverride: null } });
+    return;
+  }
+
+  const price = Number(req.body?.price);
+  if (!Number.isFinite(price) || price <= 0 || price > 10000) {
+    res.status(400).json({ status: 'error', message: 'Enter a valid checker price in GHS.' });
+    return;
+  }
+  adminStore.checkerPriceOverrides[name] = Number(price.toFixed(2));
+  saveAdminStore();
+  res.json({ status: 'success', data: { name, customOverride: adminStore.checkerPriceOverrides[name] } });
+});
+
+// Admin: DataMart delivery tracker proxy
+app.get('/api/admin/delivery-tracker', requireAdmin, async (_req, res) => {
+  let result = await callDatamart('/delivery-tracker', 'GET');
+  if (result.status === 404) {
+    result = await callDatamart('https://api.datamartgh.shop/api/delivery-tracker', 'GET');
+  }
+  res.status(result.status).json(result.data);
+});
+
+// Admin: all customer message conversations
+app.get('/api/admin/messages', requireAdmin, (_req, res) => {
+  const threads = Object.entries(adminStore.messages)
+    .filter(([, msgs]) => msgs.length > 0)
+    .map(([accountId, msgs]) => {
+      const acc = adminStore.accounts[accountId];
+      const lastMsg = msgs[msgs.length - 1];
+      const unreadCount = msgs.filter((m) => m.from === 'user' && !m.readByAdmin).length;
+      return {
+        accountId,
+        name: acc?.name ?? 'Customer',
+        email: acc?.email ?? '',
+        phone: acc?.phone ?? '',
+        unreadCount,
+        totalCount: msgs.length,
+        lastMessage: lastMsg,
+        messages: msgs,
+      };
+    })
+    .sort(
+      (a, b) =>
+        Date.parse(b.lastMessage?.createdAt ?? '0') - Date.parse(a.lastMessage?.createdAt ?? '0')
+    );
+
+  res.json({ status: 'success', data: threads });
+});
+
+app.post('/api/admin/messages/:accountId/reply', requireAdmin, (req, res) => {
+  const accountId = sanitizeAccountId(req.params.accountId);
+  const text = String(req.body?.text ?? '').trim().slice(0, 2000);
+  if (!accountId || !text) {
+    res.status(400).json({ status: 'error', message: 'Reply text is required.' });
+    return;
+  }
+
+  if (!adminStore.messages[accountId]) {
+    adminStore.messages[accountId] = [];
+  }
+  // Mark previous user messages read when admin replies
+  for (const m of adminStore.messages[accountId]) {
+    if (m.from === 'user') m.readByAdmin = true;
+  }
+  const reply: StoredSupportMessage = {
+    id: `adm_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    from: 'admin',
+    text,
+    createdAt: new Date().toISOString(),
+    readByAdmin: true,
+  };
+  adminStore.messages[accountId].push(reply);
+  saveAdminStore();
+
+  res.status(201).json({ status: 'success', data: reply });
+});
+
+app.post('/api/admin/messages/:accountId/read', requireAdmin, (req, res) => {
+  const accountId = sanitizeAccountId(req.params.accountId);
+  const msgs = adminStore.messages[accountId] ?? [];
+  for (const m of msgs) {
+    if (m.from === 'user') m.readByAdmin = true;
+  }
+  saveAdminStore();
+  res.json({ status: 'success' });
 });
 
 async function startServer() {

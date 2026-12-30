@@ -708,26 +708,49 @@ export function DepositView({
 
             <div className="grid grid-cols-3 gap-2.5">
               {networkAvailabilityCards.map((net) => {
+                const isOperational = net.status === 'operational';
+                const isOutOfStock = net.status === 'out_of_stock';
                 const isMaintenance = net.status === 'maintenance';
+                const isDegraded = net.status === 'degraded';
+                const cardClass = isOperational
+                  ? 'bg-[#111c30] border-emerald-500/20'
+                  : isOutOfStock
+                  ? 'bg-rose-500/[0.06] border-rose-500/25'
+                  : isMaintenance
+                  ? 'bg-amber-500/[0.06] border-amber-500/25'
+                  : isDegraded
+                  ? 'bg-sky-500/[0.06] border-sky-400/25'
+                  : 'bg-[#111c30] border-white/[0.1]';
+                const textClass = isOperational
+                  ? 'text-[#34d399]'
+                  : isOutOfStock
+                  ? 'text-rose-300'
+                  : isMaintenance
+                  ? 'text-amber-300'
+                  : isDegraded
+                  ? 'text-sky-300'
+                  : 'text-slate-400';
+                const label = isOperational
+                  ? 'In stock'
+                  : isOutOfStock
+                  ? 'Out of stock'
+                  : isMaintenance
+                  ? 'Maintenance'
+                  : isDegraded
+                  ? 'Unavailable'
+                  : 'Checking...';
+
                 return (
                   <div
                     key={net.key}
-                    className={`rounded-2xl border p-3 flex flex-col items-center text-center gap-1.5 ${
-                      isMaintenance
-                        ? 'bg-amber-500/[0.06] border-amber-500/25'
-                        : 'bg-[#111c30] border-emerald-500/20'
-                    }`}
+                    className={`rounded-2xl border p-3 flex flex-col items-center text-center gap-1.5 ${cardClass}`}
                   >
                     {net.logo}
                     <span className="text-[12.5px] font-extrabold text-white leading-tight">
                       {net.name}
                     </span>
-                    <span
-                      className={`text-[11px] font-bold leading-tight ${
-                        isMaintenance ? 'text-amber-300' : 'text-[#34d399]'
-                      }`}
-                    >
-                      {isMaintenance ? 'Maintenance' : 'In stock'}
+                    <span className={`text-[11px] font-bold leading-tight ${textClass}`}>
+                      {label}
                     </span>
                   </div>
                 );

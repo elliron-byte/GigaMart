@@ -66,7 +66,26 @@ export function AtigoBundlesView({
     null
   );
   const isMaintenance = serviceStatus?.status === 'maintenance';
+  const isOutOfStockNet = serviceStatus?.status === 'out_of_stock';
   const isDegraded = serviceStatus?.status === 'degraded';
+  const isUnknown = !serviceStatus || serviceStatus.status === 'unknown';
+  const isNetworkBlocked =
+    isMaintenance || isOutOfStockNet || isDegraded || isUnknown || !serviceStatus?.purchasable;
+
+  const getBundleAvailability = (
+    plan: BundlePlan
+  ): 'available' | 'maintenance' | 'out_of_stock' | 'unavailable' | 'checking' => {
+    if (isMaintenance) return 'maintenance';
+    if (isOutOfStockNet) return 'out_of_stock';
+    if (isDegraded) return 'unavailable';
+    if (isUnknown) return 'checking';
+    if (!serviceStatus?.purchasable) return 'out_of_stock';
+    const bundlesMap = serviceStatus.bundles;
+    if (bundlesMap && Object.keys(bundlesMap).length > 0) {
+      return bundlesMap[String(plan.gb)] === true ? 'available' : 'out_of_stock';
+    }
+    return plan.inStock === true ? 'available' : 'out_of_stock';
+  };
 
   const atigoPrefixes = NETWORK_META.ATigo.prefixes;
 
@@ -99,16 +118,27 @@ export function AtigoBundlesView({
   };
 
   const openBuySheet = (plan: BundlePlan) => {
-    if (isMaintenance) return;
+    if (getBundleAvailability(plan) !== 'available') return;
     setExpandedPlanId((prev) => (prev === plan.id ? null : plan.id));
   };
 
   useEffect(() => {
-    if (isMaintenance) {
+    if (isNetworkBlocked) {
       setExpandedPlanId(null);
       setPaymentTarget(null);
+      return;
     }
-  }, [isMaintenance]);
+    if (expandedPlanId) {
+      const target = atigoPlans.find((p) => p.id === expandedPlanId);
+      if (!target || getBundleAvailability(target) !== 'available') {
+        setExpandedPlanId(null);
+      }
+    }
+    if (paymentTarget && getBundleAvailability(paymentTarget.plan) !== 'available') {
+      setPaymentTarget(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isNetworkBlocked, serviceStatus, atigoPlans, expandedPlanId, paymentTarget]);
 
   return (
     <div className="space-y-3.5 sm:space-y-4">
@@ -164,16 +194,24 @@ export function AtigoBundlesView({
                 className={`w-2 h-2 rounded-full ${
                   isMaintenance
                     ? 'bg-amber-300'
+                    : isOutOfStockNet
+                    ? 'bg-rose-400'
                     : isDegraded
                     ? 'bg-sky-300'
+                    : isUnknown
+                    ? 'bg-slate-300'
                     : 'bg-[#22c55e]'
                 }`}
                 aria-hidden="true"
               />
               {isMaintenance
                 ? 'Under Maintenance'
+                : isOutOfStockNet
+                ? 'Out of Stock'
                 : isDegraded
-                ? 'Status Check Delayed'
+                ? 'Availability Unavailable'
+                : isUnknown
+                ? 'Checking Stock...'
                 : 'In Stock'}
             </span>
           </div>
@@ -223,35 +261,59 @@ export function AtigoBundlesView({
       {/* 4. White AT iShare Bundle Cards Grid with Inline Dropdown */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 grid-flow-dense gap-3 sm:gap-4 pt-1">
         {atigoPlans.map((plan) => {
-          const isExpanded = !isMaintenance && expandedPlanId === plan.id;
+          const avail = getBundleAvailability(plan);
+          const isUnavailable = avail !== 'available';
+          const isExpanded = !isUnavailable && expandedPlanId === plan.id;
+          const badgeLabel =
+            avail === 'out_of_stock'
+              ? 'Out of Stock'
+              : avail === 'checking'
+              ? 'Checking...'
+              : 'Unavailable';
+          const borderTint =
+            avail === 'out_of_stock'
+              ? 'border-rose-500/35'
+              : avail === 'maintenance'
+              ? 'border-amber-500/30'
+              : avail === 'checking'
+              ? 'border-white/10'
+              : 'border-sky-500/30';
+          const textTint =
+            avail === 'out_of_stock'
+              ? 'text-rose-300'
+              : avail === 'maintenance'
+              ? 'text-amber-300'
+              : avail === 'checking'
+              ? 'text-slate-300'
+              : 'text-sky-300';
           return (
             <Fragment key={plan.id}>
               <button
                 type="button"
-                disabled={isMaintenance}
+                disabled={isUnavailable}
                 onClick={() => openBuySheet(plan)}
                 aria-expanded={isExpanded}
                 className={`group rounded-[16px] px-4 py-5 sm:px-5 sm:py-6 shadow-lg shadow-black/20 flex flex-col items-center justify-center text-center transition-all duration-150 ${
-                  isMaintenance
-                    ? 'bg-[#1c2330] border border-amber-500/30 opacity-70 cursor-not-allowed'
+                  isUnavailable
+                    ? `bg-[#1c2330] border ${borderTint} opacity-75 cursor-not-allowed`
                     : isExpanded
                     ? 'bg-white ring-2 ring-[#e60012] cursor-pointer'
                     : 'bg-white hover:bg-[#f8fafc] hover:-translate-y-0.5 active:translate-y-0 cursor-pointer'
                 }`}
               >
-                <div className={`mb-2.5 sm:mb-3 ${isMaintenance ? 'opacity-60' : ''}`}>
+                <div className={`mb-2.5 sm:mb-3 ${isUnavailable ? 'opacity-60' : ''}`}>
                   <AirtelTigoWordmark size="md" />
                 </div>
                 <p
                   className={`text-[28px] sm:text-[32px] font-extrabold tracking-tight leading-none ${
-                    isMaintenance ? 'text-slate-200' : 'text-[#10254a]'
+                    isUnavailable ? 'text-slate-200' : 'text-[#10254a]'
                   }`}
                 >
                   {plan.gb} GB
                 </p>
-                {isMaintenance ? (
-                  <span className="mt-2.5 text-[11px] font-extrabold text-amber-300 uppercase tracking-wide">
-                    Unavailable
+                {isUnavailable ? (
+                  <span className={`mt-2.5 text-[11px] font-extrabold ${textTint} uppercase tracking-wide`}>
+                    {badgeLabel}
                   </span>
                 ) : (
                   <div className="mt-2.5 flex items-baseline justify-center gap-2 tabular-nums">

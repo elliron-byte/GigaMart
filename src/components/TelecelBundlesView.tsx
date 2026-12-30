@@ -70,7 +70,26 @@ export function TelecelBundlesView({
   );
   const [trackerData, setTrackerData] = useState<DeliveryTrackerData | null>(null);
   const isMaintenance = serviceStatus?.status === 'maintenance';
+  const isOutOfStockNet = serviceStatus?.status === 'out_of_stock';
   const isDegraded = serviceStatus?.status === 'degraded';
+  const isUnknown = !serviceStatus || serviceStatus.status === 'unknown';
+  const isNetworkBlocked =
+    isMaintenance || isOutOfStockNet || isDegraded || isUnknown || !serviceStatus?.purchasable;
+
+  const getBundleAvailability = (
+    plan: BundlePlan
+  ): 'available' | 'maintenance' | 'out_of_stock' | 'unavailable' | 'checking' => {
+    if (isMaintenance) return 'maintenance';
+    if (isOutOfStockNet) return 'out_of_stock';
+    if (isDegraded) return 'unavailable';
+    if (isUnknown) return 'checking';
+    if (!serviceStatus?.purchasable) return 'out_of_stock';
+    const bundlesMap = serviceStatus.bundles;
+    if (bundlesMap && Object.keys(bundlesMap).length > 0) {
+      return bundlesMap[String(plan.gb)] === true ? 'available' : 'out_of_stock';
+    }
+    return plan.inStock === true ? 'available' : 'out_of_stock';
+  };
 
   const telecelPrefixes = NETWORK_META.Telecel.prefixes;
 
@@ -97,6 +116,7 @@ export function TelecelBundlesView({
         validity: base?.validity && base.validity !== 'No Expiry' ? base.validity : '60 Days',
         subtitle: base?.subtitle || 'Telecel Bundle',
         tag: fb?.tag,
+        inStock: live ? live.inStock === true : false,
       };
     });
   }, [plans]);
@@ -133,16 +153,27 @@ export function TelecelBundlesView({
   };
 
   const openBuySheet = (plan: BundlePlan) => {
-    if (isMaintenance) return;
+    if (getBundleAvailability(plan) !== 'available') return;
     setExpandedPlanId((prev) => (prev === plan.id ? null : plan.id));
   };
 
   useEffect(() => {
-    if (isMaintenance) {
+    if (isNetworkBlocked) {
       setExpandedPlanId(null);
       setPaymentTarget(null);
+      return;
     }
-  }, [isMaintenance]);
+    if (expandedPlanId) {
+      const target = telecelPlans.find((p) => p.id === expandedPlanId);
+      if (!target || getBundleAvailability(target) !== 'available') {
+        setExpandedPlanId(null);
+      }
+    }
+    if (paymentTarget && getBundleAvailability(paymentTarget.plan) !== 'available') {
+      setPaymentTarget(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isNetworkBlocked, serviceStatus, telecelPlans, expandedPlanId, paymentTarget]);
 
   return (
     <div className="space-y-3.5 sm:space-y-4">
@@ -196,16 +227,24 @@ export function TelecelBundlesView({
                 className={`w-2 h-2 rounded-full ${
                   isMaintenance
                     ? 'bg-amber-300'
+                    : isOutOfStockNet
+                    ? 'bg-rose-400'
                     : isDegraded
                     ? 'bg-sky-300'
+                    : isUnknown
+                    ? 'bg-slate-300'
                     : 'bg-[#22c55e]'
                 }`}
                 aria-hidden="true"
               />
               {isMaintenance
                 ? 'Under Maintenance'
+                : isOutOfStockNet
+                ? 'Out of Stock'
                 : isDegraded
-                ? 'Status Check Delayed'
+                ? 'Availability Unavailable'
+                : isUnknown
+                ? 'Checking Stock...'
                 : 'In Stock'}
             </span>
           </div>
@@ -365,17 +404,41 @@ export function TelecelBundlesView({
       {/* 4. Bright Red Telecel Bundle Cards Grid with Inline Dropdown */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 grid-flow-dense gap-3 sm:gap-4 pt-1">
         {telecelPlans.map((plan) => {
-          const isExpanded = !isMaintenance && expandedPlanId === plan.id;
+          const avail = getBundleAvailability(plan);
+          const isUnavailable = avail !== 'available';
+          const isExpanded = !isUnavailable && expandedPlanId === plan.id;
+          const badgeLabel =
+            avail === 'out_of_stock'
+              ? 'Out of Stock'
+              : avail === 'checking'
+              ? 'Checking...'
+              : 'Unavailable';
+          const borderTint =
+            avail === 'out_of_stock'
+              ? 'border-rose-500/35'
+              : avail === 'maintenance'
+              ? 'border-amber-500/30'
+              : avail === 'checking'
+              ? 'border-white/10'
+              : 'border-sky-500/30';
+          const textTint =
+            avail === 'out_of_stock'
+              ? 'text-rose-300'
+              : avail === 'maintenance'
+              ? 'text-amber-300'
+              : avail === 'checking'
+              ? 'text-slate-300'
+              : 'text-sky-300';
           return (
             <Fragment key={plan.id}>
               <button
                 type="button"
-                disabled={isMaintenance}
+                disabled={isUnavailable}
                 onClick={() => openBuySheet(plan)}
                 aria-expanded={isExpanded}
                 className={`group text-left rounded-[16px] text-white overflow-hidden shadow-lg shadow-black/25 flex flex-col transition-all duration-150 ${
-                  isMaintenance
-                    ? 'bg-[#1c2330] border border-amber-500/30 opacity-70 cursor-not-allowed'
+                  isUnavailable
+                    ? `bg-[#1c2330] border ${borderTint} opacity-75 cursor-not-allowed`
                     : isExpanded
                     ? 'dm-keep-dark bg-[#e60000] ring-2 ring-white/80 cursor-pointer'
                     : 'dm-keep-dark bg-[#e60000] hover:bg-[#d10000] hover:-translate-y-0.5 active:translate-y-0 cursor-pointer'
@@ -385,9 +448,9 @@ export function TelecelBundlesView({
                   <span className="text-[24px] sm:text-[28px] font-extrabold tracking-tight leading-none tabular-nums">
                     {plan.gb} GB
                   </span>
-                  {isMaintenance ? (
-                    <span className="text-[10px] font-extrabold text-amber-300 uppercase tracking-wide">
-                      Unavailable
+                  {isUnavailable ? (
+                    <span className={`text-[10px] font-extrabold ${textTint} uppercase tracking-wide`}>
+                      {badgeLabel}
                     </span>
                   ) : (
                     <TelecelGhanaBadge size="sm" />

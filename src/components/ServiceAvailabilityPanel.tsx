@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Activity, RefreshCw, Wrench, WifiOff, CheckCircle2, Clock } from 'lucide-react';
+import { Activity, RefreshCw, Wrench, WifiOff, CheckCircle2, Clock, PackageX } from 'lucide-react';
 import { NetworkServiceStatus, ServiceAvailabilitySnapshot, ServiceNetworkKey } from '../types';
 
 interface ServiceAvailabilityPanelProps {
@@ -35,6 +35,15 @@ function getStatusVisual(item: NetworkServiceStatus) {
         surfaceClass: 'bg-emerald-500/[0.06]',
         Icon: CheckCircle2,
       };
+    case 'out_of_stock':
+      return {
+        label: 'Out of Stock',
+        dotClass: 'bg-rose-400',
+        textClass: 'text-rose-300',
+        borderClass: 'border-rose-500/45',
+        surfaceClass: 'bg-rose-500/[0.08]',
+        Icon: PackageX,
+      };
     case 'maintenance':
       return {
         label: 'Temporarily Under Maintenance',
@@ -46,7 +55,7 @@ function getStatusVisual(item: NetworkServiceStatus) {
       };
     case 'degraded':
       return {
-        label: 'Connection Issue (Not Maintenance)',
+        label: 'Unable to Verify Availability',
         dotClass: 'bg-sky-400',
         textClass: 'text-sky-300',
         borderClass: 'border-sky-400/35',
@@ -93,9 +102,19 @@ export function ServiceAvailabilityPanel({
         };
       case 'all_maintenance':
         return { label: 'All networks under confirmed maintenance', className: 'text-amber-300' };
+      case 'partial_unavailable':
+        return {
+          label: 'Some networks are currently out of stock',
+          className: 'text-rose-300',
+        };
+      case 'all_unavailable':
+        return {
+          label: 'All networks are currently unavailable',
+          className: 'text-rose-300',
+        };
       case 'degraded':
         return {
-          label: 'Temporary API connection issue (not confirmed maintenance)',
+          label: 'Unable to verify live availability — ordering paused until confirmed',
           className: 'text-sky-300',
         };
     }
@@ -210,8 +229,12 @@ export function ServiceAvailabilityPanel({
                   )}
                   {item.packageCount !== null && (
                     <div className={item.latencyMs !== null ? 'text-right' : ''}>
-                      <span className="text-slate-400 block">Packages</span>
-                      <span className="font-semibold text-slate-200">{item.packageCount}</span>
+                      <span className="text-slate-400 block">In Stock</span>
+                      <span className="font-semibold text-slate-200">
+                        {typeof item.inStockCount === 'number'
+                          ? `${item.inStockCount}/${item.packageCount}`
+                          : item.packageCount}
+                      </span>
                     </div>
                   )}
                 </div>
@@ -221,10 +244,10 @@ export function ServiceAvailabilityPanel({
         </div>
 
         <p className="text-[11px] text-slate-400 mt-3.5 leading-relaxed">
-          Each network is checked independently every{' '}
-          {snapshot ? Math.round(snapshot.pollIntervalMs / 1000) : 60}s. Timeouts or temporary
-          connection errors are marked as connection issues—never as maintenance—so customers can
-          keep using operational services.
+          Each network and bundle is synced from DataMart every{' '}
+          {snapshot ? Math.round(snapshot.pollIntervalMs / 1000) : 60}s. If a network or bundle is
+          out of stock—or if live availability cannot be verified—ordering is paused automatically
+          until stock is confirmed again.
         </p>
       </div>
     </section>

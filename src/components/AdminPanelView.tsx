@@ -1,0 +1,1604 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  AlertCircle,
+  ArrowLeft,
+  Check,
+  ChevronRight,
+  Coins,
+  Database,
+  Loader2,
+  Lock,
+  LogOut,
+  Mail,
+  MessageSquare,
+  Package,
+  Phone,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Search,
+  Send,
+  ShieldCheck,
+  User,
+  Users,
+  Wallet,
+} from 'lucide-react';
+import { DeliveryTrackerData, formatNetworkCode } from '../lib/datamartApi';
+
+const ORDER_STATUS_OPTIONS = [
+  'Pending',
+  'Processing',
+  'Waiting',
+  'Delivered',
+  'Completed',
+  'Failed',
+  'Refunded',
+  'Cancelled',
+] as const;
+
+interface AdminAccountSummary {
+  accountId: string;
+  name: string;
+  email: string;
+  phone: string;
+  createdAt: string;
+  lastSeenAt: string;
+  totalDeposited: number;
+  totalGbSold: number;
+  totalSpent: number;
+  ordersCount: number;
+  messagesCount: number;
+  unreadMessagesCount: number;
+}
+
+interface AdminOrderRecord {
+  id: string;
+  network: string;
+  planLabel: string;
+  recipient: string;
+  gb: number;
+  amount: number;
+  status: string;
+  createdAt: string;
+  updatedAt?: string;
+  source?: string;
+  orderReference?: string;
+}
+
+interface AdminTxRecord {
+  id: string;
+  type: string;
+  method: string;
+  description: string;
+  amount: number;
+  balanceAfter: number;
+  createdAt: string;
+  reference: string;
+}
+
+interface AdminMessage {
+  id: string;
+  from: 'user' | 'admin';
+  text: string;
+  createdAt: string;
+  readByAdmin: boolean;
+}
+
+interface AdminAccountDetail extends AdminAccountSummary {
+  orders: AdminOrderRecord[];
+  transactions: AdminTxRecord[];
+  messages: AdminMessage[];
+}
+
+interface AdminMessageThread {
+  accountId: string;
+  name: string;
+  email: string;
+  phone: string;
+  unreadCount: number;
+  totalCount: number;
+  lastMessage: AdminMessage;
+  messages: AdminMessage[];
+}
+
+interface AdminBundlePriceRow {
+  key: string;
+  network: 'MTN' | 'ATigo' | 'Telecel';
+  gb: number;
+  wholesalePrice: number;
+  effectivePrice: number;
+  customOverride: number | null;
+}
+
+interface AdminCheckerPriceRow {
+  name: string;
+  description: string;
+  basePrice: number;
+  effectivePrice: number;
+  customOverride: number | null;
+  inStock: boolean;
+  stockCount: number;
+}
+
+interface AdminPanelViewProps {
+  onBack: () => void;
+  onPricingChanged: () => void;
+  onOrderStatusChanged?: () => void;
+}
+
+type AdminTab = 'accounts' | 'messages' | 'pricing' | 'tracker';
+
+function formatDateTime(iso: string) {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso || '—';
+  return dt.toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function formatWholesale(val: number) {
+  if (!Number.isFinite(val) || val > 100000) return 'Anomaly';
+  return `₵${val.toFixed(2)}`;
+}
+
+export function AdminPanelView({
+  onBack,
+  onPricingChanged,
+  onOrderStatusChanged,
+}: AdminPanelViewProps) {
+  // Token kept strictly in React memory (never persisted in browser storage)
+  const [token, setToken] = useState<string | null>(null);
+  const [adminUser, setAdminUser] = useState<string>('');
+  const [authLoading, setAuthLoading] = useState(true);
+  const [requiresSetup, setRequiresSetup] = useState(false);
+  const [authSource, setAuthSource] = useState<'env' | 'setup' | 'unconfigured'>('unconfigured');
+
+  // Login / First-run setup form
+  const [usernameInput, setUsernameInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
+  const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState('');
+
+  // Active tab & selection
+  const [activeTab, setActiveTab] = useState<AdminTab>('accounts');
+  const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+
+  // Data states
+  const [accounts, setAccounts] = useState<AdminAccountSummary[]>([]);
+  const [accountDetail, setAccountDetail] = useState<AdminAccountDetail | null>(null);
+  const [accountSearch, setAccountSearch] = useState('');
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [statusSavingId, setStatusSavingId] = useState<string | null>(null);
+
+  const [threads, setThreads] = useState<AdminMessageThread[]>([]);
+  const [replyText, setReplyText] = useState('');
+  const [replySending, setReplySending] = useState(false);
+  const [detailReplyText, setDetailReplyText] = useState('');
+  const [detailReplySending, setDetailReplySending] = useState(false);
+
+  const [bundles, setBundles] = useState<AdminBundlePriceRow[]>([]);
+  const [checkers, setCheckers] = useState<AdminCheckerPriceRow[]>([]);
+  const [pricingFilter, setPricingFilter] = useState<'ALL' | 'MTN' | 'ATigo' | 'Telecel'>('ALL');
+  const [bundleDrafts, setBundleDrafts] = useState<Record<string, string>>({});
+  const [checkerDrafts, setCheckerDrafts] = useState<Record<string, string>>({});
+  const [savingPriceKey, setSavingPriceKey] = useState<string | null>(null);
+
+  const [trackerData, setTrackerData] = useState<DeliveryTrackerData | null>(null);
+  const [trackerError, setTrackerError] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
+  const [bannerNotice, setBannerNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  const flashNotice = (kind: 'ok' | 'err', text: string) => {
+    setBannerNotice({ kind, text });
+    window.setTimeout(() => {
+      setBannerNotice((prev) => (prev?.text === text ? null : prev));
+    }, 3500);
+  };
+
+  const adminFetch = async (url: string, options: RequestInit = {}) => {
+    const headers: Record<string, string> = {
+      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(options.headers as Record<string, string> | undefined),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    };
+    const res = await fetch(url, { ...options, headers });
+    if (res.status === 401) {
+      setToken(null);
+      setAdminUser('');
+      setAuthError('Your admin session expired. Please sign in again.');
+    }
+    return res;
+  };
+
+  const checkAuthStatus = async () => {
+    setAuthLoading(true);
+    try {
+      const res = await fetch('/api/admin/auth-status');
+      const json = (await res.json()) as {
+        status: 'success' | 'error';
+        data?: {
+          requiresSetup: boolean;
+          source: 'env' | 'setup' | 'unconfigured';
+        };
+      };
+      if (json.status === 'success' && json.data) {
+        setRequiresSetup(json.data.requiresSetup);
+        setAuthSource(json.data.source);
+      }
+    } catch {
+      setAuthError('Could not reach admin server.');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void checkAuthStatus();
+  }, []);
+
+  const loadAccounts = async () => {
+    if (!token) return;
+    const res = await adminFetch('/api/admin/accounts');
+    if (!res.ok) return;
+    const json = (await res.json()) as { status: string; data?: AdminAccountSummary[] };
+    if (json.status === 'success' && Array.isArray(json.data)) {
+      setAccounts(json.data);
+    }
+  };
+
+  const loadAccountDetail = async (id: string) => {
+    if (!token || !id) return;
+    setDetailLoading(true);
+    try {
+      const res = await adminFetch(`/api/admin/accounts/${encodeURIComponent(id)}`);
+      if (!res.ok) return;
+      const json = (await res.json()) as { status: string; data?: AdminAccountDetail };
+      if (json.status === 'success' && json.data) {
+        setAccountDetail(json.data);
+      }
+    } finally {
+      setDetailLoading(false);
+    }
+  };
+
+  const loadMessages = async () => {
+    if (!token) return;
+    const res = await adminFetch('/api/admin/messages');
+    if (!res.ok) return;
+    const json = (await res.json()) as { status: string; data?: AdminMessageThread[] };
+    if (json.status === 'success' && Array.isArray(json.data)) {
+      setThreads(json.data);
+    }
+  };
+
+  const loadPricing = async () => {
+    if (!token) return;
+    const res = await adminFetch('/api/admin/pricing');
+    if (!res.ok) return;
+    const json = (await res.json()) as {
+      status: string;
+      data?: { bundles: AdminBundlePriceRow[]; checkers: AdminCheckerPriceRow[] };
+    };
+    if (json.status === 'success' && json.data) {
+      setBundles(json.data.bundles);
+      setCheckers(json.data.checkers);
+      const bDrafts: Record<string, string> = {};
+      for (const b of json.data.bundles) {
+        bDrafts[b.key] = String(b.effectivePrice);
+      }
+      setBundleDrafts(bDrafts);
+      const cDrafts: Record<string, string> = {};
+      for (const c of json.data.checkers) {
+        cDrafts[c.name] = String(c.effectivePrice);
+      }
+      setCheckerDrafts(cDrafts);
+    }
+  };
+
+  const loadTracker = async () => {
+    if (!token) return;
+    setTrackerError('');
+    try {
+      const res = await adminFetch('/api/admin/delivery-tracker');
+      const json = (await res.json()) as {
+        status: string;
+        message?: string;
+        data?: DeliveryTrackerData;
+      };
+      if (res.ok && json.status === 'success' && json.data) {
+        setTrackerData(json.data);
+      } else {
+        setTrackerError(json.message || 'Could not load DataMart delivery tracker right now.');
+      }
+    } catch {
+      setTrackerError('Network error while contacting delivery tracker.');
+    }
+  };
+
+  const refreshAll = async () => {
+    if (!token) return;
+    setRefreshing(true);
+    try {
+      await Promise.all([
+        loadAccounts(),
+        loadMessages(),
+        loadPricing(),
+        loadTracker(),
+        selectedAccountId ? loadAccountDetail(selectedAccountId) : Promise.resolve(),
+      ]);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!token) return;
+    void refreshAll();
+    const interval = window.setInterval(() => {
+      if (!document.hidden) {
+        void loadAccounts();
+        void loadMessages();
+        if (activeTab === 'tracker') void loadTracker();
+      }
+    }, 15_000);
+    return () => window.clearInterval(interval);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token, activeTab]);
+
+  useEffect(() => {
+    if (selectedAccountId && token) {
+      void loadAccountDetail(selectedAccountId);
+    } else {
+      setAccountDetail(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedAccountId, token]);
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError('');
+    if (requiresSetup && passwordInput !== confirmPasswordInput) {
+      setAuthError('Passwords do not match.');
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      const endpoint = requiresSetup ? '/api/admin/setup' : '/api/admin/login';
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: usernameInput.trim(),
+          password: passwordInput,
+        }),
+      });
+      const json = (await res.json()) as {
+        status: 'success' | 'error';
+        message?: string;
+        data?: { token: string; username: string };
+      };
+      if (!res.ok || json.status !== 'success' || !json.data) {
+        setAuthError(json.message || 'Authentication failed.');
+        return;
+      }
+      setToken(json.data.token);
+      setAdminUser(json.data.username);
+      setRequiresSetup(false);
+      setAuthSource(requiresSetup ? 'setup' : authSource);
+      setPasswordInput('');
+      setConfirmPasswordInput('');
+    } catch {
+      setAuthError('Could not connect to server.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    if (token) {
+      await fetch('/api/admin/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      }).catch(() => undefined);
+    }
+    setToken(null);
+    setAdminUser('');
+    setSelectedAccountId(null);
+    setSelectedThreadId(null);
+  };
+
+  const handleUpdateOrderStatus = async (
+    accountId: string,
+    orderId: string,
+    nextStatus: string
+  ) => {
+    setStatusSavingId(orderId);
+    try {
+      const res = await adminFetch(
+        `/api/admin/accounts/${encodeURIComponent(accountId)}/orders/${encodeURIComponent(orderId)}/status`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ status: nextStatus }),
+        }
+      );
+      if (res.ok) {
+        flashNotice('ok', `Order status updated to ${nextStatus}.`);
+        await Promise.all([loadAccountDetail(accountId), loadAccounts()]);
+        onOrderStatusChanged?.();
+      } else {
+        const json = (await res.json().catch(() => null)) as { message?: string } | null;
+        flashNotice('err', json?.message || 'Failed to update order status.');
+      }
+    } finally {
+      setStatusSavingId(null);
+    }
+  };
+
+  const handleSendReply = async (accountId: string, text: string, fromDetail: boolean) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    if (fromDetail) setDetailReplySending(true);
+    else setReplySending(true);
+    try {
+      const res = await adminFetch(
+        `/api/admin/messages/${encodeURIComponent(accountId)}/reply`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ text: trimmed }),
+        }
+      );
+      if (res.ok) {
+        if (fromDetail) setDetailReplyText('');
+        else setReplyText('');
+        flashNotice('ok', 'Reply sent to customer.');
+        await Promise.all([
+          loadMessages(),
+          loadAccounts(),
+          selectedAccountId === accountId ? loadAccountDetail(accountId) : Promise.resolve(),
+        ]);
+      } else {
+        flashNotice('err', 'Could not send reply.');
+      }
+    } finally {
+      if (fromDetail) setDetailReplySending(false);
+      else setReplySending(false);
+    }
+  };
+
+  const handleOpenThread = async (threadId: string) => {
+    setSelectedThreadId(threadId);
+    const thread = threads.find((t) => t.accountId === threadId);
+    if (thread && thread.unreadCount > 0) {
+      await adminFetch(`/api/admin/messages/${encodeURIComponent(threadId)}/read`, {
+        method: 'POST',
+      });
+      await Promise.all([loadMessages(), loadAccounts()]);
+    }
+  };
+
+  const handleSaveBundlePrice = async (key: string, reset = false) => {
+    setSavingPriceKey(key);
+    try {
+      const rawVal = bundleDrafts[key];
+      const payload = reset ? { key, price: null } : { key, price: Number(rawVal) };
+      const res = await adminFetch('/api/admin/pricing/bundle', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+      const json = (await res.json().catch(() => null)) as { message?: string } | null;
+      if (res.ok) {
+        flashNotice('ok', reset ? `${key} reset to default price.` : `${key} price updated.`);
+        await loadPricing();
+        onPricingChanged();
+      } else {
+        flashNotice('err', json?.message || 'Failed to save bundle price.');
+      }
+    } finally {
+      setSavingPriceKey(null);
+    }
+  };
+
+  const handleSaveCheckerPrice = async (name: string, reset = false) => {
+    setSavingPriceKey(`CHK:${name}`);
+    try {
+      const rawVal = checkerDrafts[name];
+      const payload = reset ? { name, price: null } : { name, price: Number(rawVal) };
+      const res = await adminFetch('/api/admin/pricing/checker', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+      const json = (await res.json().catch(() => null)) as { message?: string } | null;
+      if (res.ok) {
+        flashNotice('ok', reset ? `${name} reset to default price.` : `${name} price updated.`);
+        await loadPricing();
+        onPricingChanged();
+      } else {
+        flashNotice('err', json?.message || 'Failed to save checker price.');
+      }
+    } finally {
+      setSavingPriceKey(null);
+    }
+  };
+
+  const filteredAccounts = useMemo(() => {
+    const q = accountSearch.trim().toLowerCase();
+    if (!q) return accounts;
+    return accounts.filter(
+      (a) =>
+        a.name.toLowerCase().includes(q) ||
+        a.email.toLowerCase().includes(q) ||
+        a.phone.toLowerCase().includes(q)
+    );
+  }, [accounts, accountSearch]);
+
+  const totalUnreadMessages = useMemo(
+    () => threads.reduce((sum, t) => sum + t.unreadCount, 0),
+    [threads]
+  );
+
+  const totalDepositedAll = useMemo(
+    () => accounts.reduce((sum, a) => sum + a.totalDeposited, 0),
+    [accounts]
+  );
+  const totalGbAll = useMemo(
+    () => accounts.reduce((sum, a) => sum + a.totalGbSold, 0),
+    [accounts]
+  );
+
+  const visibleBundles = useMemo(() => {
+    if (pricingFilter === 'ALL') return bundles;
+    return bundles.filter((b) => b.network === pricingFilter);
+  }, [bundles, pricingFilter]);
+
+  const activeThread = useMemo(
+    () => threads.find((t) => t.accountId === selectedThreadId) ?? null,
+    [threads, selectedThreadId]
+  );
+
+  /* ----------------------------- Auth / Login UI ---------------------------- */
+  if (authLoading) {
+    return (
+      <div className="max-w-[440px] mx-auto py-16 text-center">
+        <Loader2 className="w-7 h-7 animate-spin mx-auto text-[#ffc107]" />
+        <p className="text-sm text-slate-400 mt-3">Checking admin access...</p>
+      </div>
+    );
+  }
+
+  if (!token) {
+    return (
+      <div className="max-w-[440px] mx-auto py-6 sm:py-10 space-y-4">
+        <button
+          type="button"
+          onClick={onBack}
+          className="inline-flex items-center gap-2 text-sm font-semibold text-slate-300 hover:text-white cursor-pointer"
+        >
+          <ArrowLeft className="w-4 h-4" />
+          Back to Dashboard
+        </button>
+
+        <section className="rounded-[22px] bg-[#141d2e] border border-white/[0.08] overflow-hidden shadow-2xl">
+          <div className="h-1.5 dm-rainbow-strip" aria-hidden="true" />
+          <div className="p-6 space-y-5">
+            <div className="flex items-center gap-3">
+              <div className="w-11 h-11 rounded-2xl bg-[#ffc107]/15 border border-[#ffc107]/30 flex items-center justify-center text-[#ffc107]">
+                <Lock className="w-5 h-5" />
+              </div>
+              <div>
+                <h1 className="text-xl font-extrabold text-white">
+                  {requiresSetup ? 'Set Up Admin Login' : 'Admin Panel Sign In'}
+                </h1>
+                <p className="text-xs text-slate-400">
+                  {requiresSetup
+                    ? 'Create your initial admin username and password once.'
+                    : 'Enter your administrator credentials to continue.'}
+                </p>
+              </div>
+            </div>
+
+            {requiresSetup && (
+              <div className="rounded-xl bg-[#ffc107]/10 border border-[#ffc107]/30 px-3.5 py-2.5 text-xs text-amber-200 leading-relaxed">
+                No server <span className="font-mono font-bold">ADMIN_PASSWORD</span> is set yet.
+                Claim your temporary admin username &amp; password below—it is hashed securely and
+                locks automatically after setup.
+              </div>
+            )}
+
+            <form onSubmit={handleAuthSubmit} className="space-y-3.5">
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                  Admin Username
+                </label>
+                <input
+                  type="text"
+                  autoComplete="username"
+                  value={usernameInput}
+                  onChange={(e) => setUsernameInput(e.target.value)}
+                  placeholder="Enter username"
+                  className="w-full px-4 py-2.5 rounded-xl bg-[#0c1526] border border-white/10 text-sm text-white focus:border-[#ffc107] focus:outline-none"
+                  required
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                  Password
+                </label>
+                <input
+                  type="password"
+                  autoComplete={requiresSetup ? 'new-password' : 'current-password'}
+                  value={passwordInput}
+                  onChange={(e) => setPasswordInput(e.target.value)}
+                  placeholder="Enter password"
+                  className="w-full px-4 py-2.5 rounded-xl bg-[#0c1526] border border-white/10 text-sm text-white focus:border-[#ffc107] focus:outline-none"
+                  required
+                />
+              </div>
+
+              {requiresSetup && (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                    Confirm Password
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={confirmPasswordInput}
+                    onChange={(e) => setConfirmPasswordInput(e.target.value)}
+                    placeholder="Re-enter password"
+                    className="w-full px-4 py-2.5 rounded-xl bg-[#0c1526] border border-white/10 text-sm text-white focus:border-[#ffc107] focus:outline-none"
+                    required
+                  />
+                </div>
+              )}
+
+              {authError && (
+                <div className="flex items-start gap-2 px-3.5 py-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-200">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+                  <span>{authError}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={authBusy}
+                className="w-full py-2.5 rounded-xl bg-[#ffc107] hover:brightness-105 text-[#0c1424] text-sm font-extrabold flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
+              >
+                {authBusy && <Loader2 className="w-4 h-4 animate-spin" />}
+                {requiresSetup ? 'Save & Open Admin Panel' : 'Sign In to Admin Panel'}
+              </button>
+            </form>
+          </div>
+        </section>
+      </div>
+    );
+  }
+
+  /* ------------------------------ Authenticated ----------------------------- */
+  return (
+    <div className="space-y-4">
+      {/* Top Admin Header Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={onBack}
+            className="inline-flex items-center gap-2 px-3 py-2 rounded-xl bg-[#141d2e] hover:bg-white/[0.08] border border-white/[0.08] text-xs sm:text-sm font-semibold text-slate-200 cursor-pointer"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            Storefront
+          </button>
+          <div>
+            <h1 className="text-lg sm:text-xl font-extrabold text-white flex items-center gap-2">
+              <ShieldCheck className="w-5 h-5 text-[#ffc107]" />
+              GigaMart Admin Panel
+            </h1>
+            <p className="text-[11px] text-slate-400">
+              Signed in as <span className="text-slate-200 font-semibold">{adminUser}</span>
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void refreshAll()}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#141d2e] hover:bg-white/[0.08] border border-white/[0.08] text-xs font-bold text-slate-200 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleLogout()}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs font-bold text-rose-200 cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            Lock
+          </button>
+        </div>
+      </div>
+
+      {bannerNotice && (
+        <div
+          className={`px-4 py-2.5 rounded-xl border text-xs font-semibold flex items-center gap-2 ${
+            bannerNotice.kind === 'ok'
+              ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-200'
+              : 'bg-rose-500/15 border-rose-500/35 text-rose-200'
+          }`}
+        >
+          {bannerNotice.kind === 'ok' ? (
+            <Check className="w-4 h-4 shrink-0" />
+          ) : (
+            <AlertCircle className="w-4 h-4 shrink-0" />
+          )}
+          <span>{bannerNotice.text}</span>
+        </div>
+      )}
+
+      {/* Navigation Tabs */}
+      <nav className="flex items-center gap-2 overflow-x-auto pb-1">
+        {(
+          [
+            { id: 'accounts', label: 'Accounts', icon: Users, badge: accounts.length },
+            { id: 'messages', label: 'Messages', icon: MessageSquare, badge: totalUnreadMessages },
+            { id: 'pricing', label: 'Pricing', icon: Coins, badge: 0 },
+            { id: 'tracker', label: 'Delivery Tracker', icon: Activity, badge: 0 },
+          ] as const
+        ).map((tab) => {
+          const Icon = tab.icon;
+          const active = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                setActiveTab(tab.id);
+                if (tab.id !== 'accounts') setSelectedAccountId(null);
+              }}
+              className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border text-xs sm:text-sm font-bold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                active
+                  ? 'bg-[#ffc107] text-[#0c1424] border-[#ffc107]'
+                  : 'bg-[#141d2e] text-slate-200 border-white/[0.08] hover:bg-white/[0.06]'
+              }`}
+            >
+              <Icon className="w-4 h-4" />
+              <span>{tab.label}</span>
+              {tab.badge > 0 && (
+                <span
+                  className={`px-1.5 py-0.5 rounded-md text-[10.5px] font-extrabold tabular-nums ${
+                    tab.id === 'messages'
+                      ? active
+                        ? 'bg-[#0c1424] text-[#ffc107]'
+                        : 'bg-rose-500 text-white'
+                      : active
+                      ? 'bg-[#0c1424]/15 text-[#0c1424]'
+                      : 'bg-white/10 text-slate-300'
+                  }`}
+                >
+                  {tab.badge}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* ============================== ACCOUNTS TAB ============================== */}
+      {activeTab === 'accounts' && !selectedAccountId && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="rounded-2xl bg-[#141d2e] border border-white/[0.08] p-4">
+              <p className="text-[11px] font-semibold text-slate-400">Total Accounts</p>
+              <p className="text-2xl font-extrabold text-white tabular-nums mt-1">
+                {accounts.length}
+              </p>
+            </div>
+            <div className="rounded-2xl bg-[#141d2e] border border-white/[0.08] p-4">
+              <p className="text-[11px] font-semibold text-slate-400">Total Deposited</p>
+              <p className="text-2xl font-extrabold text-[#00e676] tabular-nums mt-1">
+                ₵{totalDepositedAll.toFixed(2)}
+              </p>
+            </div>
+            <div className="rounded-2xl bg-[#141d2e] border border-white/[0.08] p-4">
+              <p className="text-[11px] font-semibold text-slate-400">Total GB Sold</p>
+              <p className="text-2xl font-extrabold text-[#ffc107] tabular-nums mt-1">
+                {totalGbAll} GB
+              </p>
+            </div>
+            <div className="rounded-2xl bg-[#141d2e] border border-white/[0.08] p-4">
+              <p className="text-[11px] font-semibold text-slate-400">Unread Messages</p>
+              <p className="text-2xl font-extrabold text-[#a78bfa] tabular-nums mt-1">
+                {totalUnreadMessages}
+              </p>
+            </div>
+          </div>
+
+          <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] overflow-hidden shadow-xl">
+            <div className="p-4 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-sm sm:text-base font-extrabold text-white">
+                Customer Accounts ({filteredAccounts.length})
+              </h2>
+              <div className="relative w-full sm:w-[280px]">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={accountSearch}
+                  onChange={(e) => setAccountSearch(e.target.value)}
+                  placeholder="Search name, email, or phone..."
+                  className="w-full pl-9 pr-3 py-2 rounded-xl bg-[#0c1526] border border-white/10 text-xs text-white placeholder:text-slate-500 focus:border-[#ffc107] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            {filteredAccounts.length === 0 ? (
+              <div className="p-10 text-center text-xs text-slate-400">
+                No accounts recorded yet. Accounts appear here automatically as customers sign in,
+                deposit, order, or send support messages.
+              </div>
+            ) : (
+              <div className="divide-y divide-white/[0.06]">
+                {filteredAccounts.map((acc) => (
+                  <button
+                    key={acc.accountId}
+                    type="button"
+                    onClick={() => setSelectedAccountId(acc.accountId)}
+                    className="w-full p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-white/[0.04] transition-colors text-left cursor-pointer"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="w-10 h-10 rounded-xl bg-[#ffc107]/15 border border-[#ffc107]/30 flex items-center justify-center text-[#ffc107] font-extrabold text-sm shrink-0">
+                        {(acc.name || 'C').charAt(0).toUpperCase()}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <p className="text-sm font-bold text-white truncate">{acc.name}</p>
+                          {acc.unreadMessagesCount > 0 && (
+                            <span className="px-2 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-extrabold">
+                              {acc.unreadMessagesCount} new msg
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-400 truncate">
+                          {acc.email || 'No email'} {acc.phone ? `· ${acc.phone}` : ''}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-3 sm:gap-5 text-xs shrink-0">
+                      <div>
+                        <p className="text-[10px] text-slate-400 uppercase font-semibold">
+                          Deposited
+                        </p>
+                        <p className="font-extrabold text-[#00e676] tabular-nums">
+                          ₵{acc.totalDeposited.toFixed(2)}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] text-slate-400 uppercase font-semibold">
+                          GB Sold
+                        </p>
+                        <p className="font-extrabold text-[#ffc107] tabular-nums">
+                          {acc.totalGbSold} GB
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] text-slate-400 uppercase font-semibold">Orders</p>
+                        <p className="font-extrabold text-white tabular-nums">{acc.ordersCount}</p>
+                      </div>
+                      <ChevronRight className="w-4 h-4 text-slate-400 hidden sm:block" />
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* ========================== ACCOUNT DETAIL PAGE =========================== */}
+      {activeTab === 'accounts' && selectedAccountId && (
+        <div className="space-y-4">
+          <button
+            type="button"
+            onClick={() => setSelectedAccountId(null)}
+            className="inline-flex items-center gap-2 text-xs sm:text-sm font-semibold text-slate-300 hover:text-white cursor-pointer"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            Back to All Accounts
+          </button>
+
+          {detailLoading || !accountDetail ? (
+            <div className="rounded-2xl bg-[#141d2e] border border-white/[0.08] p-12 text-center">
+              <Loader2 className="w-6 h-6 animate-spin mx-auto text-[#ffc107]" />
+              <p className="text-xs text-slate-400 mt-2">Loading account details...</p>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {/* Profile & Totals */}
+              <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <span className="w-12 h-12 rounded-2xl bg-[#ffc107]/15 border border-[#ffc107]/30 flex items-center justify-center text-[#ffc107] shrink-0">
+                      <User className="w-6 h-6" />
+                    </span>
+                    <div className="min-w-0">
+                      <h2 className="text-lg font-extrabold text-white truncate">
+                        {accountDetail.name}
+                      </h2>
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-400 mt-0.5">
+                        {accountDetail.email && (
+                          <span className="inline-flex items-center gap-1">
+                            <Mail className="w-3.5 h-3.5" />
+                            {accountDetail.email}
+                          </span>
+                        )}
+                        {accountDetail.phone && (
+                          <span className="inline-flex items-center gap-1 font-mono">
+                            <Phone className="w-3.5 h-3.5" />
+                            {accountDetail.phone}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    Joined {formatDateTime(accountDetail.createdAt)} · Last active{' '}
+                    {formatDateTime(accountDetail.lastSeenAt)}
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2">
+                  <div className="rounded-xl bg-[#0c1526] border border-white/[0.07] p-3.5">
+                    <p className="text-[11px] text-slate-400 flex items-center gap-1.5">
+                      <Wallet className="w-3.5 h-3.5 text-[#00e676]" /> Deposited
+                    </p>
+                    <p className="text-xl font-extrabold text-[#00e676] tabular-nums mt-1">
+                      ₵{accountDetail.totalDeposited.toFixed(2)}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-[#0c1526] border border-white/[0.07] p-3.5">
+                    <p className="text-[11px] text-slate-400 flex items-center gap-1.5">
+                      <Database className="w-3.5 h-3.5 text-[#ffc107]" /> GB Sold
+                    </p>
+                    <p className="text-xl font-extrabold text-[#ffc107] tabular-nums mt-1">
+                      {accountDetail.totalGbSold} GB
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-[#0c1526] border border-white/[0.07] p-3.5">
+                    <p className="text-[11px] text-slate-400 flex items-center gap-1.5">
+                      <Package className="w-3.5 h-3.5 text-sky-400" /> Orders
+                    </p>
+                    <p className="text-xl font-extrabold text-white tabular-nums mt-1">
+                      {accountDetail.orders.length}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-[#0c1526] border border-white/[0.07] p-3.5">
+                    <p className="text-[11px] text-slate-400 flex items-center gap-1.5">
+                      <MessageSquare className="w-3.5 h-3.5 text-[#a78bfa]" /> Messages
+                    </p>
+                    <p className="text-xl font-extrabold text-[#a78bfa] tabular-nums mt-1">
+                      {accountDetail.messages.length}
+                    </p>
+                  </div>
+                </div>
+              </section>
+
+              {/* Orders with Manual Status Control */}
+              <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] overflow-hidden">
+                <div className="px-5 py-4 border-b border-white/[0.08]">
+                  <h3 className="text-sm sm:text-base font-extrabold text-white">
+                    Past Order Records ({accountDetail.orders.length})
+                  </h3>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Change any order status manually using the selector on the right.
+                  </p>
+                </div>
+
+                {accountDetail.orders.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-slate-400">
+                    No orders recorded for this account yet.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-white/[0.06] overflow-x-auto">
+                    {accountDetail.orders.map((ord) => (
+                      <div
+                        key={ord.id}
+                        className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <p className="text-sm font-bold text-white">
+                            {ord.network} · {ord.planLabel || `${ord.gb}GB`}
+                          </p>
+                          <p className="text-xs text-slate-400 font-mono">
+                            To: {ord.recipient} · Ref: {ord.orderReference || ord.id}
+                          </p>
+                          <p className="text-[11px] text-slate-500">
+                            {formatDateTime(ord.createdAt)} · ₵{Number(ord.amount).toFixed(2)}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <select
+                            aria-label={`Change status for order ${ord.id}`}
+                            value={ord.status}
+                            disabled={statusSavingId === ord.id}
+                            onChange={(e) =>
+                              void handleUpdateOrderStatus(
+                                accountDetail.accountId,
+                                ord.id,
+                                e.target.value
+                              )
+                            }
+                            className="px-3 py-2 rounded-xl bg-[#0c1526] border border-white/15 text-xs font-bold text-white focus:border-[#ffc107] focus:outline-none cursor-pointer"
+                          >
+                            {ORDER_STATUS_OPTIONS.map((st) => (
+                              <option key={st} value={st} className="bg-[#0c1526] text-white">
+                                {st}
+                              </option>
+                            ))}
+                          </select>
+                          {statusSavingId === ord.id && (
+                            <Loader2 className="w-4 h-4 animate-spin text-[#ffc107]" />
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {/* Deposits & Transactions */}
+              <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] overflow-hidden">
+                <div className="px-5 py-4 border-b border-white/[0.08]">
+                  <h3 className="text-sm sm:text-base font-extrabold text-white">
+                    Deposits &amp; Transactions ({accountDetail.transactions.length})
+                  </h3>
+                </div>
+                {accountDetail.transactions.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-slate-400">
+                    No deposit or transaction records yet.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-white/[0.06]">
+                    {accountDetail.transactions.map((tx) => (
+                      <div
+                        key={tx.id}
+                        className="p-4 flex items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-bold text-white capitalize">
+                            {tx.type} · {tx.method}
+                          </p>
+                          <p className="text-slate-400 truncate mt-0.5">{tx.description}</p>
+                          <p className="text-[11px] text-slate-500 mt-0.5 font-mono">
+                            {tx.reference} · {formatDateTime(tx.createdAt)}
+                          </p>
+                        </div>
+                        <span
+                          className={`text-sm font-extrabold tabular-nums shrink-0 ${
+                            tx.type === 'deposit' || tx.type === 'refund'
+                              ? 'text-[#00e676]'
+                              : 'text-slate-200'
+                          }`}
+                        >
+                          {tx.type === 'deposit' || tx.type === 'refund' ? '+' : '-'}₵
+                          {Number(tx.amount).toFixed(2)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {/* Customer Messages inside User Detail Page */}
+              <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] overflow-hidden">
+                <div className="px-5 py-4 border-b border-white/[0.08]">
+                  <h3 className="text-sm sm:text-base font-extrabold text-white">
+                    Support Messages ({accountDetail.messages.length})
+                  </h3>
+                </div>
+
+                <div className="p-4 space-y-2.5 max-h-[320px] overflow-y-auto">
+                  {accountDetail.messages.length === 0 ? (
+                    <p className="text-xs text-slate-400 text-center py-6">
+                      This user has not sent any messages yet.
+                    </p>
+                  ) : (
+                    accountDetail.messages.map((m) => (
+                      <div
+                        key={m.id}
+                        className={`flex flex-col ${
+                          m.from === 'admin' ? 'items-end' : 'items-start'
+                        }`}
+                      >
+                        <div
+                          className={`max-w-[85%] px-3.5 py-2.5 rounded-2xl text-xs leading-relaxed ${
+                            m.from === 'admin'
+                              ? 'bg-[#4f1bd8] text-white font-medium'
+                              : 'bg-[#0c1526] text-slate-200 border border-white/[0.08]'
+                          }`}
+                        >
+                          {m.text}
+                        </div>
+                        <span className="text-[10px] text-slate-500 mt-1 px-1">
+                          {m.from === 'admin' ? 'Admin' : accountDetail.name} ·{' '}
+                          {formatDateTime(m.createdAt)}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleSendReply(accountDetail.accountId, detailReplyText, true);
+                  }}
+                  className="p-3 border-t border-white/[0.08] bg-[#0e1729] flex items-center gap-2"
+                >
+                  <input
+                    type="text"
+                    value={detailReplyText}
+                    onChange={(e) => setDetailReplyText(e.target.value)}
+                    placeholder={`Reply to ${accountDetail.name}...`}
+                    className="flex-1 px-3.5 py-2 rounded-xl bg-[#09111f] border border-white/10 text-xs text-white focus:border-[#ffc107] focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={detailReplySending}
+                    className="px-4 py-2 rounded-xl bg-[#4f1bd8] hover:bg-[#4314be] text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+                  >
+                    {detailReplySending ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Send className="w-3.5 h-3.5" />
+                    )}
+                    Reply
+                  </button>
+                </form>
+              </section>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ============================== MESSAGES TAB ============================== */}
+      {activeTab === 'messages' && (
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
+          <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] overflow-hidden">
+            <div className="px-4 py-3.5 border-b border-white/[0.08]">
+              <h2 className="text-sm font-extrabold text-white">
+                All Conversations ({threads.length})
+              </h2>
+            </div>
+            {threads.length === 0 ? (
+              <div className="p-8 text-center text-xs text-slate-400">
+                No routed support messages yet. When a user says they want an agent and skips
+                email, their messages arrive here.
+              </div>
+            ) : (
+              <div className="divide-y divide-white/[0.06] max-h-[520px] overflow-y-auto">
+                {threads.map((t) => {
+                  const active = selectedThreadId === t.accountId;
+                  return (
+                    <button
+                      key={t.accountId}
+                      type="button"
+                      onClick={() => void handleOpenThread(t.accountId)}
+                      className={`w-full p-4 text-left transition-colors cursor-pointer ${
+                        active ? 'bg-[#4f1bd8]/20' : 'hover:bg-white/[0.04]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-sm font-bold text-white truncate">{t.name}</p>
+                        {t.unreadCount > 0 && (
+                          <span className="px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-extrabold">
+                            {t.unreadCount}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-slate-400 truncate mt-1">
+                        {t.lastMessage?.text}
+                      </p>
+                      <p className="text-[10.5px] text-slate-500 mt-1">
+                        {formatDateTime(t.lastMessage?.createdAt ?? '')}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          <section className="lg:col-span-2 rounded-[20px] bg-[#141d2e] border border-white/[0.08] overflow-hidden flex flex-col min-h-[420px]">
+            {!activeThread ? (
+              <div className="flex-1 flex items-center justify-center p-10 text-center text-xs text-slate-400">
+                Select a conversation on the left to read messages and reply.
+              </div>
+            ) : (
+              <>
+                <div className="px-5 py-3.5 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-extrabold text-white">{activeThread.name}</h3>
+                    <p className="text-[11px] text-slate-400">
+                      {activeThread.email || 'No email'}{' '}
+                      {activeThread.phone ? `· ${activeThread.phone}` : ''}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('accounts');
+                      setSelectedAccountId(activeThread.accountId);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[#ffc107]/15 border border-[#ffc107]/30 text-[#ffc107] text-xs font-bold hover:bg-[#ffc107]/25 cursor-pointer"
+                  >
+                    View Full Account
+                  </button>
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-4 space-y-2.5 max-h-[380px]">
+                  {activeThread.messages.map((m) => (
+                    <div
+                      key={m.id}
+                      className={`flex flex-col ${
+                        m.from === 'admin' ? 'items-end' : 'items-start'
+                      }`}
+                    >
+                      <div
+                        className={`max-w-[85%] px-4 py-2.5 rounded-2xl text-xs sm:text-sm leading-relaxed ${
+                          m.from === 'admin'
+                            ? 'bg-[#4f1bd8] text-white'
+                            : 'bg-[#0c1526] text-slate-200 border border-white/[0.08]'
+                        }`}
+                      >
+                        {m.text}
+                      </div>
+                      <span className="text-[10px] text-slate-500 mt-1 px-1">
+                        {m.from === 'admin' ? 'Admin' : activeThread.name} ·{' '}
+                        {formatDateTime(m.createdAt)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleSendReply(activeThread.accountId, replyText, false);
+                  }}
+                  className="p-3 border-t border-white/[0.08] bg-[#0e1729] flex items-center gap-2"
+                >
+                  <input
+                    type="text"
+                    value={replyText}
+                    onChange={(e) => setReplyText(e.target.value)}
+                    placeholder="Type your reply to the customer..."
+                    className="flex-1 px-4 py-2.5 rounded-xl bg-[#09111f] border border-white/10 text-sm text-white focus:border-[#4f1bd8] focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={replySending}
+                    className="px-4 py-2.5 rounded-xl bg-[#4f1bd8] hover:bg-[#4314be] text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+                  >
+                    {replySending ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Send className="w-4 h-4" />
+                    )}
+                    Send
+                  </button>
+                </form>
+              </>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* =============================== PRICING TAB ============================== */}
+      {activeTab === 'pricing' && (
+        <div className="space-y-4">
+          {/* Result Checkers Pricing */}
+          <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] overflow-hidden">
+            <div className="px-5 py-4 border-b border-white/[0.08]">
+              <h2 className="text-sm sm:text-base font-extrabold text-white">
+                Result Checkers Pricing
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Override WAEC / BECE checker selling prices manually.
+              </p>
+            </div>
+            <div className="divide-y divide-white/[0.06]">
+              {checkers.map((chk) => {
+                const saving = savingPriceKey === `CHK:${chk.name}`;
+                return (
+                  <div
+                    key={chk.name}
+                    className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div>
+                      <p className="text-sm font-bold text-white flex items-center gap-2">
+                        {chk.name} Checker
+                        {chk.customOverride !== null && (
+                          <span className="px-2 py-0.5 rounded-md bg-[#ffc107]/15 text-[#ffc107] text-[10px] font-extrabold">
+                            Custom
+                          </span>
+                        )}
+                      </p>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        Base: ₵{chk.basePrice.toFixed(2)} · Stock:{' '}
+                        {chk.inStock ? `${chk.stockCount} available` : 'Out of Stock'}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="text-xs font-bold text-slate-400">₵</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0.01"
+                        value={checkerDrafts[chk.name] ?? ''}
+                        onChange={(e) =>
+                          setCheckerDrafts((prev) => ({ ...prev, [chk.name]: e.target.value }))
+                        }
+                        className="w-24 px-3 py-2 rounded-xl bg-[#0c1526] border border-white/15 text-xs font-bold text-white tabular-nums focus:border-[#ffc107] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => void handleSaveCheckerPrice(chk.name, false)}
+                        className="px-3 py-2 rounded-xl bg-[#ffc107] text-[#0c1424] text-xs font-extrabold inline-flex items-center gap-1 disabled:opacity-60 cursor-pointer"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        Save
+                      </button>
+                      {chk.customOverride !== null && (
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => void handleSaveCheckerPrice(chk.name, true)}
+                          className="p-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-slate-300 cursor-pointer"
+                          title="Reset to default price"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* Data Bundles Pricing */}
+          <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] overflow-hidden">
+            <div className="px-5 py-4 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm sm:text-base font-extrabold text-white">
+                  Data Package Pricing ({visibleBundles.length})
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Regulate the exact selling price of every bundle manually.
+                </p>
+              </div>
+              <div className="flex items-center gap-1 p-1 rounded-xl bg-[#0c1526] border border-white/[0.08]">
+                {(['ALL', 'MTN', 'ATigo', 'Telecel'] as const).map((net) => (
+                  <button
+                    key={net}
+                    type="button"
+                    onClick={() => setPricingFilter(net)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                      pricingFilter === net
+                        ? 'bg-[#ffc107] text-[#0c1424]'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {net}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="divide-y divide-white/[0.06]">
+              {visibleBundles.map((b) => {
+                const saving = savingPriceKey === b.key;
+                const draftNum = Number(bundleDrafts[b.key]);
+                const belowWholesale =
+                  Number.isFinite(draftNum) &&
+                  b.wholesalePrice < 100000 &&
+                  draftNum > 0 &&
+                  draftNum < b.wholesalePrice;
+                return (
+                  <div
+                    key={b.key}
+                    className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div>
+                      <p className="text-sm font-bold text-white flex items-center gap-2">
+                        {b.network} · {b.gb}GB
+                        {b.customOverride !== null && (
+                          <span className="px-2 py-0.5 rounded-md bg-[#ffc107]/15 text-[#ffc107] text-[10px] font-extrabold">
+                            Custom
+                          </span>
+                        )}
+                      </p>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        Wholesale: {formatWholesale(b.wholesalePrice)} · Active: ₵
+                        {b.effectivePrice.toFixed(2)}
+                      </p>
+                      {belowWholesale && (
+                        <p className="text-[11px] text-rose-300 font-semibold mt-0.5">
+                          Warning: below wholesale price
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="text-xs font-bold text-slate-400">₵</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0.01"
+                        value={bundleDrafts[b.key] ?? ''}
+                        onChange={(e) =>
+                          setBundleDrafts((prev) => ({ ...prev, [b.key]: e.target.value }))
+                        }
+                        className="w-24 px-3 py-2 rounded-xl bg-[#0c1526] border border-white/15 text-xs font-bold text-white tabular-nums focus:border-[#ffc107] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => void handleSaveBundlePrice(b.key, false)}
+                        className="px-3 py-2 rounded-xl bg-[#ffc107] text-[#0c1424] text-xs font-extrabold inline-flex items-center gap-1 disabled:opacity-60 cursor-pointer"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        Save
+                      </button>
+                      {b.customOverride !== null && (
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => void handleSaveBundlePrice(b.key, true)}
+                          className="p-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-slate-300 cursor-pointer"
+                          title="Reset to default price"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* =========================== DELIVERY TRACKER TAB ========================= */}
+      {activeTab === 'tracker' && (
+        <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-extrabold text-white">
+                DataMart Delivery Tracker
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                {trackerData?.message || 'Live scanner status directly from DataMart.'}
+              </p>
+            </div>
+            {trackerData?.scanner && (
+              <span className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#0c1526] border border-white/10 text-xs font-bold">
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    trackerData.scanner.active
+                      ? 'bg-[#22c55e]'
+                      : trackerData.scanner.waiting
+                      ? 'bg-[#ffc107]'
+                      : 'bg-slate-500'
+                  }`}
+                />
+                {trackerData.scanner.active
+                  ? 'Scanner Active'
+                  : trackerData.scanner.waiting
+                  ? `Waiting${trackerData.scanner.waitSeconds ? ` · ${trackerData.scanner.waitSeconds}s` : ''}`
+                  : 'Idle'}
+              </span>
+            )}
+          </div>
+
+          {trackerError && (
+            <div className="rounded-xl bg-rose-500/15 border border-rose-500/30 px-4 py-3 text-xs text-rose-200">
+              {trackerError}
+            </div>
+          )}
+
+          {trackerData?.stats && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="rounded-xl bg-[#0c1526] border border-emerald-500/20 p-4 text-center">
+                <p className="text-2xl font-extrabold text-[#34d399] tabular-nums">
+                  {trackerData.stats.delivered}
+                </p>
+                <p className="text-[10.5px] font-bold text-slate-400 uppercase mt-1">Delivered</p>
+              </div>
+              <div className="rounded-xl bg-[#0c1526] border border-amber-500/20 p-4 text-center">
+                <p className="text-2xl font-extrabold text-[#ffc107] tabular-nums">
+                  {trackerData.stats.pending}
+                </p>
+                <p className="text-[10.5px] font-bold text-slate-400 uppercase mt-1">Pending</p>
+              </div>
+              <div className="rounded-xl bg-[#0c1526] border border-orange-500/20 p-4 text-center">
+                <p className="text-2xl font-extrabold text-orange-300 tabular-nums">
+                  {trackerData.stats.partial}
+                </p>
+                <p className="text-[10.5px] font-bold text-slate-400 uppercase mt-1">Partial</p>
+              </div>
+              <div className="rounded-xl bg-[#0c1526] border border-blue-500/20 p-4 text-center">
+                <p className="text-2xl font-extrabold text-[#93c5fd] tabular-nums">
+                  {trackerData.stats.checked}
+                </p>
+                <p className="text-[10.5px] font-bold text-slate-400 uppercase mt-1">Checked</p>
+              </div>
+            </div>
+          )}
+
+          {trackerData?.lastDelivered?.summary && (
+            <div className="rounded-xl bg-[#06181a] border border-emerald-500/25 p-4 flex items-center justify-between gap-3">
+              <div>
+                <p className="text-xs font-bold text-[#34d399]">Last Delivered</p>
+                <p className="text-xs text-emerald-200/90 font-mono mt-1">
+                  {trackerData.lastDelivered.summary}
+                </p>
+              </div>
+              {trackerData.lastDelivered.trackingId && (
+                <span className="px-2.5 py-1 rounded-lg bg-emerald-900/60 text-emerald-200 font-mono text-xs font-bold shrink-0">
+                  #{trackerData.lastDelivered.trackingId}
+                </span>
+              )}
+            </div>
+          )}
+
+          {trackerData?.checkingNow?.summary && (
+            <div className="rounded-xl bg-[#0c1526] border border-blue-500/25 p-4">
+              <p className="text-xs font-bold text-[#93c5fd]">Checking Now</p>
+              <p className="text-xs text-blue-200/90 font-mono mt-1">
+                {trackerData.checkingNow.summary}
+              </p>
+            </div>
+          )}
+
+          {trackerData?.yourOrders?.inCurrentBatch &&
+            trackerData.yourOrders.inCurrentBatch.length > 0 && (
+              <div className="rounded-xl bg-[#0c1526] border border-white/[0.08] p-4 space-y-2">
+                <p className="text-xs font-bold text-slate-200 uppercase tracking-wide">
+                  Orders in Current Batch
+                </p>
+                <div className="divide-y divide-white/[0.06]">
+                  {trackerData.yourOrders.inCurrentBatch.map((item, idx) => (
+                    <div
+                      key={`${item.phone}-${idx}`}
+                      className="py-2 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <span className="font-mono text-slate-200">
+                        {item.phone} · {formatNetworkCode(item.network)} {item.capacity}GB
+                      </span>
+                      <span className="font-bold text-[#34d399]">{item.deliveryStatus}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+          {!trackerData && !trackerError && (
+            <div className="p-8 text-center text-xs text-slate-400">
+              Loading DataMart delivery tracker...
+            </div>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}

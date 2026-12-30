@@ -53,7 +53,9 @@ export function OrderModal({
     [allPlans, network]
   );
 
-  const [selectedPlanId, setSelectedPlanId] = useState(plans[0]?.id ?? '');
+  const [selectedPlanId, setSelectedPlanId] = useState(
+    () => (plans.find((p) => p.inStock !== false) ?? plans[0])?.id ?? ''
+  );
   const [recipient, setRecipient] = useState(network === 'Checkers' ? defaultPhone : '');
   const [quantity, setQuantity] = useState(1);
   const [skipSms, setSkipSms] = useState(false);
@@ -71,14 +73,23 @@ export function OrderModal({
   } | null>(null);
 
   const selectedPlan = plans.find((p) => p.id === selectedPlanId) ?? plans[0];
-  const selectedCheckerProd =
-    network === 'Checkers'
+  const getCheckerProductForPlan = (plan?: BundlePlan) =>
+    network === 'Checkers' && plan
       ? checkerProducts.find((p) =>
-          selectedPlan?.label.toUpperCase().includes(String(p.name).toUpperCase())
+          plan.label.toUpperCase().includes(String(p.name).toUpperCase())
         )
       : undefined;
+  const selectedCheckerProd = getCheckerProductForPlan(selectedPlan);
   const isOutOfStock = Boolean(
-    selectedCheckerProd && (!selectedCheckerProd.inStock || selectedCheckerProd.stockCount < quantity)
+    !selectedPlan ||
+      selectedPlan.inStock === false ||
+      (network === 'Checkers' &&
+        (apiConfigured
+          ? !selectedCheckerProd ||
+            selectedCheckerProd.inStock !== true ||
+            selectedCheckerProd.stockCount < quantity
+          : selectedCheckerProd &&
+            (!selectedCheckerProd.inStock || selectedCheckerProd.stockCount < quantity)))
   );
   const totalCost = selectedPlan ? selectedPlan.price * (network === 'Checkers' ? quantity : 1) : 0;
   const insufficientBalance = !apiConfigured && totalCost > balance;
@@ -122,7 +133,11 @@ export function OrderModal({
     }
 
     if (isOutOfStock) {
-      setError('Not enough checker cards in stock for the selected quantity.');
+      setError(
+        network === 'Checkers'
+          ? 'This checker product is currently out of stock or has insufficient quantity available.'
+          : 'This bundle is currently out of stock.'
+      );
       return;
     }
 
@@ -306,26 +321,50 @@ export function OrderModal({
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 max-h-[220px] overflow-y-auto pr-1">
                   {plans.map((plan) => {
                     const active = plan.id === selectedPlanId;
+                    const checkerProd = getCheckerProductForPlan(plan);
+                    const planOutOfStock = Boolean(
+                      plan.inStock === false ||
+                        (network === 'Checkers' &&
+                          (apiConfigured
+                            ? !checkerProd ||
+                              checkerProd.inStock !== true ||
+                              checkerProd.stockCount <= 0
+                            : checkerProd &&
+                              (!checkerProd.inStock || checkerProd.stockCount <= 0)))
+                    );
                     return (
                       <button
                         key={plan.id}
                         type="button"
+                        disabled={planOutOfStock}
                         onClick={() => setSelectedPlanId(plan.id)}
-                        className={`text-left rounded-xl p-3 border transition-all cursor-pointer ${
-                          active
-                            ? 'bg-[#ffc107]/15 border-[#ffc107] ring-1 ring-[#ffc107]/40'
-                            : 'bg-[#0d1626] border-white/[0.08] hover:border-white/25'
+                        className={`text-left rounded-xl p-3 border transition-all ${
+                          planOutOfStock
+                            ? 'bg-[#0d1626]/60 border-rose-500/30 opacity-65 cursor-not-allowed'
+                            : active
+                            ? 'bg-[#ffc107]/15 border-[#ffc107] ring-1 ring-[#ffc107]/40 cursor-pointer'
+                            : 'bg-[#0d1626] border-white/[0.08] hover:border-white/25 cursor-pointer'
                         }`}
                       >
                         <div className="flex items-baseline justify-between gap-1">
                           <span className="text-sm font-extrabold text-white">{plan.label}</span>
-                          {plan.tag && (
-                            <span className="text-[10px] font-semibold text-[#ffc107]">
-                              {plan.tag}
+                          {planOutOfStock ? (
+                            <span className="text-[10px] font-bold text-rose-300">
+                              Out of Stock
                             </span>
+                          ) : (
+                            plan.tag && (
+                              <span className="text-[10px] font-semibold text-[#ffc107]">
+                                {plan.tag}
+                              </span>
+                            )
                           )}
                         </div>
-                        <p className="text-sm font-bold text-[#00e676] tabular-nums mt-1">
+                        <p
+                          className={`text-sm font-bold tabular-nums mt-1 ${
+                            planOutOfStock ? 'text-slate-400' : 'text-[#00e676]'
+                          }`}
+                        >
                           GHS {plan.price.toFixed(2)}
                         </p>
                         <p className="text-[11px] text-slate-400 mt-0.5">{plan.validity}</p>
@@ -474,11 +513,11 @@ export function OrderModal({
                 ) : (
                   <button
                     type="submit"
-                    disabled={submitting}
-                    className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-[#ffc107] hover:brightness-105 disabled:opacity-60 text-[#0c1424] text-sm font-extrabold transition-all active:scale-[0.98] cursor-pointer"
+                    disabled={submitting || isOutOfStock}
+                    className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-[#ffc107] hover:brightness-105 disabled:opacity-60 disabled:cursor-not-allowed text-[#0c1424] text-sm font-extrabold transition-all active:scale-[0.98] cursor-pointer"
                   >
                     {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
-                    {submitting ? 'Processing...' : 'Confirm Order'}
+                    {submitting ? 'Processing...' : isOutOfStock ? 'Out of Stock' : 'Confirm Order'}
                   </button>
                 )}
               </div>

@@ -21,6 +21,7 @@ interface HeroBannerProps {
   onOpenDeposit: () => void;
   onNavigate: (view: ActiveView) => void;
   onOpenHelp: () => void;
+  onOpenAdmin?: () => void;
 }
 
 const THEME_OPTIONS: { id: AccentTheme; label: string; swatch: string }[] = [
@@ -45,9 +46,32 @@ export function HeroBanner({
   onOpenDeposit,
   onNavigate,
   onOpenHelp,
+  onOpenAdmin,
 }: HeroBannerProps) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const paletteRef = useRef<HTMLDivElement>(null);
+  const paletteTapCountRef = useRef(0);
+  const paletteLastTapRef = useRef(0);
+
+  const handlePaletteClick = () => {
+    const now = Date.now();
+    if (now - paletteLastTapRef.current <= 1800) {
+      paletteTapCountRef.current += 1;
+    } else {
+      paletteTapCountRef.current = 1;
+    }
+    paletteLastTapRef.current = now;
+
+    if (paletteTapCountRef.current >= 5) {
+      paletteTapCountRef.current = 0;
+      paletteLastTapRef.current = 0;
+      setPaletteOpen(false);
+      onOpenAdmin?.();
+      return;
+    }
+
+    setPaletteOpen((prev) => !prev);
+  };
 
   useEffect(() => {
     const handleOutside = (e: MouseEvent) => {
@@ -89,7 +113,7 @@ export function HeroBanner({
           <div className="relative" ref={paletteRef}>
             <button
               type="button"
-              onClick={() => setPaletteOpen((prev) => !prev)}
+              onClick={handlePaletteClick}
               className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-[#152033]/90 hover:bg-[#1e2636] border border-white/15 flex items-center justify-center transition-all hover:scale-105 active:scale-95 cursor-pointer shadow-md"
               aria-label="Change dashboard accent theme"
               title="Change app colour"

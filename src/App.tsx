@@ -75,11 +75,13 @@ import { BulkUnderDevelopment } from './components/BulkUnderDevelopment';
 import { ServiceAvailabilityPanel } from './components/ServiceAvailabilityPanel';
 import { PurchaseHistoryView } from './components/PurchaseHistoryView';
 import { InfoPagesView, InfoPageId } from './components/InfoPagesView';
+import { NotificationsView } from './components/NotificationsView';
+import { LiveChatView } from './components/LiveChatView';
+import { AdminPanelView } from './components/AdminPanelView';
 import {
   ProfileModal,
   HelpModal,
   WhatsAppPopover,
-  LiveChatPanel,
 } from './components/SupportModals';
 import {
   SecurityModal,
@@ -88,6 +90,19 @@ import {
 
 const STORAGE_KEY = 'datamart_gh_state_v1';
 const COLOR_MODE_KEY = 'datamart_color_mode_v1';
+const GUEST_ID_KEY = 'gigamart_guest_id_v1';
+
+function loadOrCreateGuestId(): string {
+  try {
+    const existing = localStorage.getItem(GUEST_ID_KEY);
+    if (existing && existing.trim().length >= 6) return existing.trim();
+    const created = `guest-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    localStorage.setItem(GUEST_ID_KEY, created);
+    return created;
+  } catch {
+    return `guest-${Date.now().toString(36)}`;
+  }
+}
 
 function loadInitialColorMode(): ColorMode {
   try {
@@ -212,37 +227,39 @@ export default function App() {
   const [state, setState] = useState<AppState>(loadInitialState);
   const [colorMode, setColorMode] = useState<ColorMode>(loadInitialColorMode);
   const INFO_PAGES: InfoPageId[] = ['about', 'faqs', 'terms', 'privacy', 'refund-policy'];
-  const readInfoPageFromHash = (): InfoPageId | null => {
+  const HASH_PAGES: ActiveView[] = [...INFO_PAGES, 'notifications', 'chat'];
+  const readPageFromHash = (): ActiveView | null => {
     const raw = window.location.hash.replace(/^#\/?/, '').trim().toLowerCase();
-    return INFO_PAGES.includes(raw as InfoPageId) ? (raw as InfoPageId) : null;
+    return HASH_PAGES.includes(raw as ActiveView) ? (raw as ActiveView) : null;
   };
   const isInfoPage = (view: ActiveView): view is InfoPageId =>
     INFO_PAGES.includes(view as InfoPageId);
+  const isHashPage = (view: ActiveView): boolean => HASH_PAGES.includes(view);
 
   const [activeView, setActiveView] = useState<ActiveView>(
-    () => readInfoPageFromHash() ?? 'dashboard'
+    () => readPageFromHash() ?? 'dashboard'
   );
 
   const navigateToView = (view: ActiveView) => {
     setActiveView(view);
-    if (isInfoPage(view)) {
+    if (isHashPage(view)) {
       const nextHash = `#/${view}`;
       if (window.location.hash !== nextHash) {
         window.history.pushState(null, '', `${window.location.pathname}${window.location.search}${nextHash}`);
       }
-    } else if (readInfoPageFromHash()) {
+    } else if (readPageFromHash()) {
       window.history.pushState(null, '', `${window.location.pathname}${window.location.search}`);
     }
   };
 
   useEffect(() => {
     const syncFromHash = () => {
-      const hashPage = readInfoPageFromHash();
+      const hashPage = readPageFromHash();
       if (hashPage) {
         setActiveView(hashPage);
         window.scrollTo({ top: 0, behavior: 'smooth' });
       } else {
-        setActiveView((prev) => (isInfoPage(prev) ? 'dashboard' : prev));
+        setActiveView((prev) => (isHashPage(prev) ? 'dashboard' : prev));
       }
     };
     window.addEventListener('hashchange', syncFromHash);
@@ -255,9 +272,8 @@ export default function App() {
   const [selectedNetwork, setSelectedNetwork] = useState<NetworkId | null>(null);
   const openDepositPage = () => {
     setWhatsAppOpen(false);
-    setChatOpen(false);
     setSelectedNetwork(null);
-    setActiveView('deposit');
+    navigateToView('deposit');
     window.scrollTo({ top: 0, behavior: 'smooth' });
     void getApiConfigStatus().then((status) => {
       setApiConfigured(status.configured);
@@ -270,7 +286,6 @@ export default function App() {
   const [profileOpen, setProfileOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [whatsAppOpen, setWhatsAppOpen] = useState(false);
-  const [chatOpen, setChatOpen] = useState(false);
 
   // Quick Action & Footer modals
   const [securityOpen, setSecurityOpen] = useState(false);
@@ -284,6 +299,8 @@ export default function App() {
   const [liveAccountOrders, setLiveAccountOrders] = useState<OrderRecord[]>([]);
   const [livePlans, setLivePlans] = useState<BundlePlan[]>(BUNDLE_PLANS);
   const [retailPriceMap, setRetailPriceMap] = useState<Record<string, number>>({});
+  const [checkerPriceMap, setCheckerPriceMap] = useState<Record<string, number>>({});
+  const [guestAccountId] = useState<string>(loadOrCreateGuestId);
   const [checkerProducts, setCheckerProducts] = useState<CheckerProduct[]>([]);
   const [customerNotice, setCustomerNotice] = useState<{
     kind: 'success' | 'error';
@@ -499,8 +516,13 @@ export default function App() {
       fetchRetailPricing().catch(() => null),
     ]);
 
-    if (pricingRes?.ok && pricingRes.data?.prices) {
-      setRetailPriceMap(pricingRes.data.prices);
+    if (pricingRes?.ok && pricingRes.data) {
+      if (pricingRes.data.prices) {
+        setRetailPriceMap(pricingRes.data.prices);
+      }
+      if (pricingRes.data.checkerPrices) {
+        setCheckerPriceMap(pricingRes.data.checkerPrices);
+      }
     }
 
     let resolvedUserId = datamartUserId;
@@ -527,9 +549,10 @@ export default function App() {
       const mapped = mapDataPackagesToPlans(pkgRes.payload.data);
       if (mapped.length > 0) {
         const coveredNetworks = new Set(mapped.map((p) => p.network));
+        // Never assume unreturned networks or fallback catalog items are in stock
         const keptDataFallback = BUNDLE_PLANS.filter(
           (p) => p.network !== 'Checkers' && !coveredNetworks.has(p.network as 'MTN' | 'ATigo' | 'Telecel')
-        );
+        ).map((p) => ({ ...p, inStock: false, tag: 'Out of stock' }));
         nextDataPlans = [...mapped, ...keptDataFallback];
       }
     }
@@ -546,6 +569,7 @@ export default function App() {
         validity: prod.inStock ? `${prod.stockCount} in stock` : 'Out of stock',
         subtitle: prod.description || `${prod.name} result checker card`,
         tag: prod.inStock ? undefined : 'Out of stock',
+        inStock: prod.inStock === true && Number(prod.stockCount) > 0,
       }));
     }
 
@@ -558,10 +582,89 @@ export default function App() {
     }
   };
 
+  const refreshLiveStockOnly = async () => {
+    const [pkgRes, chkRes] = await Promise.all([
+      fetchDataPackages().catch(() => null),
+      fetchCheckerProducts().catch(() => null),
+    ]);
+
+    let nextDataPlans: BundlePlan[] | null = null;
+    if (pkgRes?.ok && pkgRes.payload.data) {
+      const mapped = mapDataPackagesToPlans(pkgRes.payload.data);
+      if (mapped.length > 0) {
+        const coveredNetworks = new Set(mapped.map((p) => p.network));
+        const keptDataFallback = BUNDLE_PLANS.filter(
+          (p) => p.network !== 'Checkers' && !coveredNetworks.has(p.network as 'MTN' | 'ATigo' | 'Telecel')
+        ).map((p) => ({ ...p, inStock: false, tag: 'Out of stock' }));
+        nextDataPlans = [...mapped, ...keptDataFallback];
+      }
+    }
+
+    let nextCheckerPlans: BundlePlan[] | null = null;
+    if (chkRes?.ok && Array.isArray(chkRes.payload.data) && chkRes.payload.data.length > 0) {
+      setCheckerProducts(chkRes.payload.data);
+      nextCheckerPlans = chkRes.payload.data.map((prod) => ({
+        id: `chk-${String(prod.name).toLowerCase()}`,
+        network: 'Checkers' as const,
+        label: `${prod.name} Checker`,
+        gb: 0,
+        price: Number(prod.price),
+        validity: prod.inStock ? `${prod.stockCount} in stock` : 'Out of stock',
+        subtitle: prod.description || `${prod.name} result checker card`,
+        tag: prod.inStock ? undefined : 'Out of stock',
+        inStock: prod.inStock === true && Number(prod.stockCount) > 0,
+      }));
+    }
+
+    if (nextDataPlans || nextCheckerPlans) {
+      setLivePlans((prev) => {
+        const dataPart = nextDataPlans ?? prev.filter((p) => p.network !== 'Checkers');
+        const checkerPart = nextCheckerPlans ?? prev.filter((p) => p.network === 'Checkers');
+        return [...dataPart, ...checkerPart];
+      });
+    }
+  };
+
+  const refreshPricing = async () => {
+    const [pricingRes, chkRes] = await Promise.all([
+      fetchRetailPricing().catch(() => null),
+      fetchCheckerProducts().catch(() => null),
+    ]);
+    if (pricingRes?.ok && pricingRes.data) {
+      if (pricingRes.data.prices) {
+        setRetailPriceMap(pricingRes.data.prices);
+      }
+      setCheckerPriceMap(pricingRes.data.checkerPrices ?? {});
+    }
+    if (chkRes?.ok && Array.isArray(chkRes.payload.data) && chkRes.payload.data.length > 0) {
+      setCheckerProducts(chkRes.payload.data);
+      const nextCheckerPlans: BundlePlan[] = chkRes.payload.data.map((prod) => ({
+        id: `chk-${String(prod.name).toLowerCase()}`,
+        network: 'Checkers' as const,
+        label: `${prod.name} Checker`,
+        gb: 0,
+        price: Number(prod.price),
+        validity: prod.inStock ? `${prod.stockCount} in stock` : 'Out of stock',
+        subtitle: prod.description || `${prod.name} result checker card`,
+        tag: prod.inStock ? undefined : 'Out of stock',
+        inStock: prod.inStock === true && Number(prod.stockCount) > 0,
+      }));
+      setLivePlans((prev) => [
+        ...prev.filter((p) => p.network !== 'Checkers'),
+        ...nextCheckerPlans,
+      ]);
+    }
+  };
+
   useEffect(() => {
     fetchRetailPricing().then((pricingRes) => {
-      if (pricingRes.ok && pricingRes.data?.prices) {
-        setRetailPriceMap(pricingRes.data.prices);
+      if (pricingRes.ok && pricingRes.data) {
+        if (pricingRes.data.prices) {
+          setRetailPriceMap(pricingRes.data.prices);
+        }
+        if (pricingRes.data.checkerPrices) {
+          setCheckerPriceMap(pricingRes.data.checkerPrices);
+        }
       }
     });
 
@@ -655,6 +758,7 @@ export default function App() {
     const availabilityInterval = setInterval(() => {
       if (!document.hidden) {
         void loadServiceAvailability();
+        void refreshLiveStockOnly();
       }
     }, 30_000);
 
@@ -830,10 +934,111 @@ export default function App() {
     };
   }, [authReady, firebaseUser, googleAuthPending]);
 
+  const supportAccountId = useMemo(() => {
+    if (firebaseUser?.uid) return firebaseUser.uid;
+    const email = state.profile.email.trim().toLowerCase();
+    if (email) return email;
+    const phone = state.profile.phone.trim();
+    if (phone) return phone;
+    return guestAccountId;
+  }, [firebaseUser?.uid, state.profile.email, state.profile.phone, guestAccountId]);
+
+  const lastSyncRef = useRef<string>('');
+  const applyOrderStatusOverrides = (overrides: Record<string, string>) => {
+    if (!overrides || Object.keys(overrides).length === 0) return;
+    setState((prev) => {
+      let changed = false;
+      const nextOrders = prev.orders.map((order) => {
+        const nextStatus =
+          overrides[order.id] ||
+          (order.orderReference ? overrides[order.orderReference] : undefined);
+        if (nextStatus && nextStatus !== order.status) {
+          changed = true;
+          return { ...order, status: nextStatus as OrderRecord['status'] };
+        }
+        return order;
+      });
+      return changed ? { ...prev, orders: nextOrders } : prev;
+    });
+  };
+
+  const syncAccountSnapshotToServer = async (force = false) => {
+    if (!supportAccountId) return;
+    const hasMeaningfulIdentity = Boolean(
+      firebaseUser?.uid ||
+      state.profile.email.trim() ||
+      state.profile.phone.trim() ||
+      state.orders.length > 0 ||
+      state.transactions.length > 0
+    );
+    if (!hasMeaningfulIdentity) return;
+    const payload = {
+      accountId: supportAccountId,
+      name: state.profile.name || 'Customer',
+      email: state.profile.email || '',
+      phone: state.profile.phone || '',
+      orders: state.orders,
+      transactions: state.transactions,
+    };
+    const fingerprint = JSON.stringify({
+      accountId: payload.accountId,
+      name: payload.name,
+      email: payload.email,
+      phone: payload.phone,
+      orders: payload.orders.map((o) => `${o.id}:${o.status}:${o.amount}:${o.gb}`),
+      transactions: payload.transactions.map((t) => `${t.reference || t.id}:${t.amount}:${t.type}`),
+    });
+    if (!force && fingerprint === lastSyncRef.current) return;
+    lastSyncRef.current = fingerprint;
+    try {
+      const res = await fetch('/api/accounts/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        status?: string;
+        data?: { orderStatusOverrides?: Record<string, string> };
+      } | null;
+      if (res.ok && json?.data?.orderStatusOverrides) {
+        applyOrderStatusOverrides(json.data.orderStatusOverrides);
+      }
+    } catch {
+      // Allow retry on next state change
+      lastSyncRef.current = '';
+    }
+  };
+
+  useEffect(() => {
+    if (!authReady) return;
+    const timer = window.setTimeout(() => {
+      void syncAccountSnapshotToServer(false);
+    }, 350);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authReady, supportAccountId, state.profile.name, state.profile.email, state.profile.phone, state.orders, state.transactions]);
+
   const customerDisplayPlans = useMemo(() => {
-    if (Object.keys(retailPriceMap).length === 0) return livePlans;
+    const hasBundleOverrides = Object.keys(retailPriceMap).length > 0;
+    const hasCheckerOverrides = Object.keys(checkerPriceMap).length > 0;
+    if (!hasBundleOverrides && !hasCheckerOverrides) return livePlans;
     return livePlans.map((plan) => {
-      if (plan.network === 'Checkers') return plan;
+      if (plan.network === 'Checkers') {
+        if (!hasCheckerOverrides) return plan;
+        const rawKey = plan.label.replace(/\s*checker\s*$/i, '').trim().toUpperCase();
+        const checkerPrice =
+          checkerPriceMap[rawKey] ??
+          checkerPriceMap[rawKey.replace(/\s+/g, '_')] ??
+          checkerPriceMap[plan.id.replace(/^chk-/i, '').toUpperCase()];
+        if (
+          typeof checkerPrice === 'number' &&
+          Number.isFinite(checkerPrice) &&
+          checkerPrice > 0
+        ) {
+          return { ...plan, price: checkerPrice };
+        }
+        return plan;
+      }
       const prefix = plan.network === 'ATigo' ? 'ATIGO' : plan.network.toUpperCase();
       const retail = retailPriceMap[`${prefix}:${plan.gb}`];
       if (typeof retail === 'number' && Number.isFinite(retail) && retail > 0) {
@@ -841,7 +1046,7 @@ export default function App() {
       }
       return plan;
     });
-  }, [livePlans, retailPriceMap]);
+  }, [livePlans, retailPriceMap, checkerPriceMap]);
 
   const handleCustomerOrderFulfilled = (summary: CustomerOrderSummary) => {
     const orderRecord: OrderRecord = {
@@ -1397,6 +1602,15 @@ export default function App() {
     }));
   };
 
+  const handleMarkOneRead = (id: string) => {
+    setState((prev) => ({
+      ...prev,
+      notifications: prev.notifications.map((n) =>
+        n.id === id ? { ...n, read: true } : n
+      ),
+    }));
+  };
+
   const handleUpdateOrderStatus = (reference: string, data: OrderStatusData) => {
     const refLower = reference.trim().toLowerCase();
     setState((prev) => ({
@@ -1575,22 +1789,13 @@ export default function App() {
         onToggleColorMode={toggleColorMode}
         onNavigate={(view) => {
           setWhatsAppOpen(false);
-          setChatOpen(false);
-          setActiveView(view);
+          navigateToView(view);
         }}
         onOpenDeposit={() => openDepositPage()}
         onOpenProfile={() => setProfileOpen(true)}
         onOpenHelp={() => setHelpOpen(true)}
-        onOpenWhatsApp={() => {
-          setChatOpen(false);
-          setWhatsAppOpen((prev) => !prev);
-        }}
-        onOpenChat={() => {
-          setWhatsAppOpen(false);
-          setChatOpen((prev) => !prev);
-        }}
+        onOpenWhatsApp={() => setWhatsAppOpen((prev) => !prev)}
         notifications={state.notifications}
-        onMarkAllRead={handleMarkAllRead}
         balance={state.balance}
         userName={state.profile.name}
         onSignOut={() => void handleFirebaseSignOut()}
@@ -1640,6 +1845,10 @@ export default function App() {
               onOpenDeposit={() => openDepositPage()}
               onNavigate={setActiveView}
               onOpenHelp={() => setHelpOpen(true)}
+              onOpenAdmin={() => {
+                setActiveView('admin');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
             />
 
             <NetworkOrderGrid
@@ -1780,10 +1989,10 @@ export default function App() {
             onOpenHelp={() => setHelpOpen(true)}
             onOpenChat={() => {
               setWhatsAppOpen(false);
-              setChatOpen(true);
+              navigateToView('chat');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
             onOpenWhatsApp={() => {
-              setChatOpen(false);
               setWhatsAppOpen(true);
             }}
             onConfirmDeposit={handleConfirmDeposit}
@@ -1794,7 +2003,7 @@ export default function App() {
           <div className="space-y-4">
             <button
               type="button"
-              onClick={() => setActiveView('dashboard')}
+              onClick={() => navigateToView('dashboard')}
               className="inline-flex items-center gap-2 text-sm font-semibold text-slate-300 hover:text-white cursor-pointer"
             >
               <ArrowLeft className="w-4 h-4" />
@@ -1805,6 +2014,50 @@ export default function App() {
               onRefresh={handleRefreshServiceAvailability}
             />
           </div>
+        )}
+        {activeView === 'notifications' && (
+          <NotificationsView
+            notifications={state.notifications}
+            onBack={() => {
+              navigateToView('dashboard');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onMarkAllRead={handleMarkAllRead}
+            onMarkOneRead={handleMarkOneRead}
+          />
+        )}
+        {activeView === 'chat' && (
+          <LiveChatView
+            accountId={supportAccountId}
+            userName={state.profile.name}
+            userEmail={state.profile.email}
+            userPhone={state.profile.phone}
+            onBack={() => {
+              navigateToView('dashboard');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onOpenWhatsApp={() => setWhatsAppOpen(true)}
+            onOpenInfoPages={() => {
+              navigateToView('about');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+          />
+        )}
+        {activeView === 'admin' && (
+          <AdminPanelView
+            onBack={() => {
+              setActiveView('dashboard');
+              void refreshPricing();
+              void syncAccountSnapshotToServer(true);
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onPricingChanged={() => {
+              void refreshPricing();
+            }}
+            onOrderStatusChanged={() => {
+              void syncAccountSnapshotToServer(true);
+            }}
+          />
         )}
         {isInfoPage(activeView) && (
           <InfoPagesView
@@ -1819,10 +2072,10 @@ export default function App() {
             }}
             onOpenChat={() => {
               setWhatsAppOpen(false);
-              setChatOpen(true);
+              navigateToView('chat');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
             onOpenWhatsApp={() => {
-              setChatOpen(false);
               setWhatsAppOpen(true);
             }}
           />
@@ -1834,7 +2087,6 @@ export default function App() {
         onSelectNetwork={handleSelectNetwork}
         onOpenProfile={() => setProfileOpen(true)}
         onOpenWhatsApp={() => {
-          setChatOpen(false);
           setWhatsAppOpen(true);
         }}
         onOpenInfo={(doc) => {
@@ -1848,13 +2100,12 @@ export default function App() {
       />
 
       {whatsAppOpen && <WhatsAppPopover onClose={() => setWhatsAppOpen(false)} />}
-      {chatOpen && <LiveChatPanel onClose={() => setChatOpen(false)} />}
 
       {selectedNetwork && (
         <OrderModal
           network={selectedNetwork}
           balance={state.balance}
-          plans={livePlans}
+          plans={customerDisplayPlans}
           checkerProducts={checkerProducts}
           defaultPhone={state.profile.phone}
           apiConfigured={apiConfigured}

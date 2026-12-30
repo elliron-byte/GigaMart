@@ -26,6 +26,9 @@ export type ActiveView =
   | 'bulk'
   | 'deposit'
   | 'status'
+  | 'notifications'
+  | 'chat'
+  | 'admin'
   | 'about'
   | 'faqs'
   | 'terms'
@@ -43,6 +46,7 @@ export interface BundlePlan {
   subtitle?: string;
   category?: 'standard' | 'mashup' | 'pack890';
   tag?: string;
+  inStock?: boolean;
 }
 
 export interface OrderRecord {
@@ -121,7 +125,12 @@ export interface AppState {
 
 export type ServiceNetworkKey = 'MTN' | 'ATigo' | 'Telecel';
 
-export type ServiceAvailabilityState = 'operational' | 'maintenance' | 'degraded' | 'unknown';
+export type ServiceAvailabilityState =
+  | 'operational'
+  | 'out_of_stock'
+  | 'maintenance'
+  | 'degraded'
+  | 'unknown';
 
 export interface NetworkServiceStatus {
   network: ServiceNetworkKey;
@@ -137,11 +146,20 @@ export interface NetworkServiceStatus {
   latencyMs: number | null;
   source: 'monitor' | 'purchase' | 'startup';
   packageCount: number | null;
+  inStockCount?: number | null;
+  outOfStockCount?: number | null;
+  bundles?: Record<string, boolean>;
   consecutiveFailures: number;
 }
 
 export interface ServiceAvailabilitySnapshot {
-  overall: 'operational' | 'partial_maintenance' | 'all_maintenance' | 'degraded';
+  overall:
+    | 'operational'
+    | 'partial_maintenance'
+    | 'all_maintenance'
+    | 'partial_unavailable'
+    | 'all_unavailable'
+    | 'degraded';
   apiConfigured: boolean;
   pollIntervalMs: number;
   networks: Record<ServiceNetworkKey, NetworkServiceStatus>;

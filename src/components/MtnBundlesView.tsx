@@ -90,7 +90,26 @@ export function MtnBundlesView({
   const [countdown, setCountdown] = useState(getTimeLeftToDec31);
   const [refreshing, setRefreshing] = useState(false);
   const isMaintenance = serviceStatus?.status === 'maintenance';
+  const isOutOfStockNet = serviceStatus?.status === 'out_of_stock';
   const isDegraded = serviceStatus?.status === 'degraded';
+  const isUnknown = !serviceStatus || serviceStatus.status === 'unknown';
+  const isNetworkBlocked =
+    isMaintenance || isOutOfStockNet || isDegraded || isUnknown || !serviceStatus?.purchasable;
+
+  const getBundleAvailability = (
+    plan: BundlePlan
+  ): 'available' | 'maintenance' | 'out_of_stock' | 'unavailable' | 'checking' => {
+    if (isMaintenance) return 'maintenance';
+    if (isOutOfStockNet) return 'out_of_stock';
+    if (isDegraded) return 'unavailable';
+    if (isUnknown) return 'checking';
+    if (!serviceStatus?.purchasable) return 'out_of_stock';
+    const bundlesMap = serviceStatus.bundles;
+    if (bundlesMap && Object.keys(bundlesMap).length > 0) {
+      return bundlesMap[String(plan.gb)] === true ? 'available' : 'out_of_stock';
+    }
+    return plan.inStock === true ? 'available' : 'out_of_stock';
+  };
 
   // Inline Number Verifier
   const [verifyOpen, setVerifyOpen] = useState(false);
@@ -226,7 +245,7 @@ export function MtnBundlesView({
   };
 
   const openBuySheet = (plan: BundlePlan, phoneOverride?: string) => {
-    if (isMaintenance) return;
+    if (getBundleAvailability(plan) !== 'available') return;
     if (phoneOverride) {
       setPrefillPhone(phoneOverride);
       setExpandedPlanId(plan.id);
@@ -237,11 +256,22 @@ export function MtnBundlesView({
   };
 
   useEffect(() => {
-    if (isMaintenance) {
+    if (isNetworkBlocked) {
       setExpandedPlanId(null);
       setPaymentTarget(null);
+      return;
     }
-  }, [isMaintenance]);
+    if (expandedPlanId) {
+      const target = mtnPlans.find((p) => p.id === expandedPlanId);
+      if (!target || getBundleAvailability(target) !== 'available') {
+        setExpandedPlanId(null);
+      }
+    }
+    if (paymentTarget && getBundleAvailability(paymentTarget.plan) !== 'available') {
+      setPaymentTarget(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isNetworkBlocked, serviceStatus, mtnPlans, expandedPlanId, paymentTarget]);
 
   return (
     <div className="space-y-3.5 sm:space-y-4">
@@ -299,16 +329,24 @@ export function MtnBundlesView({
                 className={`w-2 h-2 rounded-full ${
                   isMaintenance
                     ? 'bg-amber-300'
+                    : isOutOfStockNet
+                    ? 'bg-rose-400'
                     : isDegraded
                     ? 'bg-sky-300'
+                    : isUnknown
+                    ? 'bg-slate-300'
                     : 'bg-[#22c55e]'
                 }`}
                 aria-hidden="true"
               />
               {isMaintenance
                 ? 'Under Maintenance'
+                : isOutOfStockNet
+                ? 'Out of Stock'
                 : isDegraded
-                ? 'Status Check Delayed'
+                ? 'Availability Unavailable'
+                : isUnknown
+                ? 'Checking Stock...'
                 : 'In Stock'}
             </span>
           </div>
@@ -423,7 +461,7 @@ export function MtnBundlesView({
                     )}
                   </div>
                 </div>
-                {verifyResult.kind === 'activate_first' && !isMaintenance && (
+                {verifyResult.kind === 'activate_first' && !isNetworkBlocked && (
                   <button
                     type="button"
                     onClick={() => {
@@ -655,17 +693,49 @@ export function MtnBundlesView({
       {/* 6. Bright Yellow MTN Bundle Cards Grid with Inline Dropdown */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 grid-flow-dense gap-3 sm:gap-4 pt-1">
         {mtnPlans.map((plan) => {
-          const isExpanded = !isMaintenance && expandedPlanId === plan.id;
+          const avail = getBundleAvailability(plan);
+          const isUnavailable = avail !== 'available';
+          const isExpanded = !isUnavailable && expandedPlanId === plan.id;
+          const badgeLabel =
+            avail === 'out_of_stock'
+              ? 'Out of Stock'
+              : avail === 'checking'
+              ? 'Checking...'
+              : 'Unavailable';
+          const subLabel =
+            avail === 'out_of_stock'
+              ? 'Currently out of stock'
+              : avail === 'checking'
+              ? 'Checking live stock'
+              : avail === 'maintenance'
+              ? 'Under maintenance'
+              : 'Temporarily unavailable';
+          const borderTint =
+            avail === 'out_of_stock'
+              ? 'border-rose-500/35'
+              : avail === 'maintenance'
+              ? 'border-amber-500/30'
+              : avail === 'checking'
+              ? 'border-white/10'
+              : 'border-sky-500/30';
+          const textTint =
+            avail === 'out_of_stock'
+              ? 'text-rose-300'
+              : avail === 'maintenance'
+              ? 'text-amber-300'
+              : avail === 'checking'
+              ? 'text-slate-300'
+              : 'text-sky-300';
           return (
             <Fragment key={plan.id}>
               <button
                 type="button"
-                disabled={isMaintenance}
+                disabled={isUnavailable}
                 onClick={() => openBuySheet(plan)}
                 aria-expanded={isExpanded}
                 className={`group text-left rounded-[16px] p-4 sm:p-5 shadow-lg shadow-black/20 flex flex-col justify-between transition-all duration-150 ${
-                  isMaintenance
-                    ? 'bg-[#1c2330] border border-amber-500/30 opacity-70 cursor-not-allowed'
+                  isUnavailable
+                    ? `bg-[#1c2330] border ${borderTint} opacity-75 cursor-not-allowed`
                     : isExpanded
                     ? 'bg-gradient-to-br from-[#ffd000] via-[#ffc400] to-[#ffb700] ring-2 ring-white/80 cursor-pointer'
                     : 'bg-gradient-to-br from-[#ffd000] via-[#ffc400] to-[#ffb700] hover:-translate-y-0.5 hover:brightness-[1.03] active:translate-y-0 cursor-pointer'
@@ -674,20 +744,20 @@ export function MtnBundlesView({
                 <div className="flex items-center justify-between">
                   <div
                     className={`w-[38px] h-[22px] rounded-full border-[1.8px] flex items-center justify-center ${
-                      isMaintenance ? 'border-slate-400' : 'border-[#0a0a0a]'
+                      isUnavailable ? 'border-slate-400' : 'border-[#0a0a0a]'
                     }`}
                   >
                     <span
                       className={`text-[9.5px] font-black leading-none ${
-                        isMaintenance ? 'text-slate-300' : 'text-[#0a0a0a]'
+                        isUnavailable ? 'text-slate-300' : 'text-[#0a0a0a]'
                       }`}
                     >
                       MTN
                     </span>
                   </div>
-                  {isMaintenance ? (
-                    <span className="text-[10px] font-extrabold text-amber-300 uppercase tracking-wide">
-                      Unavailable
+                  {isUnavailable ? (
+                    <span className={`text-[10px] font-extrabold ${textTint} uppercase tracking-wide`}>
+                      {badgeLabel}
                     </span>
                   ) : (
                     <span className="w-7 h-7 rounded-full bg-black/10 group-hover:bg-black/15 flex items-center justify-center text-[#0a0a0a] transition-colors">
@@ -703,30 +773,30 @@ export function MtnBundlesView({
                 <div className="mt-4">
                   <p
                     className={`text-[24px] sm:text-[26px] font-extrabold tracking-tight leading-none ${
-                      isMaintenance ? 'text-slate-200' : 'text-[#0a0a0a]'
+                      isUnavailable ? 'text-slate-200' : 'text-[#0a0a0a]'
                     }`}
                   >
                     {plan.label}
                   </p>
                   <p
                     className={`text-[12px] font-medium mt-1.5 ${
-                      isMaintenance ? 'text-amber-300/90' : 'text-[#0a0a0a]/65'
+                      isUnavailable ? `${textTint}/90` : 'text-[#0a0a0a]/65'
                     }`}
                   >
-                    {isMaintenance ? 'Temporarily unavailable' : (plan.subtitle ?? 'MTN Bundle')}
+                    {isUnavailable ? subLabel : (plan.subtitle ?? 'MTN Bundle')}
                   </p>
                 </div>
 
                 <div className="mt-4 flex items-baseline justify-between gap-2">
                   <div className="flex items-baseline gap-1.5 min-w-0 tabular-nums">
-                    {!isMaintenance && plan.originalPrice !== undefined && (
+                    {!isUnavailable && plan.originalPrice !== undefined && (
                       <span className="text-[12px] font-semibold text-[#b91c1c]/80 line-through">
                         ₵{plan.originalPrice.toFixed(2)}
                       </span>
                     )}
                     <span
                       className={`text-[19px] sm:text-[21px] font-extrabold leading-none ${
-                        isMaintenance ? 'text-slate-300' : 'text-[#0a0a0a]'
+                        isUnavailable ? 'text-slate-300' : 'text-[#0a0a0a]'
                       }`}
                     >
                       ₵{plan.price.toFixed(2)}
@@ -734,7 +804,7 @@ export function MtnBundlesView({
                   </div>
                   <span
                     className={`text-[11px] sm:text-[11.5px] font-medium whitespace-nowrap shrink-0 ${
-                      isMaintenance ? 'text-slate-400' : 'text-[#0a0a0a]/65'
+                      isUnavailable ? 'text-slate-400' : 'text-[#0a0a0a]/65'
                     }`}
                   >
                     {plan.validity}
