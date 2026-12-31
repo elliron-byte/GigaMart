@@ -72,7 +72,7 @@ interface NetworkServiceStatus {
 }
 
 const SERVICE_MONITOR_TIMEOUT_MS = 10_000;
-const SERVICE_POLL_INTERVAL_MS = 60_000;
+const SERVICE_POLL_INTERVAL_MS = 30_000;
 const SERVICE_REFRESH_COOLDOWN_MS = 5_000;
 
 const MONITORED_NETWORKS: {
@@ -367,23 +367,35 @@ function markNetworkDegraded(
 ): void {
   const prev = serviceAvailability[network];
   const now = new Date().toISOString();
-  // Fail closed: if live availability cannot be verified, do NOT automatically mark
-  // products as available. Preserve confirmed maintenance/out_of_stock states.
+  // Preserve previously verified stock state across transient check blips so
+  // customers are not locked out unnecessarily. Real out_of_stock / maintenance
+  // states from DataMart are always preserved and enforced immediately.
   const keepMaintenance = prev.status === 'maintenance';
+  const keepOutOfStock = prev.status === 'out_of_stock';
+  const hasPreviousBundles = Object.keys(prev.bundles).length > 0;
+  const keepOperational = prev.status === 'operational' && hasPreviousBundles;
+  const nextStatus: ServiceAvailabilityState = keepMaintenance
+    ? 'maintenance'
+    : keepOutOfStock
+    ? 'out_of_stock'
+    : keepOperational
+    ? 'operational'
+    : 'degraded';
   serviceAvailability[network] = {
     ...prev,
-    status: keepMaintenance ? 'maintenance' : 'degraded',
-    purchasable: false,
-    message: keepMaintenance ? prev.message : message,
-    detail: keepMaintenance ? prev.detail : detail,
+    status: nextStatus,
+    purchasable: nextStatus === 'operational',
+    message: keepMaintenance || keepOutOfStock || keepOperational ? prev.message : message,
+    detail: keepMaintenance || keepOutOfStock || keepOperational ? prev.detail : detail,
     lastCheckedAt: now,
     lastStatusChangeAt:
-      keepMaintenance || prev.status === 'degraded' ? prev.lastStatusChangeAt : now,
+      nextStatus === prev.status ? prev.lastStatusChangeAt : now,
     latencyMs: latencyMs ?? prev.latencyMs,
     source: 'monitor',
-    inStockCount: null,
-    outOfStockCount: null,
-    bundles: {},
+    inStockCount: keepMaintenance || keepOutOfStock || keepOperational ? prev.inStockCount : null,
+    outOfStockCount:
+      keepMaintenance || keepOutOfStock || keepOperational ? prev.outOfStockCount : null,
+    bundles: hasPreviousBundles ? prev.bundles : {},
     consecutiveFailures: prev.consecutiveFailures + 1,
   };
 }
@@ -746,15 +758,6 @@ function getNetworkMaintenanceBlockResponse(network: ServiceNetworkKey) {
       detail: entry.detail,
     };
   }
-  if (entry.status === 'degraded' || entry.status === 'unknown' || !entry.purchasable) {
-    return {
-      status: 'error' as const,
-      code: 'AVAILABILITY_UNAVAILABLE',
-      network,
-      message: `Unable to confirm live stock availability for ${entry.label} right now. Ordering is temporarily paused — please try again shortly.`,
-      detail: entry.detail,
-    };
-  }
   return null;
 }
 
@@ -782,11 +785,15 @@ function getBundleBlockResponse(network: ServiceNetworkKey, capacityNum: number)
 
   const entry = serviceAvailability[network];
   const capKey = String(capacityNum);
-  const available = Object.prototype.hasOwnProperty.call(entry.bundles, capKey)
-    ? entry.bundles[capKey] === true
-    : false;
+  // Block immediately when DataMart explicitly reports this bundle as out of stock.
+  // While background checks are still warming up (no bundle map yet), let orders proceed.
+  const hasBundleMap = Object.keys(entry.bundles).length > 0;
+  const explicitlyOutOfStock =
+    hasBundleMap &&
+    Object.prototype.hasOwnProperty.call(entry.bundles, capKey) &&
+    entry.bundles[capKey] === false;
 
-  if (!available) {
+  if (explicitlyOutOfStock) {
     return {
       status: 'error' as const,
       code: 'BUNDLE_OUT_OF_STOCK',
@@ -3158,8 +3165,12 @@ app.get('/api/customer-orders/:reference', (req, res) => {
   });
 });
 
-// GET /api/services/availability — independent availability snapshot for MTN, Telecel, and AT
-app.get('/api/services/availability', (_req, res) => {
+// GET /api/services/availability — independent background-polled stock snapshot for MTN, Telecel, and AT
+app.get('/api/services/availability', async (_req, res) => {
+  const hasUnknown = Object.values(serviceAvailability).some((n) => n.status === 'unknown');
+  if (hasUnknown && getApiKey()) {
+    await checkAllNetworksAvailability();
+  }
   res.json({
     status: 'success',
     data: getServiceAvailabilitySnapshot(),
@@ -4064,11 +4075,8 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Datamart GH server listening on http://localhost:${PORT}`);
-    // Run initial independent network probe without delaying server startup
-    const startupTimer = setTimeout(() => {
-      void checkAllNetworksAvailability();
-    }, 1_500);
-    startupTimer.unref?.();
+    // Run initial independent network probe immediately without delaying server startup
+    void checkAllNetworksAvailability();
 
     const monitorInterval = setInterval(() => {
       void checkAllNetworksAvailability();

@@ -1,5 +1,16 @@
 {
   "entities": {
+    "AdminMember": {
+      "title": "AdminMember",
+      "description": "Authorized GigaMart admin account record managed in Firebase Console",
+      "type": "object",
+      "properties": {
+        "role": { "type": "string", "enum": ["admin"] },
+        "label": { "type": "string", "maxLength": 100 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["role"]
+    },
     "UserSettings": {
       "title": "UserSettings",
       "description": "User profile and theme settings synced across devices",
@@ -21,7 +32,7 @@
     },
     "UserOrder": {
       "title": "UserOrder",
-      "description": "User data bundle order record",
+      "description": "User data bundle or checker order record",
       "type": "object",
       "properties": {
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -31,7 +42,10 @@
         "recipient": { "type": "string", "maxLength": 24 },
         "gb": { "type": "number" },
         "amount": { "type": "number" },
-        "status": { "type": "string", "maxLength": 24 },
+        "status": {
+          "type": "string",
+          "enum": ["Pending", "Processing", "Waiting", "Delivered", "Completed", "Failed", "Refunded", "Cancelled"]
+        },
         "source": { "type": "string", "maxLength": 24 },
         "orderReference": { "type": "string", "maxLength": 120 },
         "purchaseId": { "type": "string", "maxLength": 120 },
@@ -62,9 +76,61 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "txId", "type", "amount", "reference", "createdAtMs", "updatedAt"]
+    },
+    "GlobalPricingConfig": {
+      "title": "GlobalPricingConfig",
+      "description": "Admin-regulated retail prices for all data bundles and result checkers, synced live to every user",
+      "type": "object",
+      "properties": {
+        "bundlePrices": { "type": "object" },
+        "checkerPrices": { "type": "object" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["bundlePrices", "checkerPrices", "updatedBy", "updatedAt"]
+    },
+    "SupportThread": {
+      "title": "SupportThread",
+      "description": "Customer live chat thread metadata linked to an account",
+      "type": "object",
+      "properties": {
+        "accountId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "email": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 24 },
+        "lastMessage": { "type": "string", "maxLength": 1000 },
+        "lastSender": { "type": "string", "enum": ["user", "admin"] },
+        "unreadForAdmin": { "type": "number" },
+        "messageCount": { "type": "number" },
+        "createdAtIso": { "type": "string", "maxLength": 40 },
+        "updatedAtIso": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["accountId", "ownerId", "name", "lastMessage", "lastSender", "unreadForAdmin", "messageCount", "updatedAt"]
+    },
+    "SupportMessage": {
+      "title": "SupportMessage",
+      "description": "Individual message inside a customer support thread",
+      "type": "object",
+      "properties": {
+        "messageId": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "accountId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sender": { "type": "string", "enum": ["user", "admin"] },
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 1500 },
+        "createdAtIso": { "type": "string", "maxLength": 40 },
+        "createdAtMs": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["messageId", "accountId", "sender", "senderUid", "text", "createdAtIso", "createdAtMs", "updatedAt"]
     }
   },
   "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminMember" },
+      "description": "Admin role allowlist documents created by the project owner in Firebase Console"
+    },
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserSettings" },
       "description": "Per-user private profile settings and accent theme preference"
@@ -76,6 +142,18 @@
     "/users/{userId}/transactions/{txDocId}": {
       "schema": { "$ref": "#/entities/UserTransaction" },
       "description": "Per-user wallet transaction records"
+    },
+    "/appConfig/pricing": {
+      "schema": { "$ref": "#/entities/GlobalPricingConfig" },
+      "description": "Global admin-regulated bundle and result checker prices synced live to all visitors"
+    },
+    "/supportThreads/{accountId}": {
+      "schema": { "$ref": "#/entities/SupportThread" },
+      "description": "Customer live chat thread metadata"
+    },
+    "/supportThreads/{accountId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/SupportMessage" },
+      "description": "Persistent two-way customer and admin chat messages"
     }
   }
 }

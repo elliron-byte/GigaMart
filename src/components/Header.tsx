@@ -8,7 +8,6 @@ import {
   Package,
   FileText,
   Layers,
-  Activity,
   HelpCircle,
   User,
   Wallet,
@@ -94,7 +93,6 @@ export function Header({
     { id: 'orders', label: 'Orders', icon: Package },
     { id: 'transactions', label: 'Transactions', icon: FileText },
     { id: 'bulk', label: 'Bulk Orders', icon: Layers },
-    { id: 'status', label: 'Network Status', icon: Activity },
   ];
 
   const handleNavClick = (view: ActiveView) => {

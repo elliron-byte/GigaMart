@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
@@ -25,6 +25,19 @@ import {
   Wallet,
 } from 'lucide-react';
 import { DeliveryTrackerData, formatNetworkCode } from '../lib/datamartApi';
+import {
+  checkIsFirebaseAdmin,
+  getCurrentFirebaseUid,
+  loadAllFirebaseAccounts,
+  loadFirebaseAccountDetail,
+  loadGlobalPricingFromFirebase,
+  markSupportThreadReadInFirebase,
+  saveGlobalPricingToFirebase,
+  sendSupportMessageToFirebase,
+  subscribeAllSupportThreads,
+  subscribeSupportMessages,
+  updateOrderStatusInFirebase,
+} from '../lib/firebaseSync';
 
 const ORDER_STATUS_OPTIONS = [
   'Pending',
@@ -64,6 +77,7 @@ interface AdminOrderRecord {
   updatedAt?: string;
   source?: string;
   orderReference?: string;
+  docId?: string;
 }
 
 interface AdminTxRecord {
@@ -193,6 +207,13 @@ export function AdminPanelView({
   const [trackerError, setTrackerError] = useState('');
   const [refreshing, setRefreshing] = useState(false);
   const [bannerNotice, setBannerNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [fbAdminStatus, setFbAdminStatus] = useState<'checking' | 'connected' | 'needs_setup'>('checking');
+  const [fbUid] = useState<string>(() => getCurrentFirebaseUid() || '');
+  const [uidCopied, setUidCopied] = useState(false);
+  const [fbBundleOverrides, setFbBundleOverrides] = useState<Record<string, number>>({});
+  const [fbCheckerOverrides, setFbCheckerOverrides] = useState<Record<string, number>>({});
+  const serverThreadsRef = useRef<AdminMessageThread[]>([]);
+  const [fbThreadsList, setFbThreadsList] = useState<AdminMessageThread[]>([]);
 
   const flashNotice = (kind: 'ok' | 'err', text: string) => {
     setBannerNotice({ kind, text });
@@ -244,57 +265,237 @@ export function AdminPanelView({
 
   const loadAccounts = async () => {
     if (!token) return;
-    const res = await adminFetch('/api/admin/accounts');
-    if (!res.ok) return;
-    const json = (await res.json()) as { status: string; data?: AdminAccountSummary[] };
-    if (json.status === 'success' && Array.isArray(json.data)) {
-      setAccounts(json.data);
+    const [serverRes, fbRes] = await Promise.all([
+      adminFetch('/api/admin/accounts').catch(() => null),
+      loadAllFirebaseAccounts().catch(() => ({ ok: false as const, permissionDenied: true })),
+    ]);
+
+    const merged = new Map<string, AdminAccountSummary>();
+
+    if (serverRes && serverRes.ok) {
+      const json = (await serverRes.json()) as { status: string; data?: AdminAccountSummary[] };
+      if (json.status === 'success' && Array.isArray(json.data)) {
+        for (const a of json.data) {
+          merged.set(a.accountId, a);
+        }
+      }
     }
+
+    if (fbRes.ok && Array.isArray(fbRes.data)) {
+      setFbAdminStatus('connected');
+      for (const fa of fbRes.data) {
+        const prev = merged.get(fa.accountId);
+        merged.set(fa.accountId, {
+          ...fa,
+          ordersCount: Math.max(fa.ordersCount, prev?.ordersCount ?? 0),
+          totalDeposited: Math.max(fa.totalDeposited, prev?.totalDeposited ?? 0),
+          totalGbSold: Math.max(fa.totalGbSold, prev?.totalGbSold ?? 0),
+          totalSpent: Math.max(fa.totalSpent, prev?.totalSpent ?? 0),
+          messagesCount: Math.max(fa.messagesCount, prev?.messagesCount ?? 0),
+          unreadMessagesCount: Math.max(fa.unreadMessagesCount, prev?.unreadMessagesCount ?? 0),
+        });
+      }
+    } else if (fbRes.permissionDenied) {
+      setFbAdminStatus('needs_setup');
+    }
+
+    setAccounts(
+      Array.from(merged.values()).sort(
+        (a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt)
+      )
+    );
   };
 
   const loadAccountDetail = async (id: string) => {
     if (!token || !id) return;
     setDetailLoading(true);
     try {
-      const res = await adminFetch(`/api/admin/accounts/${encodeURIComponent(id)}`);
-      if (!res.ok) return;
-      const json = (await res.json()) as { status: string; data?: AdminAccountDetail };
-      if (json.status === 'success' && json.data) {
-        setAccountDetail(json.data);
+      const [serverRes, fbRes] = await Promise.all([
+        adminFetch(`/api/admin/accounts/${encodeURIComponent(id)}`).catch(() => null),
+        loadFirebaseAccountDetail(id).catch(() => ({ ok: false as const, permissionDenied: true })),
+      ]);
+
+      let serverData: AdminAccountDetail | null = null;
+      if (serverRes && serverRes.ok) {
+        const json = (await serverRes.json()) as { status: string; data?: AdminAccountDetail };
+        if (json.status === 'success' && json.data) serverData = json.data;
+      }
+
+      if (fbRes.ok && fbRes.data) {
+        setFbAdminStatus('connected');
+        const fd = fbRes.data;
+        const orderMap = new Map<string, AdminOrderRecord>();
+        for (const o of serverData?.orders ?? []) {
+          orderMap.set(o.id, o);
+        }
+        for (const fo of fd.orders) {
+          const prev = orderMap.get(fo.id);
+          orderMap.set(fo.id, { ...prev, ...fo, docId: fo.docId });
+        }
+        const mergedOrders = Array.from(orderMap.values()).sort(
+          (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
+        );
+
+        const txMap = new Map<string, AdminTxRecord>();
+        for (const t of serverData?.transactions ?? []) {
+          txMap.set(t.reference || t.id, t);
+        }
+        for (const ft of fd.transactions) {
+          txMap.set(ft.reference || ft.id, ft);
+        }
+        const mergedTx = Array.from(txMap.values()).sort(
+          (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
+        );
+
+        const msgMap = new Map<string, AdminMessage>();
+        for (const m of serverData?.messages ?? []) {
+          msgMap.set(m.id, m);
+        }
+        for (const fm of fd.messages) {
+          msgMap.set(fm.id, {
+            id: fm.id,
+            from: fm.from,
+            text: fm.text,
+            createdAt: fm.createdAt,
+            readByAdmin: true,
+          });
+        }
+        const mergedMsgs = Array.from(msgMap.values()).sort(
+          (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)
+        );
+
+        let totalGbSold = 0;
+        let totalSpent = 0;
+        for (const o of mergedOrders) {
+          const st = o.status.toLowerCase();
+          if (st !== 'failed' && st !== 'cancelled' && st !== 'refunded') {
+            totalGbSold += Number(o.gb ?? 0);
+            totalSpent += Number(o.amount ?? 0);
+          }
+        }
+        let totalDeposited = 0;
+        for (const t of mergedTx) {
+          if (t.type === 'deposit') totalDeposited += Number(t.amount ?? 0);
+        }
+
+        setAccountDetail({
+          accountId: fd.accountId,
+          name: fd.name || serverData?.name || 'Customer',
+          email: fd.email || serverData?.email || '',
+          phone: fd.phone || serverData?.phone || '',
+          createdAt: fd.createdAt || serverData?.createdAt || new Date().toISOString(),
+          lastSeenAt: fd.lastSeenAt || serverData?.lastSeenAt || new Date().toISOString(),
+          totalDeposited: Number(totalDeposited.toFixed(2)),
+          totalGbSold: Number(totalGbSold.toFixed(2)),
+          totalSpent: Number(totalSpent.toFixed(2)),
+          ordersCount: mergedOrders.length,
+          messagesCount: mergedMsgs.length,
+          unreadMessagesCount: serverData?.unreadMessagesCount ?? 0,
+          orders: mergedOrders,
+          transactions: mergedTx,
+          messages: mergedMsgs,
+        });
+        return;
+      }
+
+      if (fbRes.permissionDenied) {
+        setFbAdminStatus('needs_setup');
+      }
+      if (serverData) {
+        setAccountDetail(serverData);
       }
     } finally {
       setDetailLoading(false);
     }
   };
 
+  const mergeThreadLists = (srv: AdminMessageThread[], fb: AdminMessageThread[]) => {
+    const map = new Map<string, AdminMessageThread>();
+    for (const t of srv) map.set(t.accountId, t);
+    for (const ft of fb) {
+      const prev = map.get(ft.accountId);
+      if (!prev) {
+        map.set(ft.accountId, ft);
+      } else {
+        const msgMap = new Map<string, AdminMessage>();
+        for (const m of prev.messages) msgMap.set(m.id, m);
+        for (const m of ft.messages) msgMap.set(m.id, m);
+        const combined = Array.from(msgMap.values()).sort(
+          (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)
+        );
+        const lastMessage = combined[combined.length - 1] ?? ft.lastMessage;
+        map.set(ft.accountId, {
+          ...prev,
+          name: ft.name || prev.name,
+          email: ft.email || prev.email,
+          phone: ft.phone || prev.phone,
+          unreadCount: Math.max(ft.unreadCount, prev.unreadCount),
+          totalCount: Math.max(combined.length, ft.totalCount, prev.totalCount),
+          lastMessage,
+          messages: combined,
+        });
+      }
+    }
+    const list = Array.from(map.values()).sort(
+      (a, b) =>
+        Date.parse(b.lastMessage?.createdAt || '') -
+        Date.parse(a.lastMessage?.createdAt || '')
+    );
+    setThreads(list);
+  };
+
   const loadMessages = async () => {
     if (!token) return;
-    const res = await adminFetch('/api/admin/messages');
-    if (!res.ok) return;
+    const res = await adminFetch('/api/admin/messages').catch(() => null);
+    if (!res || !res.ok) return;
     const json = (await res.json()) as { status: string; data?: AdminMessageThread[] };
     if (json.status === 'success' && Array.isArray(json.data)) {
-      setThreads(json.data);
+      serverThreadsRef.current = json.data;
+      mergeThreadLists(json.data, fbThreadsList);
     }
   };
 
   const loadPricing = async () => {
     if (!token) return;
-    const res = await adminFetch('/api/admin/pricing');
-    if (!res.ok) return;
+    const [res, fbPricingRes] = await Promise.all([
+      adminFetch('/api/admin/pricing').catch(() => null),
+      loadGlobalPricingFromFirebase().catch(() => ({ ok: false as const })),
+    ]);
+
+    const fbBundles = fbPricingRes.ok && fbPricingRes.data ? fbPricingRes.data.bundlePrices : {};
+    const fbCheckers = fbPricingRes.ok && fbPricingRes.data ? fbPricingRes.data.checkerPrices : {};
+    setFbBundleOverrides(fbBundles);
+    setFbCheckerOverrides(fbCheckers);
+
+    if (!res || !res.ok) return;
     const json = (await res.json()) as {
       status: string;
       data?: { bundles: AdminBundlePriceRow[]; checkers: AdminCheckerPriceRow[] };
     };
     if (json.status === 'success' && json.data) {
-      setBundles(json.data.bundles);
-      setCheckers(json.data.checkers);
+      const nextBundles = json.data.bundles.map((b) => {
+        const fbPrice = fbBundles[b.key];
+        if (typeof fbPrice === 'number' && Number.isFinite(fbPrice) && fbPrice > 0) {
+          return { ...b, effectivePrice: fbPrice, customOverride: fbPrice };
+        }
+        return b;
+      });
+      const nextCheckers = json.data.checkers.map((c) => {
+        const fbPrice = fbCheckers[c.name.toUpperCase()] ?? fbCheckers[c.name];
+        if (typeof fbPrice === 'number' && Number.isFinite(fbPrice) && fbPrice > 0) {
+          return { ...c, effectivePrice: fbPrice, customOverride: fbPrice };
+        }
+        return c;
+      });
+      setBundles(nextBundles);
+      setCheckers(nextCheckers);
       const bDrafts: Record<string, string> = {};
-      for (const b of json.data.bundles) {
+      for (const b of nextBundles) {
         bDrafts[b.key] = String(b.effectivePrice);
       }
       setBundleDrafts(bDrafts);
       const cDrafts: Record<string, string> = {};
-      for (const c of json.data.checkers) {
+      for (const c of nextCheckers) {
         cDrafts[c.name] = String(c.effectivePrice);
       }
       setCheckerDrafts(cDrafts);
@@ -339,17 +540,104 @@ export function AdminPanelView({
 
   useEffect(() => {
     if (!token) return;
+    void checkIsFirebaseAdmin().then((isAdm) => {
+      setFbAdminStatus(isAdm ? 'connected' : 'needs_setup');
+    });
     void refreshAll();
+    const unsubThreads = subscribeAllSupportThreads(
+      (fbThreads) => {
+        setFbAdminStatus('connected');
+        const mapped: AdminMessageThread[] = fbThreads.map((ft) => ({
+          accountId: ft.accountId,
+          name: ft.name,
+          email: ft.email,
+          phone: ft.phone,
+          unreadCount: ft.unreadForAdmin,
+          totalCount: ft.messageCount,
+          lastMessage: {
+            id: `last-${ft.accountId}`,
+            from: ft.lastSender,
+            text: ft.lastMessage,
+            createdAt: ft.updatedAtIso,
+            readByAdmin: ft.unreadForAdmin === 0,
+          },
+          messages: [],
+        }));
+        setFbThreadsList(mapped);
+        mergeThreadLists(serverThreadsRef.current, mapped);
+      },
+      (errInfo) => {
+        if (errInfo.permissionDenied) {
+          setFbAdminStatus('needs_setup');
+        }
+      }
+    );
+
     const interval = window.setInterval(() => {
       if (!document.hidden) {
         void loadAccounts();
         void loadMessages();
         if (activeTab === 'tracker') void loadTracker();
       }
-    }, 15_000);
-    return () => window.clearInterval(interval);
+    }, 20_000);
+    return () => {
+      unsubThreads();
+      window.clearInterval(interval);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, activeTab]);
+
+  useEffect(() => {
+    const activeChatId = selectedThreadId || selectedAccountId;
+    if (!token || !activeChatId) {
+      return;
+    }
+    const unsubMsgs = subscribeSupportMessages(
+      activeChatId,
+      (fbMsgs) => {
+        const mapped: AdminMessage[] = fbMsgs.map((m) => ({
+          id: m.id,
+          from: m.from,
+          text: m.text,
+          createdAt: m.createdAt,
+          readByAdmin: true,
+        }));
+        setThreads((prev) =>
+          prev.map((t) => {
+            if (t.accountId !== activeChatId) return t;
+            const msgMap = new Map<string, AdminMessage>();
+            for (const m of t.messages) msgMap.set(m.id, m);
+            for (const m of mapped) msgMap.set(m.id, m);
+            const combined = Array.from(msgMap.values()).sort(
+              (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)
+            );
+            return {
+              ...t,
+              messages: combined,
+              totalCount: Math.max(t.totalCount, combined.length),
+              lastMessage: combined[combined.length - 1] ?? t.lastMessage,
+            };
+          })
+        );
+        if (selectedAccountId === activeChatId) {
+          setAccountDetail((prev) => {
+            if (!prev || prev.accountId !== activeChatId) return prev;
+            const msgMap = new Map<string, AdminMessage>();
+            for (const m of prev.messages) msgMap.set(m.id, m);
+            for (const m of mapped) msgMap.set(m.id, m);
+            return {
+              ...prev,
+              messages: Array.from(msgMap.values()).sort(
+                (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)
+              ),
+            };
+          });
+        }
+      },
+      () => undefined
+    );
+    return () => unsubMsgs();
+  }, [token, selectedThreadId, selectedAccountId]);
 
   useEffect(() => {
     if (selectedAccountId && token) {
@@ -420,15 +708,33 @@ export function AdminPanelView({
   ) => {
     setStatusSavingId(orderId);
     try {
-      const res = await adminFetch(
-        `/api/admin/accounts/${encodeURIComponent(accountId)}/orders/${encodeURIComponent(orderId)}/status`,
-        {
-          method: 'PATCH',
-          body: JSON.stringify({ status: nextStatus }),
-        }
-      );
-      if (res.ok) {
-        flashNotice('ok', `Order status updated to ${nextStatus}.`);
+      const targetOrder = accountDetail?.orders.find((o) => o.id === orderId);
+      const docKey = targetOrder?.docId || targetOrder?.orderReference || orderId;
+      const [fbRes, res] = await Promise.all([
+        updateOrderStatusInFirebase(accountId, docKey, nextStatus).catch(() => ({
+          ok: false as const,
+          permissionDenied: true,
+        })),
+        adminFetch(
+          `/api/admin/accounts/${encodeURIComponent(accountId)}/orders/${encodeURIComponent(orderId)}/status`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({ status: nextStatus }),
+          }
+        ),
+      ]);
+      if (fbRes.ok) {
+        setFbAdminStatus('connected');
+      } else if (fbRes.permissionDenied) {
+        setFbAdminStatus('needs_setup');
+      }
+      if (res.ok || fbRes.ok) {
+        flashNotice(
+          'ok',
+          fbRes.ok
+            ? `Order status updated to ${nextStatus} (synced live in Firebase).`
+            : `Order status updated to ${nextStatus}.`
+        );
         await Promise.all([loadAccountDetail(accountId), loadAccounts()]);
         onOrderStatusChanged?.();
       } else {
@@ -446,17 +752,40 @@ export function AdminPanelView({
     if (fromDetail) setDetailReplySending(true);
     else setReplySending(true);
     try {
-      const res = await adminFetch(
-        `/api/admin/messages/${encodeURIComponent(accountId)}/reply`,
-        {
+      const targetMeta =
+        threads.find((t) => t.accountId === accountId) ??
+        accounts.find((a) => a.accountId === accountId);
+
+      const [fbRes, res] = await Promise.all([
+        sendSupportMessageToFirebase({
+          accountId,
+          sender: 'admin',
+          text: trimmed,
+          name: targetMeta?.name,
+          email: targetMeta?.email,
+          phone: targetMeta?.phone,
+        }).catch(() => ({ ok: false as const, permissionDenied: true })),
+        adminFetch(`/api/admin/messages/${encodeURIComponent(accountId)}/reply`, {
           method: 'POST',
           body: JSON.stringify({ text: trimmed }),
-        }
-      );
-      if (res.ok) {
+        }),
+      ]);
+
+      if (fbRes.ok) {
+        setFbAdminStatus('connected');
+      } else if (fbRes.permissionDenied) {
+        setFbAdminStatus('needs_setup');
+      }
+
+      if (res.ok || fbRes.ok) {
         if (fromDetail) setDetailReplyText('');
         else setReplyText('');
-        flashNotice('ok', 'Reply sent to customer.');
+        flashNotice(
+          'ok',
+          fbRes.ok
+            ? 'Reply saved in Firebase & sent live to customer.'
+            : 'Reply sent to customer.'
+        );
         await Promise.all([
           loadMessages(),
           loadAccounts(),
@@ -475,9 +804,12 @@ export function AdminPanelView({
     setSelectedThreadId(threadId);
     const thread = threads.find((t) => t.accountId === threadId);
     if (thread && thread.unreadCount > 0) {
-      await adminFetch(`/api/admin/messages/${encodeURIComponent(threadId)}/read`, {
-        method: 'POST',
-      });
+      await Promise.all([
+        markSupportThreadReadInFirebase(threadId),
+        adminFetch(`/api/admin/messages/${encodeURIComponent(threadId)}/read`, {
+          method: 'POST',
+        }).catch(() => null),
+      ]);
       await Promise.all([loadMessages(), loadAccounts()]);
     }
   };
@@ -486,14 +818,39 @@ export function AdminPanelView({
     setSavingPriceKey(key);
     try {
       const rawVal = bundleDrafts[key];
-      const payload = reset ? { key, price: null } : { key, price: Number(rawVal) };
+      const numericVal = Number(rawVal);
+      const payload = reset ? { key, price: null } : { key, price: numericVal };
       const res = await adminFetch('/api/admin/pricing/bundle', {
         method: 'PUT',
         body: JSON.stringify(payload),
       });
       const json = (await res.json().catch(() => null)) as { message?: string } | null;
-      if (res.ok) {
-        flashNotice('ok', reset ? `${key} reset to default price.` : `${key} price updated.`);
+
+      const nextBundleMap = { ...fbBundleOverrides };
+      if (reset) {
+        delete nextBundleMap[key];
+      } else if (Number.isFinite(numericVal) && numericVal > 0) {
+        nextBundleMap[key] = Number(numericVal.toFixed(2));
+      }
+      const fbRes = await saveGlobalPricingToFirebase({
+        bundlePrices: nextBundleMap,
+        checkerPrices: fbCheckerOverrides,
+      }).catch(() => ({ ok: false as const, permissionDenied: true }));
+
+      if (fbRes.ok) {
+        setFbBundleOverrides(nextBundleMap);
+        setFbAdminStatus('connected');
+      } else if (fbRes.permissionDenied) {
+        setFbAdminStatus('needs_setup');
+      }
+
+      if (res.ok || fbRes.ok) {
+        flashNotice(
+          'ok',
+          reset
+            ? `${key} reset to default price${fbRes.ok ? ' for all users' : ''}.`
+            : `${key} price updated${fbRes.ok ? ' live for all users in Firebase' : ''}.`
+        );
         await loadPricing();
         onPricingChanged();
       } else {
@@ -508,14 +865,41 @@ export function AdminPanelView({
     setSavingPriceKey(`CHK:${name}`);
     try {
       const rawVal = checkerDrafts[name];
-      const payload = reset ? { name, price: null } : { name, price: Number(rawVal) };
+      const numericVal = Number(rawVal);
+      const upperName = name.toUpperCase();
+      const payload = reset ? { name, price: null } : { name, price: numericVal };
       const res = await adminFetch('/api/admin/pricing/checker', {
         method: 'PUT',
         body: JSON.stringify(payload),
       });
       const json = (await res.json().catch(() => null)) as { message?: string } | null;
-      if (res.ok) {
-        flashNotice('ok', reset ? `${name} reset to default price.` : `${name} price updated.`);
+
+      const nextCheckerMap = { ...fbCheckerOverrides };
+      if (reset) {
+        delete nextCheckerMap[upperName];
+        delete nextCheckerMap[name];
+      } else if (Number.isFinite(numericVal) && numericVal > 0) {
+        nextCheckerMap[upperName] = Number(numericVal.toFixed(2));
+      }
+      const fbRes = await saveGlobalPricingToFirebase({
+        bundlePrices: fbBundleOverrides,
+        checkerPrices: nextCheckerMap,
+      }).catch(() => ({ ok: false as const, permissionDenied: true }));
+
+      if (fbRes.ok) {
+        setFbCheckerOverrides(nextCheckerMap);
+        setFbAdminStatus('connected');
+      } else if (fbRes.permissionDenied) {
+        setFbAdminStatus('needs_setup');
+      }
+
+      if (res.ok || fbRes.ok) {
+        flashNotice(
+          'ok',
+          reset
+            ? `${name} reset to default price${fbRes.ok ? ' for all users' : ''}.`
+            : `${name} price updated${fbRes.ok ? ' live for all users in Firebase' : ''}.`
+        );
         await loadPricing();
         onPricingChanged();
       } else {
@@ -739,6 +1123,36 @@ export function AdminPanelView({
             <AlertCircle className="w-4 h-4 shrink-0" />
           )}
           <span>{bannerNotice.text}</span>
+        </div>
+      )}
+
+      {fbAdminStatus === 'needs_setup' && (
+        <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-4 py-3 text-xs text-amber-100 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-bold text-amber-200 flex items-center gap-1.5">
+              <Database className="w-4 h-4 shrink-0" />
+              Finish linking Firebase Admin sync so changes update live for every user
+            </p>
+            {fbUid && (
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(fbUid);
+                  setUidCopied(true);
+                  window.setTimeout(() => setUidCopied(false), 1800);
+                }}
+                className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 text-[11px] font-bold cursor-pointer"
+              >
+                {uidCopied ? 'UID Copied!' : 'Copy My Admin UID'}
+              </button>
+            )}
+          </div>
+          <p className="text-amber-100/85 leading-relaxed">
+            In Firebase Console: (1) Publish the updated <strong className="text-white">firestore.rules</strong> file, and (2) add a document in collection{' '}
+            <strong className="text-white">admins</strong> with ID{' '}
+            <span className="font-mono text-white break-all">{fbUid || '<your-uid>'}</span>{' '}
+            and field <span className="font-mono text-white">role: &quot;admin&quot;</span>.
+          </p>
         </div>
       )}
 

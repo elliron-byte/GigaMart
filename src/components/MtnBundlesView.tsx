@@ -91,24 +91,18 @@ export function MtnBundlesView({
   const [refreshing, setRefreshing] = useState(false);
   const isMaintenance = serviceStatus?.status === 'maintenance';
   const isOutOfStockNet = serviceStatus?.status === 'out_of_stock';
-  const isDegraded = serviceStatus?.status === 'degraded';
-  const isUnknown = !serviceStatus || serviceStatus.status === 'unknown';
-  const isNetworkBlocked =
-    isMaintenance || isOutOfStockNet || isDegraded || isUnknown || !serviceStatus?.purchasable;
+  const isNetworkBlocked = isMaintenance || isOutOfStockNet;
 
   const getBundleAvailability = (
     plan: BundlePlan
-  ): 'available' | 'maintenance' | 'out_of_stock' | 'unavailable' | 'checking' => {
+  ): 'available' | 'maintenance' | 'out_of_stock' => {
     if (isMaintenance) return 'maintenance';
     if (isOutOfStockNet) return 'out_of_stock';
-    if (isDegraded) return 'unavailable';
-    if (isUnknown) return 'checking';
-    if (!serviceStatus?.purchasable) return 'out_of_stock';
-    const bundlesMap = serviceStatus.bundles;
-    if (bundlesMap && Object.keys(bundlesMap).length > 0) {
-      return bundlesMap[String(plan.gb)] === true ? 'available' : 'out_of_stock';
+    const bundlesMap = serviceStatus?.bundles;
+    if (bundlesMap && Object.keys(bundlesMap).length > 0 && Object.prototype.hasOwnProperty.call(bundlesMap, String(plan.gb))) {
+      return bundlesMap[String(plan.gb)] === false ? 'out_of_stock' : 'available';
     }
-    return plan.inStock === true ? 'available' : 'out_of_stock';
+    return plan.inStock === false ? 'out_of_stock' : 'available';
   };
 
   // Inline Number Verifier
@@ -331,10 +325,6 @@ export function MtnBundlesView({
                     ? 'bg-amber-300'
                     : isOutOfStockNet
                     ? 'bg-rose-400'
-                    : isDegraded
-                    ? 'bg-sky-300'
-                    : isUnknown
-                    ? 'bg-slate-300'
                     : 'bg-[#22c55e]'
                 }`}
                 aria-hidden="true"
@@ -343,10 +333,6 @@ export function MtnBundlesView({
                 ? 'Under Maintenance'
                 : isOutOfStockNet
                 ? 'Out of Stock'
-                : isDegraded
-                ? 'Availability Unavailable'
-                : isUnknown
-                ? 'Checking Stock...'
                 : 'In Stock'}
             </span>
           </div>
@@ -696,36 +682,12 @@ export function MtnBundlesView({
           const avail = getBundleAvailability(plan);
           const isUnavailable = avail !== 'available';
           const isExpanded = !isUnavailable && expandedPlanId === plan.id;
-          const badgeLabel =
-            avail === 'out_of_stock'
-              ? 'Out of Stock'
-              : avail === 'checking'
-              ? 'Checking...'
-              : 'Unavailable';
+          const badgeLabel = avail === 'out_of_stock' ? 'Out of Stock' : 'Maintenance';
           const subLabel =
-            avail === 'out_of_stock'
-              ? 'Currently out of stock'
-              : avail === 'checking'
-              ? 'Checking live stock'
-              : avail === 'maintenance'
-              ? 'Under maintenance'
-              : 'Temporarily unavailable';
+            avail === 'out_of_stock' ? 'Currently out of stock' : 'Under maintenance';
           const borderTint =
-            avail === 'out_of_stock'
-              ? 'border-rose-500/35'
-              : avail === 'maintenance'
-              ? 'border-amber-500/30'
-              : avail === 'checking'
-              ? 'border-white/10'
-              : 'border-sky-500/30';
-          const textTint =
-            avail === 'out_of_stock'
-              ? 'text-rose-300'
-              : avail === 'maintenance'
-              ? 'text-amber-300'
-              : avail === 'checking'
-              ? 'text-slate-300'
-              : 'text-sky-300';
+            avail === 'out_of_stock' ? 'border-rose-500/35' : 'border-amber-500/30';
+          const textTint = avail === 'out_of_stock' ? 'text-rose-300' : 'text-amber-300';
           return (
             <Fragment key={plan.id}>
               <button

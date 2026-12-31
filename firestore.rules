@@ -17,6 +17,10 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function isAdmin() {
+      return isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -51,7 +55,7 @@ service cloud.firestore {
         && data.recipient is string && data.recipient.size() >= 1 && data.recipient.size() <= 24
         && (!('gb' in data) || (data.gb is number && data.gb >= 0 && data.gb <= 1000))
         && data.amount is number && data.amount >= 0 && data.amount <= 100000
-        && data.status is string && data.status.size() >= 1 && data.status.size() <= 24
+        && data.status in ['Pending', 'Processing', 'Waiting', 'Delivered', 'Completed', 'Failed', 'Refunded', 'Cancelled']
         && (!('source' in data) || (data.source is string && data.source.size() <= 24))
         && (!('orderReference' in data) || (data.orderReference is string && data.orderReference.size() <= 120))
         && (!('purchaseId' in data) || (data.purchaseId is string && data.purchaseId.size() <= 120))
@@ -82,8 +86,66 @@ service cloud.firestore {
         && data.updatedAt == request.time;
     }
 
+    function isValidPricingConfig(data) {
+      return data.keys().hasAll(['bundlePrices', 'checkerPrices', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['bundlePrices', 'checkerPrices', 'updatedBy', 'updatedAt'])
+        && data.bundlePrices is map && data.bundlePrices.size() <= 150
+        && data.checkerPrices is map && data.checkerPrices.size() <= 50
+        && data.updatedBy == request.auth.uid
+        && data.updatedAt == request.time;
+    }
+
+    function isValidSupportThread(data, accountId) {
+      return data.keys().hasAll(['accountId', 'ownerId', 'name', 'lastMessage', 'lastSender', 'unreadForAdmin', 'messageCount', 'updatedAt'])
+        && data.keys().hasOnly([
+          'accountId', 'ownerId', 'name', 'email', 'phone', 'lastMessage',
+          'lastSender', 'unreadForAdmin', 'messageCount', 'createdAtIso', 'updatedAtIso', 'updatedAt'
+        ])
+        && data.accountId == accountId
+        && data.ownerId == accountId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && (!('email' in data) || (data.email is string && data.email.size() <= 160))
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 24))
+        && data.lastMessage is string && data.lastMessage.size() <= 1000
+        && data.lastSender in ['user', 'admin']
+        && data.unreadForAdmin is number && data.unreadForAdmin >= 0 && data.unreadForAdmin <= 10000
+        && data.messageCount is number && data.messageCount >= 0 && data.messageCount <= 100000
+        && (!('createdAtIso' in data) || (data.createdAtIso is string && data.createdAtIso.size() <= 40))
+        && (!('updatedAtIso' in data) || (data.updatedAtIso is string && data.updatedAtIso.size() <= 40))
+        && data.updatedAt == request.time;
+    }
+
+    function isValidSupportMessage(data, accountId) {
+      return data.keys().hasAll(['messageId', 'accountId', 'sender', 'senderUid', 'text', 'createdAtIso', 'createdAtMs', 'updatedAt'])
+        && data.keys().hasOnly(['messageId', 'accountId', 'sender', 'senderUid', 'text', 'createdAtIso', 'createdAtMs', 'updatedAt'])
+        && data.messageId is string && data.messageId.size() >= 1 && data.messageId.size() <= 120
+        && data.accountId == accountId
+        && data.sender in ['user', 'admin']
+        && data.senderUid == request.auth.uid
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 1500
+        && data.createdAtIso is string && data.createdAtIso.size() <= 40
+        && data.createdAtMs is number && data.createdAtMs > 0
+        && data.updatedAt == request.time;
+    }
+
+    // Admin roster: managed exclusively in Firebase Console (never writable from clients)
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isOwner(uid);
+      allow list, create, update, delete: if false;
+    }
+
+    // Global regulated pricing: readable by every visitor for live updates, writable only by admins
+    match /appConfig/{docId} {
+      allow get: if docId == 'pricing';
+      allow create, update: if docId == 'pricing'
+        && isAdmin()
+        && isValidPricingConfig(incoming());
+    }
+
+    // User accounts, orders & transactions
     match /users/{userId} {
-      allow get: if isValidId(userId) && isOwner(userId);
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
       allow create: if isValidId(userId) && isOwner(userId)
         && isValidUserSettings(incoming(), userId)
         && (!('createdAt' in incoming()) || incoming().createdAt == request.time);
@@ -94,20 +156,34 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'phone', 'greetingStyle', 'theme', 'updatedAt']);
 
       match /orders/{orderDocId} {
-        allow get: if isValidId(userId) && isValidId(orderDocId) && isOwner(userId);
-        allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow get: if isValidId(userId) && isValidId(orderDocId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (
+          isAdmin()
+          || (isOwner(userId) && resource.data.ownerId == request.auth.uid)
+        );
         allow create: if isValidId(userId) && isValidId(orderDocId) && isOwner(userId)
           && isValidUserOrder(incoming(), userId);
-        allow update: if isValidId(userId) && isValidId(orderDocId) && isOwner(userId)
-          && isValidUserOrder(incoming(), userId)
-          && incoming().ownerId == existing().ownerId
-          && incoming().orderId == existing().orderId
-          && incoming().createdAtMs == existing().createdAtMs;
+        allow update: if isValidId(userId) && isValidId(orderDocId) && (
+          (isOwner(userId)
+            && isValidUserOrder(incoming(), userId)
+            && incoming().ownerId == existing().ownerId
+            && incoming().orderId == existing().orderId
+            && incoming().createdAtMs == existing().createdAtMs)
+          || (isAdmin()
+            && isValidUserOrder(incoming(), userId)
+            && incoming().ownerId == existing().ownerId
+            && incoming().orderId == existing().orderId
+            && incoming().createdAtMs == existing().createdAtMs
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAtIso', 'updatedAt']))
+        );
       }
 
       match /transactions/{txDocId} {
-        allow get: if isValidId(userId) && isValidId(txDocId) && isOwner(userId);
-        allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow get: if isValidId(userId) && isValidId(txDocId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (
+          isAdmin()
+          || (isOwner(userId) && resource.data.ownerId == request.auth.uid)
+        );
         allow create: if isValidId(userId) && isValidId(txDocId) && isOwner(userId)
           && isValidUserTransaction(incoming(), userId);
         allow update: if isValidId(userId) && isValidId(txDocId) && isOwner(userId)
@@ -115,6 +191,46 @@ service cloud.firestore {
           && incoming().ownerId == existing().ownerId
           && incoming().txId == existing().txId
           && incoming().createdAtMs == existing().createdAtMs;
+      }
+    }
+
+    // Persistent Live Chat support threads and messages
+    match /supportThreads/{accountId} {
+      allow get: if isValidId(accountId) && (isOwner(accountId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(accountId) && isValidSupportThread(incoming(), accountId)
+        && (
+          (isOwner(accountId) && incoming().lastSender == 'user')
+          || (isAdmin() && incoming().lastSender == 'admin')
+        );
+      allow update: if isValidId(accountId) && isValidSupportThread(incoming(), accountId)
+        && incoming().accountId == existing().accountId
+        && incoming().ownerId == existing().ownerId
+        && (
+          (isOwner(accountId)
+            && incoming().lastSender == 'user'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'email', 'phone', 'lastMessage', 'lastSender',
+              'unreadForAdmin', 'messageCount', 'updatedAtIso', 'updatedAt'
+            ]))
+          || (isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'email', 'phone', 'lastMessage', 'lastSender',
+              'unreadForAdmin', 'messageCount', 'updatedAtIso', 'updatedAt'
+            ]))
+        );
+
+      match /messages/{messageId} {
+        allow get: if isValidId(accountId) && isValidId(messageId)
+          && (isOwner(accountId) || isAdmin());
+        allow list: if isValidId(accountId) && (isOwner(accountId) || isAdmin());
+        allow create: if isValidId(accountId) && isValidId(messageId)
+          && isValidSupportMessage(incoming(), accountId)
+          && existsAfter(/databases/$(database)/documents/supportThreads/$(accountId))
+          && (
+            (isOwner(accountId) && incoming().sender == 'user')
+            || (isAdmin() && incoming().sender == 'admin')
+          );
       }
     }
   }

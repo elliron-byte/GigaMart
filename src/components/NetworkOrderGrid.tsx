@@ -38,17 +38,11 @@ export function NetworkOrderGrid({
                 : serviceAvailability?.networks[id as ServiceNetworkKey];
             const isMaintenance = netStatus?.status === 'maintenance';
             const isOutOfStock = netStatus?.status === 'out_of_stock';
-            const isDegraded = netStatus?.status === 'degraded';
-            const isUnknown = Boolean(netStatus && netStatus.status === 'unknown');
-            const isBlocked = isMaintenance || isOutOfStock || isDegraded;
+            const isBlocked = isMaintenance || isOutOfStock;
             const badgeText = isMaintenance
               ? 'Maintenance'
               : isOutOfStock
               ? 'Out of Stock'
-              : isDegraded
-              ? 'Unavailable'
-              : isUnknown
-              ? 'Checking...'
               : null;
             return (
               <button
@@ -60,8 +54,6 @@ export function NetworkOrderGrid({
                     ? 'bg-[#2a1217]/85 border-rose-500/45 hover:border-rose-400/70'
                     : isMaintenance
                     ? 'bg-[#2a1a10]/80 border-amber-500/45 hover:border-amber-400/70'
-                    : isDegraded
-                    ? 'bg-[#122136]/85 border-sky-400/40 hover:border-sky-300/70'
                     : `${meta.cardBg} ${meta.cardBorder} ${meta.hoverBorder}`
                 } py-2.5 px-1 sm:py-3.5 sm:px-2.5 transition-all duration-150 hover:-translate-y-0.5 active:translate-y-0 focus-visible:outline-2 focus-visible:outline-offset-2 cursor-pointer min-w-0`}
                 title={badgeText ? `${meta.name}: ${badgeText}` : meta.name}
@@ -83,24 +75,12 @@ export function NetworkOrderGrid({
                 {badgeText && (
                   <span
                     className={`mt-1 inline-flex items-center gap-1 text-[9px] sm:text-[10px] font-bold leading-none whitespace-nowrap ${
-                      isOutOfStock
-                        ? 'text-rose-300'
-                        : isMaintenance
-                        ? 'text-amber-300'
-                        : isDegraded
-                        ? 'text-sky-300'
-                        : 'text-slate-300'
+                      isOutOfStock ? 'text-rose-300' : 'text-amber-300'
                     }`}
                   >
                     <span
                       className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                        isOutOfStock
-                          ? 'bg-rose-400'
-                          : isMaintenance
-                          ? 'bg-amber-400'
-                          : isDegraded
-                          ? 'bg-sky-400'
-                          : 'bg-slate-400'
+                        isOutOfStock ? 'bg-rose-400' : 'bg-amber-400'
                       }`}
                       aria-hidden="true"
                     />

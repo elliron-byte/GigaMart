@@ -1,4 +1,4 @@
-import { Wrench, WifiOff, RefreshCw, PackageX, Clock } from 'lucide-react';
+import { Wrench, RefreshCw, PackageX } from 'lucide-react';
 import { NetworkServiceStatus } from '../types';
 
 interface NetworkMaintenanceNoticeProps {
@@ -101,61 +101,8 @@ export function NetworkMaintenanceNotice({
     );
   }
 
-  if (status.status === 'unknown') {
-    return (
-      <section
-        role="status"
-        className="rounded-[12px] bg-[#141d2e] border border-white/[0.12] px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
-      >
-        <div className="flex items-start gap-2.5 min-w-0">
-          <Clock className="w-4 h-4 text-slate-300 shrink-0 mt-0.5" />
-          <p className="text-[12px] text-slate-200 leading-relaxed">
-            <strong className="text-white">Checking live stock availability:</strong> Please wait a
-            moment while we confirm current stock for {networkLabel}. Ordering will open once
-            availability is verified.
-          </p>
-        </div>
-        {onRefresh && (
-          <button
-            type="button"
-            onClick={() => void onRefresh()}
-            disabled={refreshing}
-            className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/15 text-slate-200 text-[11px] font-bold whitespace-nowrap shrink-0 disabled:opacity-60 cursor-pointer transition-colors"
-          >
-            <RefreshCw className={`w-3 h-3 ${refreshing ? 'animate-spin' : ''}`} />
-            Check Now
-          </button>
-        )}
-      </section>
-    );
-  }
-
-  // Degraded state = availability check failed / timed out / inconclusive.
-  // Fail closed: do NOT mark products as available until live stock is verified again.
-  return (
-    <section
-      role="alert"
-      className="dm-keep-dark rounded-[12px] bg-[#122136] border border-sky-400/40 px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
-    >
-      <div className="flex items-start gap-2.5 min-w-0">
-        <WifiOff className="w-4 h-4 text-sky-300 shrink-0 mt-0.5" />
-        <p className="text-[12px] text-sky-100/90 leading-relaxed">
-          <strong className="text-sky-200">Unable to verify live availability:</strong> We could
-          not confirm current stock for {networkLabel} right now, so ordering is temporarily
-          paused. Please retry in a moment.
-        </p>
-      </div>
-      {onRefresh && (
-        <button
-          type="button"
-          onClick={() => void onRefresh()}
-          disabled={refreshing}
-          className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/30 text-sky-100 text-[11px] font-bold whitespace-nowrap shrink-0 disabled:opacity-60 cursor-pointer transition-colors"
-        >
-          <RefreshCw className={`w-3 h-3 ${refreshing ? 'animate-spin' : ''}`} />
-          Retry
-        </button>
-      )}
-    </section>
-  );
+  // Do not show "Checking live stock..." or transient "Unable to verify" banners;
+  // background checks run silently every 30s and only confirmed Out of Stock or
+  // Maintenance states from DataMart are shown to customers.
+  return null;
 }

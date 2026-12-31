@@ -17,10 +17,14 @@ import {
   getDocFromServer,
   getDocs,
   limit,
+  onSnapshot,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
+  updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import { auth, db, googleProvider } from '../../firebase';
 import { AccentTheme, OrderRecord, TransactionRecord, UserProfile } from '../types';
@@ -404,3 +408,724 @@ export async function saveCloudTransaction(uid: string, tx: TransactionRecord): 
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
+
+/* -------------------------------------------------------------------------- */
+/*  Admin Panel, Global Pricing & Persistent Support Chat (Firestore Live)    */
+/* -------------------------------------------------------------------------- */
+
+export interface FirebaseOpResult<T = void> {
+  ok: boolean;
+  data?: T;
+  permissionDenied?: boolean;
+  error?: string;
+}
+
+export interface GlobalPricingSnapshot {
+  bundlePrices: Record<string, number>;
+  checkerPrices: Record<string, number>;
+  updatedBy?: string;
+}
+
+export interface FirebaseSupportThread {
+  accountId: string;
+  ownerId: string;
+  name: string;
+  email: string;
+  phone: string;
+  lastMessage: string;
+  lastSender: 'user' | 'admin';
+  unreadForAdmin: number;
+  messageCount: number;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export interface FirebaseSupportMessage {
+  id: string;
+  accountId: string;
+  from: 'user' | 'admin';
+  senderUid: string;
+  text: string;
+  createdAt: string;
+  createdAtMs: number;
+}
+
+export interface FirebaseAdminAccountSummary {
+  accountId: string;
+  name: string;
+  email: string;
+  phone: string;
+  createdAt: string;
+  lastSeenAt: string;
+  totalDeposited: number;
+  totalGbSold: number;
+  totalSpent: number;
+  ordersCount: number;
+  messagesCount: number;
+  unreadMessagesCount: number;
+}
+
+export interface FirebaseAdminAccountDetail extends FirebaseAdminAccountSummary {
+  orders: (OrderRecord & { docId: string })[];
+  transactions: TransactionRecord[];
+  messages: FirebaseSupportMessage[];
+}
+
+function isPermissionDeniedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = 'code' in err ? String((err as { code?: unknown }).code ?? '') : '';
+  const msg = 'message' in err ? String((err as { message?: unknown }).message ?? '') : '';
+  return code === 'permission-denied' || msg.toLowerCase().includes('insufficient permissions');
+}
+
+function formatFsError(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  return fallback;
+}
+
+function isSafeDocId(raw: string): boolean {
+  return /^[a-zA-Z0-9_-]{1,128}$/.test(raw);
+}
+
+const ALLOWED_ORDER_STATUSES = new Set<string>([
+  'Pending',
+  'Processing',
+  'Waiting',
+  'Delivered',
+  'Completed',
+  'Failed',
+  'Refunded',
+  'Cancelled',
+]);
+
+function normalizeOrderStatus(raw: string): OrderRecord['status'] {
+  return (ALLOWED_ORDER_STATUSES.has(raw) ? raw : 'Pending') as OrderRecord['status'];
+}
+
+export function getCurrentFirebaseUid(): string | null {
+  return auth.currentUser?.uid ?? null;
+}
+
+export function getCurrentFirebaseEmail(): string | null {
+  return auth.currentUser?.email ?? null;
+}
+
+export async function checkIsFirebaseAdmin(uid?: string | null): Promise<boolean> {
+  const targetUid = uid ?? auth.currentUser?.uid;
+  if (!targetUid || !isSafeDocId(targetUid)) return false;
+  try {
+    const snap = await getDoc(doc(db, 'admins', targetUid));
+    return snap.exists();
+  } catch {
+    return false;
+  }
+}
+
+export function subscribeGlobalPricing(
+  onUpdate: (pricing: GlobalPricingSnapshot) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const docRef = doc(db, 'appConfig', 'pricing');
+  return onSnapshot(
+    docRef,
+    (snap) => {
+      if (!snap.exists()) {
+        onUpdate({ bundlePrices: {}, checkerPrices: {} });
+        return;
+      }
+      const data = snap.data() as Record<string, unknown>;
+      const rawBundles =
+        data.bundlePrices && typeof data.bundlePrices === 'object'
+          ? (data.bundlePrices as Record<string, unknown>)
+          : {};
+      const rawCheckers =
+        data.checkerPrices && typeof data.checkerPrices === 'object'
+          ? (data.checkerPrices as Record<string, unknown>)
+          : {};
+
+      const bundlePrices: Record<string, number> = {};
+      for (const [k, v] of Object.entries(rawBundles)) {
+        const n = Number(v);
+        if (Number.isFinite(n) && n > 0 && n <= 100_000) {
+          bundlePrices[k] = Number(n.toFixed(2));
+        }
+      }
+      const checkerPrices: Record<string, number> = {};
+      for (const [k, v] of Object.entries(rawCheckers)) {
+        const n = Number(v);
+        if (Number.isFinite(n) && n > 0 && n <= 100_000) {
+          checkerPrices[k] = Number(n.toFixed(2));
+        }
+      }
+      onUpdate({
+        bundlePrices,
+        checkerPrices,
+        updatedBy: data.updatedBy ? String(data.updatedBy) : undefined,
+      });
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export async function saveGlobalPricingToFirebase(params: {
+  bundlePrices: Record<string, number>;
+  checkerPrices: Record<string, number>;
+}): Promise<FirebaseOpResult> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) {
+    return { ok: false, error: 'Sign in with your Firebase admin account first.' };
+  }
+  const bundlePrices: Record<string, number> = {};
+  for (const [k, v] of Object.entries(params.bundlePrices)) {
+    const n = Number(v);
+    if (k.trim() && Number.isFinite(n) && n > 0 && n <= 100_000) {
+      bundlePrices[k.trim().slice(0, 40)] = Number(n.toFixed(2));
+    }
+  }
+  const checkerPrices: Record<string, number> = {};
+  for (const [k, v] of Object.entries(params.checkerPrices)) {
+    const n = Number(v);
+    if (k.trim() && Number.isFinite(n) && n > 0 && n <= 100_000) {
+      checkerPrices[k.trim().slice(0, 40)] = Number(n.toFixed(2));
+    }
+  }
+  try {
+    await setDoc(doc(db, 'appConfig', 'pricing'), {
+      bundlePrices,
+      checkerPrices,
+      updatedBy: uid,
+      updatedAt: serverTimestamp(),
+    });
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      permissionDenied: isPermissionDeniedError(err),
+      error: formatFsError(err, 'Could not save global pricing to Firebase.'),
+    };
+  }
+}
+
+export async function loadGlobalPricingFromFirebase(): Promise<FirebaseOpResult<GlobalPricingSnapshot>> {
+  try {
+    const snap = await getDoc(doc(db, 'appConfig', 'pricing'));
+    if (!snap.exists()) {
+      return { ok: true, data: { bundlePrices: {}, checkerPrices: {} } };
+    }
+    const data = snap.data() as Record<string, unknown>;
+    const rawBundles =
+      data.bundlePrices && typeof data.bundlePrices === 'object'
+        ? (data.bundlePrices as Record<string, unknown>)
+        : {};
+    const rawCheckers =
+      data.checkerPrices && typeof data.checkerPrices === 'object'
+        ? (data.checkerPrices as Record<string, unknown>)
+        : {};
+    const bundlePrices: Record<string, number> = {};
+    for (const [k, v] of Object.entries(rawBundles)) {
+      const n = Number(v);
+      if (Number.isFinite(n) && n > 0) bundlePrices[k] = Number(n.toFixed(2));
+    }
+    const checkerPrices: Record<string, number> = {};
+    for (const [k, v] of Object.entries(rawCheckers)) {
+      const n = Number(v);
+      if (Number.isFinite(n) && n > 0) checkerPrices[k] = Number(n.toFixed(2));
+    }
+    return { ok: true, data: { bundlePrices, checkerPrices } };
+  } catch (err) {
+    return {
+      ok: false,
+      permissionDenied: isPermissionDeniedError(err),
+      error: formatFsError(err, 'Could not read global pricing from Firebase.'),
+    };
+  }
+}
+
+export function subscribeOwnOrders(
+  uid: string,
+  onUpdate: (orders: OrderRecord[]) => void
+): () => void {
+  if (!auth.currentUser || auth.currentUser.uid !== uid || !isSafeDocId(uid)) {
+    return () => undefined;
+  }
+  const q = query(
+    collection(db, 'users', uid, 'orders'),
+    where('ownerId', '==', uid),
+    limit(150)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const orders = snap.docs
+        .map((d) => {
+          const data = d.data() as Record<string, unknown>;
+          return {
+            id: String(data.orderId ?? d.id),
+            network: String(data.network ?? 'MTN') as OrderRecord['network'],
+            planLabel: String(data.planLabel ?? ''),
+            recipient: String(data.recipient ?? '—'),
+            gb: Number(data.gb ?? 0),
+            amount: Number(data.amount ?? 0),
+            status: normalizeOrderStatus(String(data.status ?? 'Pending')),
+            createdAt: String(data.createdAtIso ?? new Date().toISOString()),
+            updatedAt: data.updatedAtIso ? String(data.updatedAtIso) : undefined,
+            source: String(data.source ?? 'Single') as OrderRecord['source'],
+            orderReference: data.orderReference ? String(data.orderReference) : undefined,
+            purchaseId: data.purchaseId ? String(data.purchaseId) : undefined,
+            transactionReference: data.transactionReference
+              ? String(data.transactionReference)
+              : undefined,
+            paystackReference: data.paystackReference
+              ? String(data.paystackReference)
+              : undefined,
+          };
+        })
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      onUpdate(orders);
+    },
+    (err) => {
+      console.error('Orders live listener error:', err);
+    }
+  );
+}
+
+export function subscribeSupportMessages(
+  accountId: string,
+  onUpdate: (messages: FirebaseSupportMessage[]) => void,
+  onError?: (info: { permissionDenied: boolean; error: string }) => void
+): () => void {
+  const safeId = sanitizeDocId(accountId);
+  if (!auth.currentUser || !safeId) {
+    return () => undefined;
+  }
+  const q = query(
+    collection(db, 'supportThreads', safeId, 'messages'),
+    orderBy('createdAtMs', 'asc'),
+    limit(200)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const msgs: FirebaseSupportMessage[] = snap.docs.map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        return {
+          id: String(data.messageId ?? d.id),
+          accountId: String(data.accountId ?? safeId),
+          from: data.sender === 'admin' ? 'admin' : 'user',
+          senderUid: String(data.senderUid ?? ''),
+          text: String(data.text ?? ''),
+          createdAt: String(data.createdAtIso ?? new Date().toISOString()),
+          createdAtMs: Number(data.createdAtMs ?? 0),
+        };
+      });
+      onUpdate(msgs);
+    },
+    (err) => {
+      onError?.({
+        permissionDenied: isPermissionDeniedError(err),
+        error: formatFsError(err, 'Could not load live messages from Firebase.'),
+      });
+    }
+  );
+}
+
+export async function sendSupportMessageToFirebase(params: {
+  accountId: string;
+  sender: 'user' | 'admin';
+  text: string;
+  name?: string;
+  email?: string;
+  phone?: string;
+}): Promise<FirebaseOpResult<FirebaseSupportMessage>> {
+  const uid = auth.currentUser?.uid;
+  const safeAccountId = sanitizeDocId(params.accountId);
+  const cleanText = String(params.text || '').trim().slice(0, 1500);
+  if (!uid || !safeAccountId || !cleanText) {
+    return { ok: false, error: 'Cannot send empty message.' };
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const messageId = `msg_${nowMs}_${Math.random().toString(36).slice(2, 8)}`;
+  const threadRef = doc(db, 'supportThreads', safeAccountId);
+  const msgRef = doc(db, 'supportThreads', safeAccountId, 'messages', messageId);
+
+  try {
+    const existingSnap = await getDoc(threadRef).catch(() => null);
+    const prevData =
+      existingSnap && existingSnap.exists()
+        ? (existingSnap.data() as Record<string, unknown>)
+        : null;
+    const prevCount = Number(prevData?.messageCount ?? 0);
+    const prevUnread = Number(prevData?.unreadForAdmin ?? 0);
+
+    const threadPayload = {
+      accountId: safeAccountId,
+      ownerId: safeAccountId,
+      name:
+        String(params.name || prevData?.name || 'Customer').trim().slice(0, 100) ||
+        'Customer',
+      email: String(params.email ?? prevData?.email ?? '').trim().slice(0, 160),
+      phone: String(params.phone ?? prevData?.phone ?? '').trim().slice(0, 24),
+      lastMessage: cleanText.slice(0, 1000),
+      lastSender: params.sender,
+      unreadForAdmin:
+        params.sender === 'user' ? Math.min(10_000, prevUnread + 1) : 0,
+      messageCount: Math.min(100_000, prevCount + 1),
+      createdAtIso: String(prevData?.createdAtIso ?? nowIso).slice(0, 40),
+      updatedAtIso: nowIso,
+      updatedAt: serverTimestamp(),
+    };
+
+    const msgPayload = {
+      messageId,
+      accountId: safeAccountId,
+      sender: params.sender,
+      senderUid: uid,
+      text: cleanText,
+      createdAtIso: nowIso,
+      createdAtMs: nowMs,
+      updatedAt: serverTimestamp(),
+    };
+
+    const batch = writeBatch(db);
+    batch.set(threadRef, threadPayload, { merge: Boolean(prevData) });
+    batch.set(msgRef, msgPayload);
+    await batch.commit();
+
+    return {
+      ok: true,
+      data: {
+        id: messageId,
+        accountId: safeAccountId,
+        from: params.sender,
+        senderUid: uid,
+        text: cleanText,
+        createdAt: nowIso,
+        createdAtMs: nowMs,
+      },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      permissionDenied: isPermissionDeniedError(err),
+      error: formatFsError(err, 'Could not save message to Firebase.'),
+    };
+  }
+}
+
+export function subscribeAllSupportThreads(
+  onUpdate: (threads: FirebaseSupportThread[]) => void,
+  onError?: (info: { permissionDenied: boolean; error: string }) => void
+): () => void {
+  if (!auth.currentUser) return () => undefined;
+  const q = query(collection(db, 'supportThreads'), limit(150));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const threads: FirebaseSupportThread[] = snap.docs
+        .map((d) => {
+          const data = d.data() as Record<string, unknown>;
+          return {
+            accountId: String(data.accountId ?? d.id),
+            ownerId: String(data.ownerId ?? d.id),
+            name: String(data.name ?? 'Customer'),
+            email: String(data.email ?? ''),
+            phone: String(data.phone ?? ''),
+            lastMessage: String(data.lastMessage ?? ''),
+            lastSender: (data.lastSender === 'admin' ? 'admin' : 'user') as 'user' | 'admin',
+            unreadForAdmin: Number(data.unreadForAdmin ?? 0),
+            messageCount: Number(data.messageCount ?? 0),
+            createdAtIso: String(data.createdAtIso ?? new Date().toISOString()),
+            updatedAtIso: String(data.updatedAtIso ?? new Date().toISOString()),
+          };
+        })
+        .sort((a, b) => Date.parse(b.updatedAtIso) - Date.parse(a.updatedAtIso));
+      onUpdate(threads);
+    },
+    (err) => {
+      onError?.({
+        permissionDenied: isPermissionDeniedError(err),
+        error: formatFsError(err, 'Could not load customer messages from Firebase.'),
+      });
+    }
+  );
+}
+
+export async function markSupportThreadReadInFirebase(accountId: string): Promise<void> {
+  const safeId = sanitizeDocId(accountId);
+  if (!auth.currentUser || !safeId) return;
+  try {
+    await updateDoc(doc(db, 'supportThreads', safeId), {
+      unreadForAdmin: 0,
+      updatedAtIso: new Date().toISOString(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-fatal if rules aren't published yet
+  }
+}
+
+export async function loadAllFirebaseAccounts(): Promise<
+  FirebaseOpResult<FirebaseAdminAccountSummary[]>
+> {
+  if (!auth.currentUser) {
+    return { ok: false, error: 'Sign in with your Firebase account first.' };
+  }
+  try {
+    const usersSnap = await getDocs(query(collection(db, 'users'), limit(150)));
+    const threadsSnap = await getDocs(query(collection(db, 'supportThreads'), limit(150))).catch(
+      () => null
+    );
+
+    const threadsByAccount = new Map<string, { messagesCount: number; unread: number }>();
+    if (threadsSnap) {
+      for (const t of threadsSnap.docs) {
+        const d = t.data() as Record<string, unknown>;
+        threadsByAccount.set(t.id, {
+          messagesCount: Number(d.messageCount ?? 0),
+          unread: Number(d.unreadForAdmin ?? 0),
+        });
+      }
+    }
+
+    const summaries: FirebaseAdminAccountSummary[] = await Promise.all(
+      usersSnap.docs.map(async (userDoc) => {
+        const data = userDoc.data() as Record<string, unknown>;
+        const uid = userDoc.id;
+
+        const [ordersSnap, txSnap] = await Promise.all([
+          getDocs(query(collection(db, 'users', uid, 'orders'), limit(150))).catch(() => null),
+          getDocs(query(collection(db, 'users', uid, 'transactions'), limit(150))).catch(() => null),
+        ]);
+
+        let totalGbSold = 0;
+        let totalSpent = 0;
+        let ordersCount = 0;
+        if (ordersSnap) {
+          ordersCount = ordersSnap.size;
+          for (const od of ordersSnap.docs) {
+            const o = od.data() as Record<string, unknown>;
+            const st = String(o.status ?? '').toLowerCase();
+            if (st !== 'failed' && st !== 'cancelled' && st !== 'refunded') {
+              totalGbSold += Number(o.gb ?? 0);
+              totalSpent += Number(o.amount ?? 0);
+            }
+          }
+        }
+
+        let totalDeposited = 0;
+        if (txSnap) {
+          for (const td of txSnap.docs) {
+            const tx = td.data() as Record<string, unknown>;
+            if (String(tx.type ?? '').toLowerCase() === 'deposit') {
+              totalDeposited += Number(tx.amount ?? 0);
+            }
+          }
+        }
+
+        const threadMeta = threadsByAccount.get(uid);
+        const updatedAtRaw = data.updatedAt as { toDate?: () => Date } | undefined;
+        const createdAtRaw = data.createdAt as { toDate?: () => Date } | undefined;
+        const lastSeenAt =
+          updatedAtRaw && typeof updatedAtRaw.toDate === 'function'
+            ? updatedAtRaw.toDate().toISOString()
+            : new Date().toISOString();
+        const createdAt =
+          createdAtRaw && typeof createdAtRaw.toDate === 'function'
+            ? createdAtRaw.toDate().toISOString()
+            : lastSeenAt;
+
+        return {
+          accountId: uid,
+          name: String(data.name ?? 'Customer'),
+          email: String(data.email ?? ''),
+          phone: String(data.phone ?? ''),
+          createdAt,
+          lastSeenAt,
+          totalDeposited: Number(totalDeposited.toFixed(2)),
+          totalGbSold: Number(totalGbSold.toFixed(2)),
+          totalSpent: Number(totalSpent.toFixed(2)),
+          ordersCount,
+          messagesCount: threadMeta?.messagesCount ?? 0,
+          unreadMessagesCount: threadMeta?.unread ?? 0,
+        };
+      })
+    );
+
+    summaries.sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt));
+    return { ok: true, data: summaries };
+  } catch (err) {
+    return {
+      ok: false,
+      permissionDenied: isPermissionDeniedError(err),
+      error: formatFsError(err, 'Could not load accounts from Firebase.'),
+    };
+  }
+}
+
+export async function loadFirebaseAccountDetail(
+  accountId: string
+): Promise<FirebaseOpResult<FirebaseAdminAccountDetail>> {
+  const safeId = sanitizeDocId(accountId);
+  if (!auth.currentUser || !safeId) {
+    return { ok: false, error: 'Invalid account ID.' };
+  }
+  try {
+    const [userSnap, ordersSnap, txSnap, msgsSnap] = await Promise.all([
+      getDoc(doc(db, 'users', safeId)),
+      getDocs(query(collection(db, 'users', safeId, 'orders'), limit(200))).catch(() => null),
+      getDocs(query(collection(db, 'users', safeId, 'transactions'), limit(200))).catch(() => null),
+      getDocs(
+        query(
+          collection(db, 'supportThreads', safeId, 'messages'),
+          orderBy('createdAtMs', 'asc'),
+          limit(200)
+        )
+      ).catch(() => null),
+    ]);
+
+    const userData = userSnap.exists() ? (userSnap.data() as Record<string, unknown>) : {};
+    const orders: (OrderRecord & { docId: string })[] = ordersSnap
+      ? ordersSnap.docs
+          .map((d) => {
+            const o = d.data() as Record<string, unknown>;
+            return {
+              docId: d.id,
+              id: String(o.orderId ?? d.id),
+              network: String(o.network ?? 'MTN') as OrderRecord['network'],
+              planLabel: String(o.planLabel ?? ''),
+              recipient: String(o.recipient ?? '—'),
+              gb: Number(o.gb ?? 0),
+              amount: Number(o.amount ?? 0),
+              status: normalizeOrderStatus(String(o.status ?? 'Pending')),
+              createdAt: String(o.createdAtIso ?? new Date().toISOString()),
+              updatedAt: o.updatedAtIso ? String(o.updatedAtIso) : undefined,
+              source: String(o.source ?? 'Single') as OrderRecord['source'],
+              orderReference: o.orderReference ? String(o.orderReference) : undefined,
+              purchaseId: o.purchaseId ? String(o.purchaseId) : undefined,
+              transactionReference: o.transactionReference
+                ? String(o.transactionReference)
+                : undefined,
+              paystackReference: o.paystackReference ? String(o.paystackReference) : undefined,
+            };
+          })
+          .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+      : [];
+
+    const transactions: TransactionRecord[] = txSnap
+      ? txSnap.docs
+          .map((d) => {
+            const t = d.data() as Record<string, unknown>;
+            return {
+              id: String(t.txId ?? d.id),
+              type: String(t.type ?? 'order') as TransactionRecord['type'],
+              method: String(t.method ?? ''),
+              description: String(t.description ?? ''),
+              amount: Number(t.amount ?? 0),
+              balanceAfter: Number(t.balanceAfter ?? 0),
+              createdAt: String(t.createdAtIso ?? new Date().toISOString()),
+              reference: String(t.reference ?? d.id),
+            };
+          })
+          .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+      : [];
+
+    const messages: FirebaseSupportMessage[] = msgsSnap
+      ? msgsSnap.docs.map((d) => {
+          const m = d.data() as Record<string, unknown>;
+          return {
+            id: String(m.messageId ?? d.id),
+            accountId: String(m.accountId ?? safeId),
+            from: m.sender === 'admin' ? 'admin' : 'user',
+            senderUid: String(m.senderUid ?? ''),
+            text: String(m.text ?? ''),
+            createdAt: String(m.createdAtIso ?? new Date().toISOString()),
+            createdAtMs: Number(m.createdAtMs ?? 0),
+          };
+        })
+      : [];
+
+    let totalGbSold = 0;
+    let totalSpent = 0;
+    for (const o of orders) {
+      const st = o.status.toLowerCase();
+      if (st !== 'failed' && st !== 'cancelled' && st !== 'refunded') {
+        totalGbSold += Number(o.gb ?? 0);
+        totalSpent += Number(o.amount ?? 0);
+      }
+    }
+    let totalDeposited = 0;
+    for (const t of transactions) {
+      if (t.type === 'deposit') totalDeposited += Number(t.amount ?? 0);
+    }
+
+    const updatedAtRaw = userData.updatedAt as { toDate?: () => Date } | undefined;
+    const createdAtRaw = userData.createdAt as { toDate?: () => Date } | undefined;
+    const lastSeenAt =
+      updatedAtRaw && typeof updatedAtRaw.toDate === 'function'
+        ? updatedAtRaw.toDate().toISOString()
+        : new Date().toISOString();
+    const createdAt =
+      createdAtRaw && typeof createdAtRaw.toDate === 'function'
+        ? createdAtRaw.toDate().toISOString()
+        : lastSeenAt;
+
+    return {
+      ok: true,
+      data: {
+        accountId: safeId,
+        name: String(userData.name ?? 'Customer'),
+        email: String(userData.email ?? ''),
+        phone: String(userData.phone ?? ''),
+        createdAt,
+        lastSeenAt,
+        totalDeposited: Number(totalDeposited.toFixed(2)),
+        totalGbSold: Number(totalGbSold.toFixed(2)),
+        totalSpent: Number(totalSpent.toFixed(2)),
+        ordersCount: orders.length,
+        messagesCount: messages.length,
+        unreadMessagesCount: 0,
+        orders,
+        transactions,
+        messages,
+      },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      permissionDenied: isPermissionDeniedError(err),
+      error: formatFsError(err, 'Could not load account details from Firebase.'),
+    };
+  }
+}
+
+export async function updateOrderStatusInFirebase(
+  accountId: string,
+  orderIdOrRef: string,
+  nextStatus: string
+): Promise<FirebaseOpResult> {
+  const safeUserId = sanitizeDocId(accountId);
+  const safeOrderDocId = sanitizeDocId(orderIdOrRef);
+  const normalizedStatus = normalizeOrderStatus(nextStatus);
+  if (!auth.currentUser || !safeUserId || !safeOrderDocId) {
+    return { ok: false, error: 'Invalid order reference.' };
+  }
+  try {
+    await updateDoc(doc(db, 'users', safeUserId, 'orders', safeOrderDocId), {
+      status: normalizedStatus,
+      updatedAtIso: new Date().toISOString(),
+      updatedAt: serverTimestamp(),
+    });
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      permissionDenied: isPermissionDeniedError(err),
+      error: formatFsError(err, 'Could not update order status in Firebase.'),
+    };
+  }
+}
+

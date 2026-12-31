@@ -54,6 +54,8 @@ import {
   signInWithGoogleIfRegistered,
   signOutFirebaseAccount,
   subscribeFirebaseAuth,
+  subscribeGlobalPricing,
+  subscribeOwnOrders,
   testFirestoreConnection,
 } from './lib/firebaseSync';
 import { AuthPage } from './components/AuthPage';
@@ -72,7 +74,6 @@ import { OrderModal } from './components/OrderModal';
 import { DepositView } from './components/DepositView';
 import { CustomerTransactionsView } from './components/CustomerTransactionsView';
 import { BulkUnderDevelopment } from './components/BulkUnderDevelopment';
-import { ServiceAvailabilityPanel } from './components/ServiceAvailabilityPanel';
 import { PurchaseHistoryView } from './components/PurchaseHistoryView';
 import { InfoPagesView, InfoPageId } from './components/InfoPagesView';
 import { NotificationsView } from './components/NotificationsView';
@@ -300,6 +301,8 @@ export default function App() {
   const [livePlans, setLivePlans] = useState<BundlePlan[]>(BUNDLE_PLANS);
   const [retailPriceMap, setRetailPriceMap] = useState<Record<string, number>>({});
   const [checkerPriceMap, setCheckerPriceMap] = useState<Record<string, number>>({});
+  const [fbBundlePriceMap, setFbBundlePriceMap] = useState<Record<string, number>>({});
+  const [fbCheckerPriceMap, setFbCheckerPriceMap] = useState<Record<string, number>>({});
   const [guestAccountId] = useState<string>(loadOrCreateGuestId);
   const [checkerProducts, setCheckerProducts] = useState<CheckerProduct[]>([]);
   const [customerNotice, setCustomerNotice] = useState<{
@@ -478,6 +481,16 @@ export default function App() {
     const res = await fetchServiceAvailability();
     if (res.ok && res.data) {
       setServiceAvailability(res.data);
+      const anyUnknown = Object.values(res.data.networks).some(
+        (n) => n.status === 'unknown'
+      );
+      if (anyUnknown) {
+        window.setTimeout(() => {
+          void fetchServiceAvailability().then((retry) => {
+            if (retry.ok && retry.data) setServiceAvailability(retry.data);
+          });
+        }, 3000);
+      }
     }
   };
 
@@ -755,6 +768,7 @@ export default function App() {
     window.addEventListener('focus', handleWindowFocus);
 
     void loadServiceAvailability();
+    void refreshLiveStockOnly();
     const availabilityInterval = setInterval(() => {
       if (!document.hidden) {
         void loadServiceAvailability();
@@ -929,10 +943,51 @@ export default function App() {
     };
 
     void loadCloudData();
+    const unsubOrders = subscribeOwnOrders(uid, (liveOrders) => {
+      if (cancelled || liveOrders.length === 0) return;
+      setState((prev) => {
+        const orderMap = new Map<string, OrderRecord>();
+        for (const o of prev.orders) {
+          orderMap.set((o.orderReference || o.id).toLowerCase(), o);
+        }
+        let changed = false;
+        for (const liveOrder of liveOrders) {
+          const key = (liveOrder.orderReference || liveOrder.id).toLowerCase();
+          const existing = orderMap.get(key);
+          if (!existing) {
+            orderMap.set(key, liveOrder);
+            changed = true;
+          } else if (existing.status !== liveOrder.status) {
+            orderMap.set(key, {
+              ...existing,
+              status: liveOrder.status,
+              updatedAt: liveOrder.updatedAt ?? existing.updatedAt,
+            });
+            changed = true;
+          }
+        }
+        if (!changed) return prev;
+        const merged = Array.from(orderMap.values()).sort(
+          (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        );
+        return { ...prev, orders: merged };
+      });
+    });
+
     return () => {
       cancelled = true;
+      unsubOrders();
     };
   }, [authReady, firebaseUser, googleAuthPending]);
+
+  // Live global pricing listener: any price change saved in Admin Panel updates on every user's site immediately
+  useEffect(() => {
+    const unsubPricing = subscribeGlobalPricing((pricing) => {
+      setFbBundlePriceMap(pricing.bundlePrices);
+      setFbCheckerPriceMap(pricing.checkerPrices);
+    });
+    return () => unsubPricing();
+  }, []);
 
   const supportAccountId = useMemo(() => {
     if (firebaseUser?.uid) return firebaseUser.uid;
@@ -1018,18 +1073,28 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authReady, supportAccountId, state.profile.name, state.profile.email, state.profile.phone, state.orders, state.transactions]);
 
+  const mergedRetailPriceMap = useMemo(
+    () => ({ ...retailPriceMap, ...fbBundlePriceMap }),
+    [retailPriceMap, fbBundlePriceMap]
+  );
+
+  const mergedCheckerPriceMap = useMemo(
+    () => ({ ...checkerPriceMap, ...fbCheckerPriceMap }),
+    [checkerPriceMap, fbCheckerPriceMap]
+  );
+
   const customerDisplayPlans = useMemo(() => {
-    const hasBundleOverrides = Object.keys(retailPriceMap).length > 0;
-    const hasCheckerOverrides = Object.keys(checkerPriceMap).length > 0;
+    const hasBundleOverrides = Object.keys(mergedRetailPriceMap).length > 0;
+    const hasCheckerOverrides = Object.keys(mergedCheckerPriceMap).length > 0;
     if (!hasBundleOverrides && !hasCheckerOverrides) return livePlans;
     return livePlans.map((plan) => {
       if (plan.network === 'Checkers') {
         if (!hasCheckerOverrides) return plan;
         const rawKey = plan.label.replace(/\s*checker\s*$/i, '').trim().toUpperCase();
         const checkerPrice =
-          checkerPriceMap[rawKey] ??
-          checkerPriceMap[rawKey.replace(/\s+/g, '_')] ??
-          checkerPriceMap[plan.id.replace(/^chk-/i, '').toUpperCase()];
+          mergedCheckerPriceMap[rawKey] ??
+          mergedCheckerPriceMap[rawKey.replace(/\s+/g, '_')] ??
+          mergedCheckerPriceMap[plan.id.replace(/^chk-/i, '').toUpperCase()];
         if (
           typeof checkerPrice === 'number' &&
           Number.isFinite(checkerPrice) &&
@@ -1040,13 +1105,13 @@ export default function App() {
         return plan;
       }
       const prefix = plan.network === 'ATigo' ? 'ATIGO' : plan.network.toUpperCase();
-      const retail = retailPriceMap[`${prefix}:${plan.gb}`];
+      const retail = mergedRetailPriceMap[`${prefix}:${plan.gb}`];
       if (typeof retail === 'number' && Number.isFinite(retail) && retail > 0) {
         return { ...plan, price: retail };
       }
       return plan;
     });
-  }, [livePlans, retailPriceMap, checkerPriceMap]);
+  }, [livePlans, mergedRetailPriceMap, mergedCheckerPriceMap]);
 
   const handleCustomerOrderFulfilled = (summary: CustomerOrderSummary) => {
     const orderRecord: OrderRecord = {
@@ -1999,22 +2064,6 @@ export default function App() {
           />
         )}
 
-        {activeView === 'status' && (
-          <div className="space-y-4">
-            <button
-              type="button"
-              onClick={() => navigateToView('dashboard')}
-              className="inline-flex items-center gap-2 text-sm font-semibold text-slate-300 hover:text-white cursor-pointer"
-            >
-              <ArrowLeft className="w-4 h-4" />
-              Back to Dashboard
-            </button>
-            <ServiceAvailabilityPanel
-              snapshot={serviceAvailability}
-              onRefresh={handleRefreshServiceAvailability}
-            />
-          </div>
-        )}
         {activeView === 'notifications' && (
           <NotificationsView
             notifications={state.notifications}

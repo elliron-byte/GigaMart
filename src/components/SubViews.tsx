@@ -40,7 +40,6 @@ import {
 import { WithdrawalModal } from './WithdrawalModal';
 import { AccountLedgerSection } from './AccountLedgerSection';
 import { WebhookEventsCard } from './WebhookEventsCard';
-import { ServiceAvailabilityPanel } from './ServiceAvailabilityPanel';
 import {
   AgentStoreConfig,
   BundlePlan,
@@ -1757,13 +1756,6 @@ export function AgentStoreView({
         <ArrowLeft className="w-4 h-4" />
         Back to Dashboard
       </button>
-
-      {onRefreshAvailability && (
-        <ServiceAvailabilityPanel
-          snapshot={serviceAvailability}
-          onRefresh={onRefreshAvailability}
-        />
-      )}
 
       <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.06] overflow-hidden">
         <div className="dm-rainbow-strip h-[4px]" aria-hidden="true" />

@@ -708,37 +708,23 @@ export function DepositView({
 
             <div className="grid grid-cols-3 gap-2.5">
               {networkAvailabilityCards.map((net) => {
-                const isOperational = net.status === 'operational';
                 const isOutOfStock = net.status === 'out_of_stock';
                 const isMaintenance = net.status === 'maintenance';
-                const isDegraded = net.status === 'degraded';
-                const cardClass = isOperational
-                  ? 'bg-[#111c30] border-emerald-500/20'
-                  : isOutOfStock
+                const cardClass = isOutOfStock
                   ? 'bg-rose-500/[0.06] border-rose-500/25'
                   : isMaintenance
                   ? 'bg-amber-500/[0.06] border-amber-500/25'
-                  : isDegraded
-                  ? 'bg-sky-500/[0.06] border-sky-400/25'
-                  : 'bg-[#111c30] border-white/[0.1]';
-                const textClass = isOperational
-                  ? 'text-[#34d399]'
-                  : isOutOfStock
+                  : 'bg-[#111c30] border-emerald-500/20';
+                const textClass = isOutOfStock
                   ? 'text-rose-300'
                   : isMaintenance
                   ? 'text-amber-300'
-                  : isDegraded
-                  ? 'text-sky-300'
-                  : 'text-slate-400';
-                const label = isOperational
-                  ? 'In stock'
-                  : isOutOfStock
+                  : 'text-[#34d399]';
+                const label = isOutOfStock
                   ? 'Out of stock'
                   : isMaintenance
                   ? 'Maintenance'
-                  : isDegraded
-                  ? 'Unavailable'
-                  : 'Checking...';
+                  : 'In stock';
 
                 return (
                   <div

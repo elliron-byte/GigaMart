@@ -9,6 +9,10 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { WhatsAppGlyph } from './BrandLogos';
+import {
+  sendSupportMessageToFirebase,
+  subscribeSupportMessages,
+} from '../lib/firebaseSync';
 
 const SUPPORT_EMAIL = 'ellironforson@icloud.com';
 
@@ -85,6 +89,26 @@ export function LiveChatView({
     };
   }, []);
 
+  const mergeThreadMessages = (incomingMsgs: LiveChatMessage[]) => {
+    if (incomingMsgs.length === 0) return;
+    setStage((prev) => (prev === 'routing' ? prev : 'connected'));
+    setMessages((prev) => {
+      const systemPrefix = prev.filter(
+        (m) => m.id === 'welcome' || m.id.startsWith('local-sys-')
+      );
+      const mergedById = new Map<string, LiveChatMessage>();
+      for (const m of prev) {
+        if (m.id !== 'welcome' && !m.id.startsWith('local-sys-')) {
+          mergedById.set(m.id, m);
+        }
+      }
+      for (const m of incomingMsgs) {
+        mergedById.set(m.id, m);
+      }
+      return [...systemPrefix, ...Array.from(mergedById.values())];
+    });
+  };
+
   const loadServerThread = async () => {
     if (!accountId) return;
     try {
@@ -100,41 +124,54 @@ export function LiveChatView({
         return;
       }
 
-      setStage((prev) => (prev === 'routing' ? prev : 'connected'));
       const serverMsgs: LiveChatMessage[] = json.data.map((m) => ({
         id: m.id,
         from: m.from === 'admin' ? 'admin' : 'user',
         text: m.text,
         time: formatIsoTime(m.createdAt),
       }));
-
-      setMessages((prev) => {
-        const systemPrefix = prev.filter(
-          (m) =>
-            m.id === 'welcome' ||
-            m.id.startsWith('local-sys-')
-        );
-        // Merge without duplicating any server message ID
-        const existingServerIds = new Set(serverMsgs.map((s) => s.id));
-        const localUnsynced = prev.filter(
-          (m) =>
-            m.id.startsWith('local-user-') && !existingServerIds.has(m.id)
-        );
-        return [...systemPrefix, ...serverMsgs, ...localUnsynced];
-      });
+      mergeThreadMessages(serverMsgs);
     } catch {
       // Keep current chat state on transient network failure
     }
   };
 
   useEffect(() => {
+    if (!accountId) return;
+    const unsubscribe = subscribeSupportMessages(
+      accountId,
+      (fbMsgs) => {
+        if (fbMsgs.length === 0) return;
+        const mapped: LiveChatMessage[] = fbMsgs.map((m) => ({
+          id: m.id,
+          from: m.from === 'admin' ? 'admin' : 'user',
+          text: m.text,
+          time: formatIsoTime(m.createdAt),
+        }));
+        setStage((prev) => (prev === 'routing' ? prev : 'connected'));
+        setMessages((prev) => {
+          const systemPrefix = prev.filter(
+            (m) => m.id === 'welcome' || m.id.startsWith('local-sys-')
+          );
+          return [...systemPrefix, ...mapped];
+        });
+      },
+      () => {
+        // If Firestore rules haven't been published yet, fall back to server polling
+        void loadServerThread();
+      }
+    );
+
     void loadServerThread();
     const interval = window.setInterval(() => {
       if (!document.hidden) {
         void loadServerThread();
       }
-    }, 10_000);
-    return () => window.clearInterval(interval);
+    }, 15_000);
+    return () => {
+      unsubscribe();
+      window.clearInterval(interval);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accountId]);
 
@@ -198,7 +235,18 @@ export function LiveChatView({
   const postToAgent = async (trimmed: string) => {
     setSending(true);
     try {
-      const res = await fetch('/api/support/messages', {
+      // Primary: persist directly in Firebase Firestore so messages stay permanently & sync live
+      const fbRes = await sendSupportMessageToFirebase({
+        accountId,
+        sender: 'user',
+        text: trimmed,
+        name: userName,
+        email: userEmail,
+        phone: userPhone,
+      });
+
+      // Secondary mirror to backend store so fallback admin views also stay in sync
+      const serverPromise = fetch('/api/support/messages', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -208,23 +256,49 @@ export function LiveChatView({
           phone: userPhone,
           text: trimmed,
         }),
-      });
-      if (res.ok) {
+      }).catch(() => null);
+
+      if (fbRes.ok && fbRes.data) {
+        void serverPromise;
+        // onSnapshot listener immediately renders the saved message; ensure visible even before push
+        const saved = fbRes.data;
+        setMessages((prev) =>
+          prev.some((m) => m.id === saved.id)
+            ? prev
+            : [
+                ...prev,
+                {
+                  id: saved.id,
+                  from: 'user',
+                  text: saved.text,
+                  time: formatIsoTime(saved.createdAt),
+                },
+              ]
+        );
+        return;
+      }
+
+      const res = await serverPromise;
+      if (res && res.ok) {
         const json = (await res.json()) as {
           status: 'success' | 'error';
           data?: StoredServerMsg;
         };
         if (json.status === 'success' && json.data) {
           const saved = json.data;
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: saved.id,
-              from: 'user',
-              text: saved.text,
-              time: formatIsoTime(saved.createdAt),
-            },
-          ]);
+          setMessages((prev) =>
+            prev.some((m) => m.id === saved.id)
+              ? prev
+              : [
+                  ...prev,
+                  {
+                    id: saved.id,
+                    from: 'user',
+                    text: saved.text,
+                    time: formatIsoTime(saved.createdAt),
+                  },
+                ]
+          );
           return;
         }
       }
