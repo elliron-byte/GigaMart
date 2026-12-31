@@ -4768,6 +4768,49 @@ app.post('/api/admin/messages/:accountId/reply', requireAdmin, (req, res) => {
   res.status(201).json({ status: 'success', data: reply });
 });
 
+app.post('/api/admin/messages/:accountId/end', requireAdmin, (req, res) => {
+  const accountId = sanitizeAccountId(req.params.accountId);
+  if (!accountId) {
+    res.status(400).json({ status: 'error', message: 'Account ID is required.' });
+    return;
+  }
+  const text =
+    String(req.body?.text ?? '').trim().slice(0, 1000) ||
+    'Conversation ended by GigaMart Agent. You are now back with the GigaMart Virtual Assistant — ask any basic question anytime, or tap "Speak with an agent" if you need human support again.';
+
+  if (!adminStore.messages[accountId]) {
+    adminStore.messages[accountId] = [];
+  }
+  for (const m of adminStore.messages[accountId]) {
+    if (m.from === 'user') m.readByAdmin = true;
+  }
+
+  const rawId = typeof req.body?.id === 'string' ? req.body.id.trim() : '';
+  const validClientId = /^[a-zA-Z0-9_-]{1,120}$/.test(rawId) ? rawId : '';
+  const existing = validClientId
+    ? adminStore.messages[accountId].find((m) => m.id === validClientId)
+    : undefined;
+  if (existing) {
+    res.status(200).json({ status: 'success', data: existing });
+    return;
+  }
+
+  const endMsg: StoredSupportMessage = {
+    id: validClientId || `end_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    from: 'admin',
+    text,
+    createdAt: new Date().toISOString(),
+    readByAdmin: true,
+  };
+  adminStore.messages[accountId].push(endMsg);
+  if (adminStore.messages[accountId].length > 500) {
+    adminStore.messages[accountId] = adminStore.messages[accountId].slice(-500);
+  }
+  saveAdminStore();
+
+  res.status(201).json({ status: 'success', data: endMsg });
+});
+
 app.post('/api/admin/messages/:accountId/read', requireAdmin, (req, res) => {
   const accountId = sanitizeAccountId(req.params.accountId);
   const msgs = adminStore.messages[accountId] ?? [];

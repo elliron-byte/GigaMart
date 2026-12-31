@@ -167,6 +167,17 @@ const API_BASE = String(import.meta.env.VITE_STOREFRONT_API_URL || '')
   .trim()
   .replace(/\/+$/, '');
 
+const CONVERSATION_ENDED_TEXT =
+  'Conversation ended by GigaMart Agent. You are now back with the GigaMart Virtual Assistant — ask any basic question anytime, or tap "Speak with an agent" if you need human support again.';
+
+function isConversationEndedMessage(text: string): boolean {
+  const normalized = (text || '').trim().toLowerCase();
+  return (
+    normalized === CONVERSATION_ENDED_TEXT.toLowerCase() ||
+    normalized.startsWith('conversation ended by gigamart agent')
+  );
+}
+
 export type AdminTab =
   | 'accounts'
   | 'messages'
@@ -334,6 +345,8 @@ export function AdminPanelView({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [confirmClearChatId, setConfirmClearChatId] = useState<string | null>(null);
   const [clearingChatId, setClearingChatId] = useState<string | null>(null);
+  const [confirmEndChatId, setConfirmEndChatId] = useState<string | null>(null);
+  const [endingChatId, setEndingChatId] = useState<string | null>(null);
 
   // Verified numbers directory & verification form state
   const [verifiedNumbers, setVerifiedNumbers] = useState<VerifiedNumberRecord[]>([]);
@@ -1477,10 +1490,65 @@ export function AdminPanelView({
         setSelectedThreadId(null);
       }
       setConfirmClearChatId(null);
+      setConfirmEndChatId(null);
       flashNotice('ok', 'Whole chat cleared permanently.');
       await loadAccounts();
     } finally {
       setClearingChatId(null);
+    }
+  };
+
+  const handleEndConversation = async (accountId: string) => {
+    setEndingChatId(accountId);
+    try {
+      const targetMeta =
+        threads.find((t) => t.accountId === accountId) ??
+        accounts.find((a) => a.accountId === accountId);
+
+      const fbRes = await sendSupportMessageToFirebase({
+        accountId,
+        sender: 'admin',
+        text: CONVERSATION_ENDED_TEXT,
+        name: targetMeta?.name,
+        email: targetMeta?.email,
+        phone: targetMeta?.phone,
+      }).catch(() => ({ ok: false as const, permissionDenied: true, data: undefined }));
+
+      const res = await adminFetch(
+        `/api/admin/messages/${encodeURIComponent(accountId)}/end`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            id: fbRes.ok && fbRes.data ? fbRes.data.id : undefined,
+            text: CONVERSATION_ENDED_TEXT,
+          }),
+        }
+      ).catch(() => null);
+
+      if (fbRes.ok) {
+        setFbAdminStatus('connected');
+      } else if (fbRes.permissionDenied) {
+        setFbAdminStatus('needs_setup');
+      }
+
+      if ((res && res.ok) || fbRes.ok) {
+        setConfirmEndChatId(null);
+        flashNotice(
+          'ok',
+          'Conversation ended. Customer has been returned to the Virtual Assistant.'
+        );
+        await Promise.all([
+          loadMessages(),
+          loadAccounts(),
+          selectedAccountId === accountId
+            ? loadAccountDetail(accountId, true)
+            : Promise.resolve(),
+        ]);
+      } else {
+        flashNotice('err', 'Could not end conversation right now.');
+      }
+    } finally {
+      setEndingChatId(null);
     }
   };
 
@@ -2579,41 +2647,87 @@ export function AdminPanelView({
                   <h3 className="text-sm sm:text-base font-extrabold text-white">
                     Support Messages ({accountDetail.messages.length})
                   </h3>
-                  {accountDetail.messages.length > 0 &&
-                    (confirmClearChatId === accountDetail.accountId ? (
-                      <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {accountDetail.messages.length > 0 &&
+                      !isConversationEndedMessage(
+                        accountDetail.messages[accountDetail.messages.length - 1]?.text ?? ''
+                      ) &&
+                      (confirmEndChatId === accountDetail.accountId ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={endingChatId === accountDetail.accountId}
+                            onClick={() => void handleEndConversation(accountDetail.accountId)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500 text-[#0c1424] text-xs font-extrabold hover:bg-amber-400 disabled:opacity-60 cursor-pointer"
+                          >
+                            {endingChatId === accountDetail.accountId ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                            )}
+                            Confirm End
+                          </button>
+                          <button
+                            type="button"
+                            disabled={endingChatId === accountDetail.accountId}
+                            onClick={() => setConfirmEndChatId(null)}
+                            className="px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-slate-200 text-xs font-bold cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
                         <button
                           type="button"
-                          disabled={clearingChatId === accountDetail.accountId}
-                          onClick={() => void handleClearChat(accountDetail.accountId)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-500 text-white text-xs font-extrabold hover:bg-rose-600 disabled:opacity-60 cursor-pointer"
+                          onClick={() => {
+                            setConfirmClearChatId(null);
+                            setConfirmEndChatId(accountDetail.accountId);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-300 text-xs font-bold cursor-pointer"
                         >
-                          {clearingChatId === accountDetail.accountId ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Trash2 className="w-3.5 h-3.5" />
-                          )}
-                          Confirm Clear
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          End Conversation
                         </button>
+                      ))}
+                    {accountDetail.messages.length > 0 &&
+                      (confirmClearChatId === accountDetail.accountId ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={clearingChatId === accountDetail.accountId}
+                            onClick={() => void handleClearChat(accountDetail.accountId)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-500 text-white text-xs font-extrabold hover:bg-rose-600 disabled:opacity-60 cursor-pointer"
+                          >
+                            {clearingChatId === accountDetail.accountId ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Trash2 className="w-3.5 h-3.5" />
+                            )}
+                            Confirm Clear
+                          </button>
+                          <button
+                            type="button"
+                            disabled={clearingChatId === accountDetail.accountId}
+                            onClick={() => setConfirmClearChatId(null)}
+                            className="px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-slate-200 text-xs font-bold cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
                         <button
                           type="button"
-                          disabled={clearingChatId === accountDetail.accountId}
-                          onClick={() => setConfirmClearChatId(null)}
-                          className="px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-slate-200 text-xs font-bold cursor-pointer"
+                          onClick={() => {
+                            setConfirmEndChatId(null);
+                            setConfirmClearChatId(accountDetail.accountId);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-200 text-xs font-bold cursor-pointer"
                         >
-                          Cancel
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Clear Chat
                         </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmClearChatId(accountDetail.accountId)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-200 text-xs font-bold cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        Clear Chat
-                      </button>
-                    ))}
+                      ))}
+                  </div>
                 </div>
 
                 <div
@@ -2625,28 +2739,41 @@ export function AdminPanelView({
                       This user has not sent any messages yet.
                     </p>
                   ) : (
-                    accountDetail.messages.map((m) => (
-                      <div
-                        key={m.id}
-                        className={`flex flex-col ${
-                          m.from === 'admin' ? 'items-end' : 'items-start'
-                        }`}
-                      >
+                    accountDetail.messages.map((m) =>
+                      isConversationEndedMessage(m.text) ? (
+                        <div key={m.id} className="flex justify-center py-1.5">
+                          <div className="px-3.5 py-2 rounded-xl bg-amber-500/10 border border-amber-500/30 text-center max-w-[90%]">
+                            <p className="text-[11px] font-extrabold text-amber-300">
+                              Conversation Ended
+                            </p>
+                            <p className="text-[10px] text-slate-400 mt-0.5">
+                              Customer returned to Virtual Assistant · {formatDateTime(m.createdAt)}
+                            </p>
+                          </div>
+                        </div>
+                      ) : (
                         <div
-                          className={`max-w-[85%] px-3.5 py-2.5 rounded-2xl text-xs leading-relaxed whitespace-pre-wrap break-words ${
-                            m.from === 'admin'
-                              ? 'bg-[#4f1bd8] text-white font-medium'
-                              : 'bg-[#0c1526] text-slate-200 border border-white/[0.08]'
+                          key={m.id}
+                          className={`flex flex-col ${
+                            m.from === 'admin' ? 'items-end' : 'items-start'
                           }`}
                         >
-                          {m.text}
+                          <div
+                            className={`max-w-[85%] px-3.5 py-2.5 rounded-2xl text-xs leading-relaxed whitespace-pre-wrap break-words ${
+                              m.from === 'admin'
+                                ? 'bg-[#4f1bd8] text-white font-medium'
+                                : 'bg-[#0c1526] text-slate-200 border border-white/[0.08]'
+                            }`}
+                          >
+                            {m.text}
+                          </div>
+                          <span className="text-[10px] text-slate-500 mt-1 px-1">
+                            {m.from === 'admin' ? 'Admin' : accountDetail.name} ·{' '}
+                            {formatDateTime(m.createdAt)}
+                          </span>
                         </div>
-                        <span className="text-[10px] text-slate-500 mt-1 px-1">
-                          {m.from === 'admin' ? 'Admin' : accountDetail.name} ·{' '}
-                          {formatDateTime(m.createdAt)}
-                        </span>
-                      </div>
-                    ))
+                      )
+                    )
                   )}
                 </div>
 
@@ -2726,14 +2853,23 @@ export function AdminPanelView({
                     >
                       <div className="flex items-center justify-between gap-2">
                         <p className="text-sm font-bold text-white truncate">{t.name}</p>
-                        {t.unreadCount > 0 && (
-                          <span className="px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-extrabold">
-                            {t.unreadCount}
-                          </span>
-                        )}
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {isConversationEndedMessage(t.lastMessage?.text ?? '') && (
+                            <span className="px-1.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[9.5px] font-bold">
+                              Ended
+                            </span>
+                          )}
+                          {t.unreadCount > 0 && (
+                            <span className="px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-extrabold">
+                              {t.unreadCount}
+                            </span>
+                          )}
+                        </div>
                       </div>
                       <p className="text-xs text-slate-400 truncate mt-1">
-                        {t.lastMessage?.text}
+                        {isConversationEndedMessage(t.lastMessage?.text ?? '')
+                          ? 'Conversation ended'
+                          : t.lastMessage?.text}
                       </p>
                       <p className="text-[10.5px] text-slate-500 mt-1">
                         {formatDateTime(t.lastMessage?.createdAt ?? '')}
@@ -2771,6 +2907,48 @@ export function AdminPanelView({
                     >
                       View Full Account
                     </button>
+                    {!isConversationEndedMessage(
+                      activeThread.messages[activeThread.messages.length - 1]?.text ??
+                        activeThread.lastMessage?.text ??
+                        ''
+                    ) &&
+                      (confirmEndChatId === activeThread.accountId ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={endingChatId === activeThread.accountId}
+                            onClick={() => void handleEndConversation(activeThread.accountId)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500 text-[#0c1424] text-xs font-extrabold hover:bg-amber-400 disabled:opacity-60 cursor-pointer"
+                          >
+                            {endingChatId === activeThread.accountId ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                            )}
+                            Confirm End
+                          </button>
+                          <button
+                            type="button"
+                            disabled={endingChatId === activeThread.accountId}
+                            onClick={() => setConfirmEndChatId(null)}
+                            className="px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-slate-200 text-xs font-bold cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConfirmClearChatId(null);
+                            setConfirmEndChatId(activeThread.accountId);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-300 text-xs font-bold cursor-pointer"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          End Conversation
+                        </button>
+                      ))}
                     {confirmClearChatId === activeThread.accountId ? (
                       <>
                         <button
@@ -2798,7 +2976,10 @@ export function AdminPanelView({
                     ) : (
                       <button
                         type="button"
-                        onClick={() => setConfirmClearChatId(activeThread.accountId)}
+                        onClick={() => {
+                          setConfirmEndChatId(null);
+                          setConfirmClearChatId(activeThread.accountId);
+                        }}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-200 text-xs font-bold cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -2812,28 +2993,41 @@ export function AdminPanelView({
                   ref={threadChatScrollRef}
                   className="flex-1 overflow-y-auto overscroll-contain p-4 space-y-2.5 max-h-[380px]"
                 >
-                  {activeThread.messages.map((m) => (
-                    <div
-                      key={m.id}
-                      className={`flex flex-col ${
-                        m.from === 'admin' ? 'items-end' : 'items-start'
-                      }`}
-                    >
+                  {activeThread.messages.map((m) =>
+                    isConversationEndedMessage(m.text) ? (
+                      <div key={m.id} className="flex justify-center py-1.5">
+                        <div className="px-3.5 py-2 rounded-xl bg-amber-500/10 border border-amber-500/30 text-center max-w-[90%]">
+                          <p className="text-[11px] font-extrabold text-amber-300">
+                            Conversation Ended
+                          </p>
+                          <p className="text-[10px] text-slate-400 mt-0.5">
+                            Customer returned to Virtual Assistant · {formatDateTime(m.createdAt)}
+                          </p>
+                        </div>
+                      </div>
+                    ) : (
                       <div
-                        className={`max-w-[85%] px-4 py-2.5 rounded-2xl text-xs sm:text-sm leading-relaxed whitespace-pre-wrap break-words ${
-                          m.from === 'admin'
-                            ? 'bg-[#4f1bd8] text-white'
-                            : 'bg-[#0c1526] text-slate-200 border border-white/[0.08]'
+                        key={m.id}
+                        className={`flex flex-col ${
+                          m.from === 'admin' ? 'items-end' : 'items-start'
                         }`}
                       >
-                        {m.text}
+                        <div
+                          className={`max-w-[85%] px-4 py-2.5 rounded-2xl text-xs sm:text-sm leading-relaxed whitespace-pre-wrap break-words ${
+                            m.from === 'admin'
+                              ? 'bg-[#4f1bd8] text-white'
+                              : 'bg-[#0c1526] text-slate-200 border border-white/[0.08]'
+                          }`}
+                        >
+                          {m.text}
+                        </div>
+                        <span className="text-[10px] text-slate-500 mt-1 px-1">
+                          {m.from === 'admin' ? 'Admin' : activeThread.name} ·{' '}
+                          {formatDateTime(m.createdAt)}
+                        </span>
                       </div>
-                      <span className="text-[10px] text-slate-500 mt-1 px-1">
-                        {m.from === 'admin' ? 'Admin' : activeThread.name} ·{' '}
-                        {formatDateTime(m.createdAt)}
-                      </span>
-                    </div>
-                  ))}
+                    )
+                  )}
                 </div>
 
                 <form

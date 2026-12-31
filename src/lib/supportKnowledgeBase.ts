@@ -14,6 +14,17 @@ export const LEVEL3_ESCALATION_TEXT = `I apologize that we haven’t been able t
 
 Would you like us to connect you with a support agent or send your complaint to our support email?`;
 
+export const CONVERSATION_ENDED_TEXT =
+  'Conversation ended by GigaMart Agent. You are now back with the GigaMart Virtual Assistant — ask any basic question anytime, or tap "Speak with an agent" if you need human support again.';
+
+export function isConversationEndedMessage(text: string): boolean {
+  const normalized = (text || '').trim().toLowerCase();
+  return (
+    normalized === CONVERSATION_ENDED_TEXT.toLowerCase() ||
+    normalized.startsWith('conversation ended by gigamart agent')
+  );
+}
+
 export type OrderTroubleshootStatus = 'Pending' | 'Processing' | 'Failed' | 'Delivered';
 
 export type KnowledgeMatch =

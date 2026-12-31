@@ -751,6 +751,8 @@ export async function sendSupportMessageToFirebase(params: {
   name?: string;
   email?: string;
   phone?: string;
+  messageId?: string;
+  createdAtMs?: number;
 }): Promise<FirebaseOpResult<FirebaseSupportMessage>> {
   const uid = auth.currentUser?.uid;
   const safeAccountId = sanitizeDocId(params.accountId);
@@ -759,9 +761,17 @@ export async function sendSupportMessageToFirebase(params: {
     return { ok: false, error: 'Cannot send empty message.' };
   }
 
-  const nowMs = Date.now();
+  const nowMs =
+    typeof params.createdAtMs === 'number' &&
+    Number.isFinite(params.createdAtMs) &&
+    params.createdAtMs > 0
+      ? Math.floor(params.createdAtMs)
+      : Date.now();
   const nowIso = new Date(nowMs).toISOString();
-  const messageId = `msg_${nowMs}_${Math.random().toString(36).slice(2, 8)}`;
+  const rawProvidedId = typeof params.messageId === 'string' ? params.messageId.trim() : '';
+  const messageId = /^[a-zA-Z0-9_-]{1,120}$/.test(rawProvidedId)
+    ? rawProvidedId
+    : `msg_${nowMs}_${Math.random().toString(36).slice(2, 8)}`;
   const threadRef = doc(db, 'supportThreads', safeAccountId);
   const msgRef = doc(db, 'supportThreads', safeAccountId, 'messages', messageId);
 

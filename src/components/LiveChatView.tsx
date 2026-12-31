@@ -14,6 +14,7 @@ import {
   classifyCustomerMessage,
   findRelevantOrderSummary,
   getOrderStatusTroubleshootReply,
+  isConversationEndedMessage,
   isWithinSupportHours,
   LEVEL3_ESCALATION_TEXT,
   SUPPORT_EMAIL,
@@ -81,6 +82,7 @@ interface DailySessionState {
   stage: RoutingStage;
   pendingIssue?: string;
   ticketNumber?: string;
+  lastEndedMessageId?: string;
 }
 
 const VALID_STAGES = new Set<RoutingStage>([
@@ -204,6 +206,8 @@ function loadDailyState(accountId: string): DailySessionState {
       stage: validStage,
       pendingIssue: typeof parsed.pendingIssue === 'string' ? parsed.pendingIssue : undefined,
       ticketNumber: typeof parsed.ticketNumber === 'string' ? parsed.ticketNumber : undefined,
+      lastEndedMessageId:
+        typeof parsed.lastEndedMessageId === 'string' ? parsed.lastEndedMessageId : undefined,
     };
   } catch {
     return { date: today, stage: 'idle' };
@@ -276,23 +280,45 @@ function generateTicketNumber(): string {
 
 function mergeAndSortMessages(
   localMsgs: LiveChatMessage[],
-  remoteMsgs: LiveChatMessage[]
+  fbMsgs: LiveChatMessage[],
+  serverMsgs: LiveChatMessage[]
 ): LiveChatMessage[] {
-  const map = new Map<string, LiveChatMessage>();
+  const byId = new Map<string, LiveChatMessage>();
   for (const m of localMsgs) {
     if (m.id === 'welcome') continue;
-    map.set(m.id, m);
+    byId.set(m.id, m);
   }
-  for (const m of remoteMsgs) {
-    map.set(m.id, m);
+  for (const m of serverMsgs) {
+    byId.set(m.id, m);
   }
-  const combined = Array.from(map.values()).sort(
-    (a, b) => a.createdAtMs - b.createdAtMs
-  );
-  if (combined.length === 0) {
+  for (const m of fbMsgs) {
+    byId.set(m.id, m);
+  }
+
+  const sorted = Array.from(byId.values()).sort((a, b) => {
+    if (a.createdAtMs !== b.createdAtMs) return a.createdAtMs - b.createdAtMs;
+    return a.id.localeCompare(b.id);
+  });
+
+  // Secondary guard for legacy duplicate records created under different IDs within 5 seconds
+  const deduped: LiveChatMessage[] = [];
+  for (const msg of sorted) {
+    const cleanText = msg.text.trim();
+    const isDuplicate = deduped.some(
+      (prev) =>
+        prev.from === msg.from &&
+        prev.text.trim() === cleanText &&
+        Math.abs(prev.createdAtMs - msg.createdAtMs) <= 5_000
+    );
+    if (!isDuplicate) {
+      deduped.push(msg);
+    }
+  }
+
+  if (deduped.length === 0) {
     return [makeWelcomeMessage()];
   }
-  return combined;
+  return deduped;
 }
 
 const PROBLEM_NATURES = [
@@ -348,10 +374,63 @@ export function LiveChatView({
   );
   const lastSignatureRef = useRef('');
   const routingTimerRef = useRef<number | null>(null);
-  const remoteMessagesRef = useRef<LiveChatMessage[]>([]);
+  const botReplyTimerRef = useRef<number | null>(null);
+  const lastCreatedAtMsRef = useRef<number>(
+    messages.reduce((max, m) => Math.max(max, m.createdAtMs || 0), 0)
+  );
+  const fbMessagesRef = useRef<LiveChatMessage[]>([]);
+  const serverMessagesRef = useRef<LiveChatMessage[]>([]);
   const localMessagesRef = useRef<LiveChatMessage[]>(loadLocalLog(accountId));
-  const hadRemoteMessagesRef = useRef(false);
+  const firebaseActiveRef = useRef(false);
+  const hadFirestoreMessagesRef = useRef(false);
   const pendingIssueRef = useRef<string | null>(pendingIssue);
+  const lastHandledEndedIdRef = useRef<string | null>(
+    loadDailyState(accountId).lastEndedMessageId ?? null
+  );
+
+  const nextMonotonicMs = () => {
+    const now = Date.now();
+    const next = Math.max(now, lastCreatedAtMsRef.current + 1);
+    lastCreatedAtMsRef.current = next;
+    return next;
+  };
+
+  const makeOrderedLocalMsg = (
+    prefix: string,
+    from: 'agent' | 'user',
+    text: string,
+    extras?: Partial<
+      Pick<
+        LiveChatMessage,
+        | 'showSupportEmail'
+        | 'showSolvedChoice'
+        | 'showOrderStatusChoice'
+        | 'showLevel2FollowupChoice'
+        | 'showEscalationChoice'
+        | 'showSkipRefChoice'
+        | 'showEmailForm'
+        | 'ticketNumber'
+      >
+    >
+  ): LiveChatMessage => {
+    const ms = nextMonotonicMs();
+    const base = makeLocalMsg(prefix, from, text, extras);
+    const iso = new Date(ms).toISOString();
+    return {
+      ...base,
+      id: `${prefix}_${ms}_${Math.random().toString(36).slice(2, 6)}`,
+      createdAtMs: ms,
+      createdAtIso: iso,
+      time: formatIsoTime(iso),
+    };
+  };
+
+  const clearPendingBotTimer = () => {
+    if (botReplyTimerRef.current !== null) {
+      window.clearTimeout(botReplyTimerRef.current);
+      botReplyTimerRef.current = null;
+    }
+  };
 
   const resizeInputTextarea = (el?: HTMLTextAreaElement | null) => {
     const target = el ?? inputTextareaRef.current;
@@ -392,21 +471,30 @@ export function LiveChatView({
       stage,
       pendingIssue: pendingIssue ?? undefined,
       ticketNumber: activeTicketNumber ?? undefined,
+      lastEndedMessageId: lastHandledEndedIdRef.current ?? undefined,
     });
   }, [accountId, stage, pendingIssue, activeTicketNumber]);
 
   // Reload state when accountId changes
   useEffect(() => {
+    clearPendingBotTimer();
     const cached = loadLocalLog(accountId);
     localMessagesRef.current = cached;
-    remoteMessagesRef.current = [];
-    hadRemoteMessagesRef.current = false;
+    fbMessagesRef.current = [];
+    serverMessagesRef.current = [];
+    firebaseActiveRef.current = false;
+    hadFirestoreMessagesRef.current = false;
     hasInitialScrolledRef.current = false;
-    const initial = mergeAndSortMessages(cached, []);
+    const initial = mergeAndSortMessages(cached, [], []);
+    lastCreatedAtMsRef.current = initial.reduce(
+      (max, m) => Math.max(max, m.createdAtMs || 0),
+      0
+    );
     lastMessageIdRef.current = initial.length > 0 ? initial[initial.length - 1].id : null;
     lastSignatureRef.current = initial.map((m) => `${m.id}:${m.createdAtMs}:${m.text}`).join('|');
     setMessages(initial);
     const day = loadDailyState(accountId);
+    lastHandledEndedIdRef.current = day.lastEndedMessageId ?? null;
     setStage(day.stage);
     setPendingIssue(day.pendingIssue ?? null);
     setActiveTicketNumber(day.ticketNumber ?? null);
@@ -437,66 +525,111 @@ export function LiveChatView({
 
   useEffect(() => {
     return () => {
+      clearPendingBotTimer();
       if (routingTimerRef.current !== null) {
         window.clearTimeout(routingTimerRef.current);
       }
     };
   }, []);
 
+  const syncMergedMessages = (autoScroll = false) => {
+    const merged = mergeAndSortMessages(
+      localMessagesRef.current,
+      fbMessagesRef.current,
+      serverMessagesRef.current
+    );
+    lastCreatedAtMsRef.current = Math.max(
+      lastCreatedAtMsRef.current,
+      merged.reduce((max, m) => Math.max(max, m.createdAtMs || 0), 0)
+    );
+    applyMergedMessages(merged, autoScroll);
+  };
+
   const commitLocalMessage = (msg: LiveChatMessage) => {
     localMessagesRef.current = [...localMessagesRef.current, msg];
     saveLocalLog(accountId, localMessagesRef.current);
-    applyMergedMessages(
-      mergeAndSortMessages(localMessagesRef.current, remoteMessagesRef.current),
-      true
-    );
+    syncMergedMessages(true);
   };
 
-  const replaceLocalMessageById = (oldId: string, replacement: LiveChatMessage) => {
+  const promoteLocalMessageToRemote = (
+    oldId: string,
+    replacement: LiveChatMessage,
+    target: 'fb' | 'server'
+  ) => {
     localMessagesRef.current = localMessagesRef.current.filter((m) => m.id !== oldId);
     saveLocalLog(accountId, localMessagesRef.current);
-    const alreadyRemote = remoteMessagesRef.current.some((m) => m.id === replacement.id);
-    if (!alreadyRemote) {
-      remoteMessagesRef.current = [...remoteMessagesRef.current, replacement];
+    const ref = target === 'fb' ? fbMessagesRef : serverMessagesRef;
+    const idx = ref.current.findIndex((m) => m.id === replacement.id);
+    if (idx === -1) {
+      ref.current = [...ref.current, replacement];
+    } else {
+      const copy = [...ref.current];
+      copy[idx] = replacement;
+      ref.current = copy;
     }
-    applyMergedMessages(
-      mergeAndSortMessages(localMessagesRef.current, remoteMessagesRef.current),
-      false
-    );
+    syncMergedMessages(false);
   };
 
   const handleRemoteCleared = () => {
+    clearPendingBotTimer();
     clearLocalChatStorage(accountId);
     localMessagesRef.current = [];
-    remoteMessagesRef.current = [];
-    hadRemoteMessagesRef.current = false;
+    fbMessagesRef.current = [];
+    serverMessagesRef.current = [];
+    hadFirestoreMessagesRef.current = false;
+    lastHandledEndedIdRef.current = null;
+    lastCreatedAtMsRef.current = Date.now();
     setPendingIssue(null);
     setActiveTicketNumber(null);
     setStage('idle');
     applyMergedMessages([makeWelcomeMessage()], false);
   };
 
+  const syncStageFromRemoteAdminMessages = (remoteMsgs: LiveChatMessage[]) => {
+    const today = getTodayKey();
+    let latestAdmin: LiveChatMessage | null = null;
+    for (const m of remoteMsgs) {
+      if (m.from !== 'admin') continue;
+      if (getTodayKey(m.createdAtMs) !== today) continue;
+      if (!latestAdmin || m.createdAtMs >= latestAdmin.createdAtMs) {
+        latestAdmin = m;
+      }
+    }
+    if (!latestAdmin) return;
+    if (isConversationEndedMessage(latestAdmin.text)) {
+      if (lastHandledEndedIdRef.current !== latestAdmin.id) {
+        lastHandledEndedIdRef.current = latestAdmin.id;
+        clearPendingBotTimer();
+        setPendingIssue(null);
+        setActiveTicketNumber(null);
+        setStage('idle');
+        saveDailyState(accountId, {
+          date: today,
+          stage: 'idle',
+          lastEndedMessageId: latestAdmin.id,
+        });
+      }
+      return;
+    }
+    setStage((prev) => (prev === 'idle' ? 'connected' : prev));
+  };
+
   const loadServerThread = async () => {
-    if (!accountId) return;
+    if (!accountId || firebaseActiveRef.current) return;
     try {
       const res = await fetch(
         `/api/support/messages?accountId=${encodeURIComponent(accountId)}`
       );
-      if (!res.ok) return;
+      if (!res.ok || firebaseActiveRef.current) return;
       const json = (await res.json()) as {
         status: 'success' | 'error';
         data?: StoredServerMsg[];
       };
       if (json.status !== 'success' || !Array.isArray(json.data)) return;
 
-      if (json.data.length === 0) {
-        if (hadRemoteMessagesRef.current) {
-          handleRemoteCleared();
-        }
-        return;
-      }
+      // Never wipe chat based on an empty ephemeral server response on Vercel cold starts
+      if (json.data.length === 0) return;
 
-      hadRemoteMessagesRef.current = true;
       const serverMsgs: LiveChatMessage[] = json.data.map((m) => {
         const ms = Date.parse(m.createdAt) || Date.now();
         return {
@@ -509,23 +642,9 @@ export function LiveChatView({
           isLocalOnly: false,
         };
       });
-      const byId = new Map<string, LiveChatMessage>();
-      for (const m of remoteMessagesRef.current) byId.set(m.id, m);
-      for (const m of serverMsgs) byId.set(m.id, m);
-      const mergedRemote = Array.from(byId.values()).sort(
-        (a, b) => a.createdAtMs - b.createdAtMs
-      );
-      remoteMessagesRef.current = mergedRemote;
-      const lastAdminToday = mergedRemote.some(
-        (m) => m.from === 'admin' && getTodayKey(m.createdAtMs) === getTodayKey()
-      );
-      if (lastAdminToday) {
-        setStage((prev) => (prev === 'idle' ? 'connected' : prev));
-      }
-      applyMergedMessages(
-        mergeAndSortMessages(localMessagesRef.current, remoteMessagesRef.current),
-        false
-      );
+      serverMessagesRef.current = serverMsgs;
+      syncStageFromRemoteAdminMessages(serverMsgs);
+      syncMergedMessages(false);
     } catch {
       // Keep current chat state on transient network failure
     }
@@ -536,13 +655,15 @@ export function LiveChatView({
     const unsubscribe = subscribeSupportMessages(
       accountId,
       (fbMsgs) => {
+        firebaseActiveRef.current = true;
         if (fbMsgs.length === 0) {
-          if (hadRemoteMessagesRef.current) {
+          // Only treat as admin-cleared if Firestore previously had messages in this session
+          if (hadFirestoreMessagesRef.current) {
             handleRemoteCleared();
           }
           return;
         }
-        hadRemoteMessagesRef.current = true;
+        hadFirestoreMessagesRef.current = true;
         const mapped: LiveChatMessage[] = fbMsgs.map((m) => ({
           id: m.id,
           from: m.from === 'admin' ? 'admin' : 'user',
@@ -552,35 +673,32 @@ export function LiveChatView({
           createdAtMs: m.createdAtMs || Date.parse(m.createdAt) || Date.now(),
           isLocalOnly: false,
         }));
-        remoteMessagesRef.current = mapped;
-        const remoteIds = new Set(mapped.map((m) => m.id));
-        const filteredLocal = localMessagesRef.current.filter((m) => !remoteIds.has(m.id));
+        fbMessagesRef.current = mapped;
+        // Clear any server fallback copy that mirrors a Firestore message ID
+        const fbIds = new Set(mapped.map((m) => m.id));
+        const filteredLocal = localMessagesRef.current.filter((m) => !fbIds.has(m.id));
         if (filteredLocal.length !== localMessagesRef.current.length) {
           localMessagesRef.current = filteredLocal;
           saveLocalLog(accountId, filteredLocal);
         }
-        const lastAdminToday = mapped.some(
-          (m) => m.from === 'admin' && getTodayKey(m.createdAtMs) === getTodayKey()
-        );
-        if (lastAdminToday) {
-          setStage((prev) => (prev === 'idle' ? 'connected' : prev));
+        if (serverMessagesRef.current.length > 0) {
+          serverMessagesRef.current = [];
         }
-        applyMergedMessages(
-          mergeAndSortMessages(localMessagesRef.current, remoteMessagesRef.current),
-          false
-        );
+        syncStageFromRemoteAdminMessages(mapped);
+        syncMergedMessages(false);
       },
       () => {
+        firebaseActiveRef.current = false;
         void loadServerThread();
       }
     );
 
-    void loadServerThread();
+    // Fallback poll only runs if Firestore live subscription is not active
     const interval = window.setInterval(() => {
-      if (!document.hidden) {
+      if (!document.hidden && !firebaseActiveRef.current) {
         void loadServerThread();
       }
-    }, 4_000);
+    }, 5_000);
     return () => {
       unsubscribe();
       window.clearInterval(interval);
@@ -590,12 +708,17 @@ export function LiveChatView({
 
   const postToAgent = async (
     trimmed: string,
-    replaceLocalId?: string | null,
+    localRefMsg?: { id: string; createdAtMs: number } | null,
     silentOnError = false
   ): Promise<boolean> => {
-    if (!replaceLocalId) {
+    const isFreshSend = !localRefMsg;
+    if (isFreshSend) {
       setSending(true);
     }
+    const stableMs = localRefMsg?.createdAtMs ?? nextMonotonicMs();
+    const stableId =
+      localRefMsg?.id ?? `msg_${stableMs}_${Math.random().toString(36).slice(2, 8)}`;
+
     try {
       const fbRes = await sendSupportMessageToFirebase({
         accountId,
@@ -604,14 +727,15 @@ export function LiveChatView({
         name: userName,
         email: userEmail,
         phone: userPhone,
+        messageId: stableId,
+        createdAtMs: stableMs,
       });
 
-      const mirrorId = fbRes.ok && fbRes.data ? fbRes.data.id : undefined;
       const serverPromise = fetch('/api/support/messages', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          id: mirrorId,
+          id: stableId,
           accountId,
           name: userName,
           email: userEmail,
@@ -622,7 +746,7 @@ export function LiveChatView({
 
       if (fbRes.ok && fbRes.data) {
         void serverPromise;
-        hadRemoteMessagesRef.current = true;
+        hadFirestoreMessagesRef.current = true;
         const saved = fbRes.data;
         const savedMsg: LiveChatMessage = {
           id: saved.id,
@@ -630,19 +754,16 @@ export function LiveChatView({
           text: saved.text,
           time: formatIsoTime(saved.createdAt),
           createdAtIso: saved.createdAt,
-          createdAtMs: saved.createdAtMs || Date.parse(saved.createdAt) || Date.now(),
+          createdAtMs: stableMs,
           isLocalOnly: false,
         };
-        if (replaceLocalId) {
-          replaceLocalMessageById(replaceLocalId, savedMsg);
+        if (localRefMsg) {
+          promoteLocalMessageToRemote(localRefMsg.id, savedMsg, 'fb');
         } else {
-          if (!remoteMessagesRef.current.some((m) => m.id === savedMsg.id)) {
-            remoteMessagesRef.current = [...remoteMessagesRef.current, savedMsg];
+          if (!fbMessagesRef.current.some((m) => m.id === savedMsg.id)) {
+            fbMessagesRef.current = [...fbMessagesRef.current, savedMsg];
           }
-          applyMergedMessages(
-            mergeAndSortMessages(localMessagesRef.current, remoteMessagesRef.current),
-            true
-          );
+          syncMergedMessages(true);
         }
         return true;
       }
@@ -654,7 +775,6 @@ export function LiveChatView({
           data?: StoredServerMsg;
         };
         if (json.status === 'success' && json.data) {
-          hadRemoteMessagesRef.current = true;
           const saved = json.data;
           const savedMsg: LiveChatMessage = {
             id: saved.id,
@@ -662,27 +782,24 @@ export function LiveChatView({
             text: saved.text,
             time: formatIsoTime(saved.createdAt),
             createdAtIso: saved.createdAt,
-            createdAtMs: Date.parse(saved.createdAt) || Date.now(),
+            createdAtMs: stableMs,
             isLocalOnly: false,
           };
-          if (replaceLocalId) {
-            replaceLocalMessageById(replaceLocalId, savedMsg);
+          if (localRefMsg) {
+            promoteLocalMessageToRemote(localRefMsg.id, savedMsg, 'server');
           } else {
-            if (!remoteMessagesRef.current.some((m) => m.id === savedMsg.id)) {
-              remoteMessagesRef.current = [...remoteMessagesRef.current, savedMsg];
+            if (!serverMessagesRef.current.some((m) => m.id === savedMsg.id)) {
+              serverMessagesRef.current = [...serverMessagesRef.current, savedMsg];
             }
-            applyMergedMessages(
-              mergeAndSortMessages(localMessagesRef.current, remoteMessagesRef.current),
-              true
-            );
+            syncMergedMessages(true);
           }
           return true;
         }
       }
 
-      if (!silentOnError && !replaceLocalId) {
+      if (!silentOnError && isFreshSend) {
         commitLocalMessage(
-          makeLocalMsg(
+          makeOrderedLocalMsg(
             'local-sys-err',
             'agent',
             `We couldn't send that message right now. Please try again or reach our support email (${SUPPORT_EMAIL}).`,
@@ -692,9 +809,9 @@ export function LiveChatView({
       }
       return false;
     } catch {
-      if (!silentOnError && !replaceLocalId) {
+      if (!silentOnError && isFreshSend) {
         commitLocalMessage(
-          makeLocalMsg(
+          makeOrderedLocalMsg(
             'local-sys-err',
             'agent',
             `Connection issue while sending your message. Please retry or reach our support email (${SUPPORT_EMAIL}).`,
@@ -704,7 +821,7 @@ export function LiveChatView({
       }
       return false;
     } finally {
-      if (!replaceLocalId) {
+      if (isFreshSend) {
         setSending(false);
       }
     }
@@ -732,7 +849,7 @@ export function LiveChatView({
     setStage('routing');
     setActiveTicketNumber(ticketNo);
     commitLocalMessage(
-      makeLocalMsg(
+      makeOrderedLocalMsg(
         'local-sys-routing',
         'agent',
         'Your chat is being routed to a support agent right now...'
@@ -747,6 +864,8 @@ export function LiveChatView({
     ].filter(Boolean);
 
     // Notify admin in Firebase & server (creates persistent ticket & inbox alert)
+    const ticketMsgId = `tkt_${ticketNo}`;
+    const ticketMsgMs = nextMonotonicMs();
     const notifyAdminPromise = Promise.all([
       sendSupportMessageToFirebase({
         accountId,
@@ -755,6 +874,8 @@ export function LiveChatView({
         name: userName,
         email: userEmail,
         phone: userPhone,
+        messageId: ticketMsgId,
+        createdAtMs: ticketMsgMs,
       }).catch(() => null),
       fetch('/api/support/tickets', {
         method: 'POST',
@@ -785,7 +906,7 @@ export function LiveChatView({
         : `Your support ticket #${ticketNo} has been created and our administrator has been notified. Because no agent is currently available outside support hours (Mon - Sun: 8AM - 9PM GMT), your request has been queued.${orderLine}\n\nYou can still send extra messages below and an agent will reply here as soon as available.`;
 
       commitLocalMessage(
-        makeLocalMsg('local-sys-connected', 'agent', statusText, {
+        makeOrderedLocalMsg('local-sys-connected', 'agent', statusText, {
           ticketNumber: ticketNo,
         })
       );
@@ -801,7 +922,7 @@ export function LiveChatView({
     if (stage === 'routing') return;
     if (stage === 'connected') {
       commitLocalMessage(
-        makeLocalMsg(
+        makeOrderedLocalMsg(
           'local-sys-already-routed',
           'agent',
           activeTicketNumber
@@ -812,9 +933,10 @@ export function LiveChatView({
       return;
     }
 
-    const userMsg = makeLocalMsg('local-sys-agentreq', 'user', userPromptText);
+    clearPendingBotTimer();
+    const userMsg = makeOrderedLocalMsg('msg', 'user', userPromptText);
     commitLocalMessage(userMsg);
-    void postToAgent(userPromptText, userMsg.id, true);
+    void postToAgent(userPromptText, userMsg, true);
 
     const summary =
       pendingIssueRef.current ||
@@ -828,7 +950,7 @@ export function LiveChatView({
     }
     setStage('ask_escalation');
     commitLocalMessage(
-      makeLocalMsg('local-sys-l3', 'agent', LEVEL3_ESCALATION_TEXT, {
+      makeOrderedLocalMsg('local-sys-l3', 'agent', LEVEL3_ESCALATION_TEXT, {
         showEscalationChoice: true,
       })
     );
@@ -838,11 +960,11 @@ export function LiveChatView({
     if (stage === 'routing') return;
     if (choice === 'agent') {
       commitLocalMessage(
-        makeLocalMsg('local-sys-pick-agent', 'user', 'Connect to a support agent')
+        makeOrderedLocalMsg('local-sys-pick-agent', 'user', 'Connect to a support agent')
       );
       setStage('collect_ticket_problem');
       commitLocalMessage(
-        makeLocalMsg(
+        makeOrderedLocalMsg(
           'local-sys-ask-problem',
           'agent',
           'Sure! Please briefly describe the problem you are experiencing so I can open a support ticket for you.'
@@ -852,7 +974,7 @@ export function LiveChatView({
     }
 
     commitLocalMessage(
-      makeLocalMsg('local-sys-pick-email', 'user', 'Send an email to support')
+      makeOrderedLocalMsg('local-sys-pick-email', 'user', 'Send an email to support')
     );
     setEmailFormAddress(userEmail || '');
     setEmailFormDescription(pendingIssueRef.current || '');
@@ -860,7 +982,7 @@ export function LiveChatView({
     setEmailFormSubmittedId(null);
     setStage('collect_email_form');
     commitLocalMessage(
-      makeLocalMsg(
+      makeOrderedLocalMsg(
         'local-sys-email-form',
         'agent',
         'Please fill in the email support details below and tap Submit Email Request:',
@@ -871,14 +993,15 @@ export function LiveChatView({
 
   const handleOrderStatusChoice = (statusChoice: OrderTroubleshootStatus) => {
     if (stage === 'routing') return;
-    const userMsg = makeLocalMsg('local-sys-ostatus', 'user', statusChoice);
+    clearPendingBotTimer();
+    const userMsg = makeOrderedLocalMsg('msg', 'user', statusChoice);
     commitLocalMessage(userMsg);
-    void postToAgent(`Order status reported: ${statusChoice}`, userMsg.id, true);
+    void postToAgent(`Order status reported: ${statusChoice}`, userMsg, true);
 
     const { reply } = getOrderStatusTroubleshootReply(statusChoice);
     setStage('level2_followup');
     commitLocalMessage(
-      makeLocalMsg('local-sys-l2-res', 'agent', reply, {
+      makeOrderedLocalMsg('local-sys-l2-res', 'agent', reply, {
         showLevel2FollowupChoice: true,
       })
     );
@@ -889,9 +1012,9 @@ export function LiveChatView({
     if (solved) {
       setStage('awaiting_issue');
       setPendingIssue(null);
-      commitLocalMessage(makeLocalMsg('local-sys-solved', 'user', 'That helped, thanks!'));
+      commitLocalMessage(makeOrderedLocalMsg('local-sys-solved', 'user', 'That helped, thanks!'));
       commitLocalMessage(
-        makeLocalMsg(
+        makeOrderedLocalMsg(
           'local-sys-done',
           'agent',
           'You’re welcome! Is there anything else I can help you with today?'
@@ -907,23 +1030,23 @@ export function LiveChatView({
     if (resolved) {
       setStage('awaiting_issue');
       setPendingIssue(null);
-      commitLocalMessage(makeLocalMsg('local-sys-l2-ok', 'user', 'That solved it, thanks'));
+      commitLocalMessage(makeOrderedLocalMsg('local-sys-l2-ok', 'user', 'That solved it, thanks'));
       commitLocalMessage(
-        makeLocalMsg(
+        makeOrderedLocalMsg(
           'local-sys-l2-done',
           'agent',
           'Glad your issue is resolved! Is there anything else I can assist you with?'
         )
       );
     } else {
-      commitLocalMessage(makeLocalMsg('local-sys-l2-no', 'user', 'Still unresolved'));
+      commitLocalMessage(makeOrderedLocalMsg('local-sys-l2-no', 'user', 'Still unresolved'));
       triggerLevel3Escalation();
     }
   };
 
   const handleSkipTransactionRef = () => {
     if (stage !== 'collect_ticket_ref') return;
-    commitLocalMessage(makeLocalMsg('local-sys-skipref', 'user', 'Not applicable / Skip'));
+    commitLocalMessage(makeOrderedLocalMsg('local-sys-skipref', 'user', 'Not applicable / Skip'));
     const issueDesc =
       pendingIssueRef.current || 'Customer requested support ticket assistance.';
     void createTicketAndRouteToAgent(issueDesc, '');
@@ -1010,7 +1133,7 @@ export function LiveChatView({
       setEmailFormDescription('');
       setEmailFormRef('');
       commitLocalMessage(
-        makeLocalMsg(
+        makeOrderedLocalMsg(
           'local-sys-eml-ok',
           'agent',
           `Your email support request (${confirmedId}) has been submitted successfully for ${cleanEmail}.\n\nOur support team will review your ${cleanNature.toLowerCase()} details and get back to you. Is there anything else I can assist you with?`
@@ -1041,13 +1164,14 @@ export function LiveChatView({
 
     // Level 3 step 1: customer describes problem for support ticket
     if (effectiveStage === 'collect_ticket_problem') {
-      const userMsg = makeLocalMsg('local-sys-prob', 'user', trimmed);
+      clearPendingBotTimer();
+      const userMsg = makeOrderedLocalMsg('msg', 'user', trimmed);
       commitLocalMessage(userMsg);
-      void postToAgent(`Ticket issue description: ${trimmed}`, userMsg.id, true);
+      void postToAgent(`Ticket issue description: ${trimmed}`, userMsg, true);
       setPendingIssue(trimmed);
       setStage('collect_ticket_ref');
       commitLocalMessage(
-        makeLocalMsg(
+        makeOrderedLocalMsg(
           'local-sys-ask-ref',
           'agent',
           'Thank you. Please enter your transaction reference if applicable, or tap "Not Applicable / Skip" below to create your support ticket.',
@@ -1059,7 +1183,7 @@ export function LiveChatView({
 
     // Level 3 step 2: customer enters transaction reference -> retrieve real order info & create ticket
     if (effectiveStage === 'collect_ticket_ref') {
-      const userMsg = makeLocalMsg('local-sys-ref', 'user', trimmed);
+      const userMsg = makeOrderedLocalMsg('local-sys-ref', 'user', trimmed);
       commitLocalMessage(userMsg);
       const cleanRef = /^(none|skip|n\/a|no|not applicable)$/i.test(trimmed)
         ? ''
@@ -1116,15 +1240,17 @@ export function LiveChatView({
       return;
     }
 
-    // Persist customer message immediately
-    const userMsg = makeLocalMsg('local-sys-u', 'user', trimmed);
+    // Persist customer message immediately with its exact ID and monotonic timestamp
+    clearPendingBotTimer();
+    const userMsg = makeOrderedLocalMsg('msg', 'user', trimmed);
     commitLocalMessage(userMsg);
-    void postToAgent(trimmed, userMsg.id, true);
+    void postToAgent(trimmed, userMsg, true);
 
-    window.setTimeout(() => {
+    botReplyTimerRef.current = window.setTimeout(() => {
+      botReplyTimerRef.current = null;
       if (classification.kind === 'security_warning') {
         commitLocalMessage(
-          makeLocalMsg('local-sys-sec', 'agent', classification.reply)
+          makeOrderedLocalMsg('local-sys-sec', 'agent', classification.reply)
         );
         return;
       }
@@ -1132,7 +1258,7 @@ export function LiveChatView({
       if (classification.kind === 'greeting') {
         setStage('awaiting_issue');
         commitLocalMessage(
-          makeLocalMsg('local-sys-greet', 'agent', classification.reply)
+          makeOrderedLocalMsg('local-sys-greet', 'agent', classification.reply)
         );
         return;
       }
@@ -1140,7 +1266,7 @@ export function LiveChatView({
       if (classification.kind === 'thanks') {
         setStage('awaiting_issue');
         commitLocalMessage(
-          makeLocalMsg('local-sys-thanks', 'agent', classification.reply)
+          makeOrderedLocalMsg('local-sys-thanks', 'agent', classification.reply)
         );
         return;
       }
@@ -1148,7 +1274,7 @@ export function LiveChatView({
       if (classification.kind === 'faq') {
         setStage('awaiting_issue');
         commitLocalMessage(
-          makeLocalMsg('local-sys-faq', 'agent', classification.reply, {
+          makeOrderedLocalMsg('local-sys-faq', 'agent', classification.reply, {
             showSolvedChoice: true,
           })
         );
@@ -1160,7 +1286,7 @@ export function LiveChatView({
         if (classification.flow === 'order_status') {
           setStage('level2_order_status');
           commitLocalMessage(
-            makeLocalMsg('local-sys-l2-status', 'agent', classification.reply, {
+            makeOrderedLocalMsg('local-sys-l2-status', 'agent', classification.reply, {
               showOrderStatusChoice: true,
             })
           );
@@ -1169,7 +1295,7 @@ export function LiveChatView({
         if (classification.flow === 'wrong_number') {
           setStage('level2_followup');
           commitLocalMessage(
-            makeLocalMsg('local-sys-l2-wrong', 'agent', classification.reply, {
+            makeOrderedLocalMsg('local-sys-l2-wrong', 'agent', classification.reply, {
               showLevel2FollowupChoice: true,
             })
           );
@@ -1177,7 +1303,7 @@ export function LiveChatView({
         }
         setStage('level2_followup');
         commitLocalMessage(
-          makeLocalMsg('local-sys-l2-gen', 'agent', classification.reply, {
+          makeOrderedLocalMsg('local-sys-l2-gen', 'agent', classification.reply, {
             showLevel2FollowupChoice: true,
           })
         );
@@ -1241,12 +1367,20 @@ export function LiveChatView({
             ref={chatScrollRef}
             className="flex-1 overflow-y-auto overscroll-contain p-4 sm:p-5 space-y-3 max-h-[410px] sm:max-h-[450px]"
           >
-            {messages.map((m, idx) => {
-              const prev = idx > 0 ? messages[idx - 1] : null;
-              const showDate =
-                !prev || getTodayKey(prev.createdAtMs) !== getTodayKey(m.createdAtMs);
-              const isLast = idx === messages.length - 1;
-              return (
+            {(() => {
+              let lastAssistantIdx = -1;
+              for (let i = messages.length - 1; i >= 0; i -= 1) {
+                if (messages[i].from === 'agent') {
+                  lastAssistantIdx = i;
+                  break;
+                }
+              }
+              return messages.map((m, idx) => {
+                const prev = idx > 0 ? messages[idx - 1] : null;
+                const showDate =
+                  !prev || getTodayKey(prev.createdAtMs) !== getTodayKey(m.createdAtMs);
+                const isLast = idx === lastAssistantIdx;
+                return (
                 <div key={m.id} className="space-y-3">
                   {showDate && (
                     <div className="flex justify-center pt-1">
@@ -1255,6 +1389,22 @@ export function LiveChatView({
                       </span>
                     </div>
                   )}
+                  {isConversationEndedMessage(m.text) ? (
+                    <div className="flex justify-center py-2">
+                      <div className="max-w-[92%] sm:max-w-[82%] px-4 py-3 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-center">
+                        <p className="text-xs font-extrabold text-amber-300">
+                          Conversation Ended
+                        </p>
+                        <p className="text-[11.5px] text-slate-300 mt-1 leading-relaxed">
+                          This chat with the GigaMart Agent has ended. You are now back with the
+                          GigaMart Virtual Assistant — ask any basic question anytime, or tap{' '}
+                          <span className="font-bold text-white">Speak with an agent</span> if you
+                          need human support again.
+                        </p>
+                        <p className="text-[10px] text-slate-400 mt-1.5">{m.time}</p>
+                      </div>
+                    </div>
+                  ) : (
                   <div
                     className={`flex flex-col ${
                       m.from === 'user' ? 'items-end' : 'items-start'
@@ -1470,9 +1620,11 @@ export function LiveChatView({
                       · {m.time}
                     </span>
                   </div>
+                  )}
                 </div>
-              );
-            })}
+                );
+              });
+            })()}
 
             {stage === 'routing' && (
               <div className="flex items-center gap-2 text-xs text-purple-200 px-3.5 py-2.5 rounded-xl bg-[#4f1bd8]/15 border border-[#4f1bd8]/35 w-fit">
