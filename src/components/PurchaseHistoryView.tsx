@@ -17,6 +17,7 @@ import {
   Calendar,
   Receipt,
   AlertCircle,
+  CheckCircle2,
   X,
 } from 'lucide-react';
 import { NetworkId, OrderRecord } from '../types';
@@ -817,16 +818,17 @@ export function PurchaseHistoryView({
           </p>
         </div>
 
-        {/* Fast Lane / Last Delivered & Standard Queue Cards */}
-        {(fastLane || standardQueue) && (
+        {/* Fast Lane / Standard Queue / Last Delivered Cards */}
+        {(fastLane || standardQueue || trackerData?.lastDelivered?.summary) && (
           <div className="rounded-[14px] overflow-hidden border border-white/[0.08] divide-y divide-white/[0.06]">
             {fastLane?.summary && (
               <div className="bg-emerald-500/[0.09] px-4 py-3.5 space-y-1">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-[14px] font-extrabold text-[#34d399]">
                     <Zap className="w-4 h-4 text-amber-400 fill-amber-400 shrink-0" />
                     <span>
-                      Fast lane{fastLane.duration ? ` · ${fastLane.duration}` : ''}
+                      {trackerData?.fastLane ? 'Fast lane' : 'Last delivered'}
+                      {fastLane.duration ? ` · ${fastLane.duration}` : ''}
                     </span>
                   </div>
                   {fastLane.trackingId && (
@@ -835,7 +837,7 @@ export function PurchaseHistoryView({
                     </span>
                   )}
                 </div>
-                <p className="text-[12.5px] text-emerald-200/85 pl-6 leading-relaxed">
+                <p className="text-[12.5px] text-emerald-200/85 sm:pl-6 whitespace-normal break-words leading-relaxed">
                   {fastLane.summary}
                 </p>
               </div>
@@ -843,7 +845,7 @@ export function PurchaseHistoryView({
 
             {standardQueue?.summary && (
               <div className="bg-sky-500/[0.09] px-4 py-3.5 space-y-1">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-[14px] font-extrabold text-sky-300">
                     <Clock className="w-4 h-4 text-sky-400 shrink-0" />
                     <span>
@@ -856,49 +858,32 @@ export function PurchaseHistoryView({
                     </span>
                   )}
                 </div>
-                <p className="text-[12.5px] text-sky-200/85 pl-6 leading-relaxed">
+                <p className="text-[12.5px] text-sky-200/85 sm:pl-6 whitespace-normal break-words leading-relaxed">
                   {standardQueue.summary}
                 </p>
               </div>
             )}
-          </div>
-        )}
 
-        {/* Optional compact live batch stats */}
-        {trackerData?.stats && (
-          <div className="grid grid-cols-4 gap-2 text-center tabular-nums">
-            <div className="rounded-xl bg-[#0c1526] border border-white/[0.06] py-2 px-1">
-              <span className="block text-sm font-extrabold text-[#34d399]">
-                {trackerData.stats.delivered}
-              </span>
-              <span className="block text-[9.5px] font-bold text-slate-400 uppercase mt-0.5">
-                Delivered
-              </span>
-            </div>
-            <div className="rounded-xl bg-[#0c1526] border border-white/[0.06] py-2 px-1">
-              <span className="block text-sm font-extrabold text-amber-300">
-                {trackerData.stats.pending}
-              </span>
-              <span className="block text-[9.5px] font-bold text-slate-400 uppercase mt-0.5">
-                Pending
-              </span>
-            </div>
-            <div className="rounded-xl bg-[#0c1526] border border-white/[0.06] py-2 px-1">
-              <span className="block text-sm font-extrabold text-orange-300">
-                {trackerData.stats.partial}
-              </span>
-              <span className="block text-[9.5px] font-bold text-slate-400 uppercase mt-0.5">
-                Partial
-              </span>
-            </div>
-            <div className="rounded-xl bg-[#0c1526] border border-white/[0.06] py-2 px-1">
-              <span className="block text-sm font-extrabold text-sky-300">
-                {trackerData.stats.checked}
-              </span>
-              <span className="block text-[9.5px] font-bold text-slate-400 uppercase mt-0.5">
-                Checked
-              </span>
-            </div>
+            {trackerData?.lastDelivered?.summary &&
+              trackerData?.fastLane?.summary &&
+              trackerData.lastDelivered.summary !== trackerData.fastLane.summary && (
+                <div className="bg-emerald-500/[0.06] px-4 py-3.5 space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-[13.5px] font-extrabold text-[#34d399]">
+                      <CheckCircle2 className="w-4 h-4 text-[#34d399] shrink-0" />
+                      <span>Last delivered</span>
+                    </div>
+                    {trackerData.lastDelivered.trackingId && (
+                      <span className="px-2.5 py-0.5 rounded-lg bg-emerald-500/20 border border-emerald-400/25 text-[#6ee7b7] font-mono text-[12px] font-bold shrink-0">
+                        #{trackerData.lastDelivered.trackingId}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[12.5px] text-emerald-200/85 sm:pl-6 font-mono whitespace-normal break-words leading-relaxed">
+                    {trackerData.lastDelivered.summary}
+                  </p>
+                </div>
+              )}
           </div>
         )}
 
@@ -964,9 +949,11 @@ export function PurchaseHistoryView({
 
         {/* Checking Now line */}
         {trackerData?.checkingNow?.summary && (
-          <div className="flex items-center gap-2 text-[13px] font-semibold text-sky-300 pt-0.5">
-            <Loader2 className="w-4 h-4 animate-spin text-sky-400 shrink-0" />
-            <span className="font-mono truncate">{trackerData.checkingNow.summary}</span>
+          <div className="flex items-start gap-2 text-[13px] font-semibold text-sky-300 pt-0.5">
+            <Loader2 className="w-4 h-4 animate-spin text-sky-400 shrink-0 mt-0.5" />
+            <span className="font-mono whitespace-normal break-words leading-snug">
+              {trackerData.checkingNow.summary}
+            </span>
           </div>
         )}
 

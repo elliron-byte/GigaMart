@@ -565,48 +565,11 @@ export function MtnBundlesView({
 
         {trackerData ? (
           <div className="space-y-2.5">
-            {trackerData.stats && (
-              <div className="grid grid-cols-4 gap-2">
-                <div className="rounded-lg bg-[#06181a]/90 border border-[#00c853]/15 px-2 py-2 text-center">
-                  <span className="block text-[15px] font-extrabold text-[#34d399] tabular-nums leading-none">
-                    {trackerData.stats.delivered}
-                  </span>
-                  <span className="block text-[9.5px] font-bold text-slate-400 mt-1 tracking-wide">
-                    DELIVERED
-                  </span>
-                </div>
-                <div className="rounded-lg bg-[#06181a]/90 border border-amber-500/15 px-2 py-2 text-center">
-                  <span className="block text-[15px] font-extrabold text-[#ffc107] tabular-nums leading-none">
-                    {trackerData.stats.pending}
-                  </span>
-                  <span className="block text-[9.5px] font-bold text-slate-400 mt-1 tracking-wide">
-                    PENDING
-                  </span>
-                </div>
-                <div className="rounded-lg bg-[#06181a]/90 border border-orange-500/15 px-2 py-2 text-center">
-                  <span className="block text-[15px] font-extrabold text-orange-300 tabular-nums leading-none">
-                    {trackerData.stats.partial}
-                  </span>
-                  <span className="block text-[9.5px] font-bold text-slate-400 mt-1 tracking-wide">
-                    PARTIAL
-                  </span>
-                </div>
-                <div className="rounded-lg bg-[#06181a]/90 border border-blue-500/15 px-2 py-2 text-center">
-                  <span className="block text-[15px] font-extrabold text-[#93c5fd] tabular-nums leading-none">
-                    {trackerData.stats.checked}
-                  </span>
-                  <span className="block text-[9.5px] font-bold text-slate-400 mt-1 tracking-wide">
-                    CHECKED
-                  </span>
-                </div>
-              </div>
-            )}
-
             {trackerData.lastDelivered?.summary && (
-              <div className="rounded-lg bg-[#06181a]/90 border border-[#00c853]/15 px-3.5 py-2.5 flex items-center justify-between gap-3">
-                <div className="min-w-0">
+              <div className="rounded-lg bg-[#06181a]/90 border border-[#00c853]/15 px-3.5 py-2.5 flex flex-wrap items-start justify-between gap-2">
+                <div className="min-w-0 flex-1">
                   <p className="text-[12.5px] font-bold text-[#34d399]">Last delivered</p>
-                  <p className="text-[11px] text-[#34d399]/80 font-mono mt-0.5 truncate sm:whitespace-normal">
+                  <p className="text-[11.5px] text-[#34d399]/85 font-mono mt-0.5 whitespace-normal break-words leading-relaxed">
                     {trackerData.lastDelivered.summary}
                   </p>
                 </div>
@@ -619,8 +582,8 @@ export function MtnBundlesView({
             )}
 
             {trackerData.checkingNow?.summary && (
-              <div className="rounded-lg bg-[#06181a]/90 border border-blue-500/15 px-3.5 py-2.5 flex items-center justify-between gap-3">
-                <p className="text-[12px] font-semibold text-[#93c5fd] font-mono">
+              <div className="rounded-lg bg-[#06181a]/90 border border-blue-500/15 px-3.5 py-2.5 flex items-start justify-between gap-3">
+                <p className="text-[12px] font-semibold text-[#93c5fd] font-mono whitespace-normal break-words leading-relaxed">
                   {trackerData.checkingNow.summary}
                 </p>
               </div>
@@ -636,9 +599,9 @@ export function MtnBundlesView({
                     {trackerData.yourOrders.inCurrentBatch.slice(0, 5).map((item, idx) => (
                       <div
                         key={`${item.phone}-${idx}`}
-                        className="py-1.5 flex items-center justify-between gap-2 text-[11.5px]"
+                        className="py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11.5px]"
                       >
-                        <div className="font-mono text-slate-200 truncate">
+                        <div className="font-mono text-slate-200 break-words">
                           {item.phone}{' '}
                           <span className="text-slate-400">
                             · {formatNetworkCode(item.network)} {item.capacity}GB
