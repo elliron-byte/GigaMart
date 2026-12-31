@@ -5,8 +5,17 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const resolvedDirname = (() => {
+  try {
+    if (typeof __dirname === 'string' && __dirname) return __dirname;
+    if (typeof import.meta !== 'undefined' && import.meta.url) {
+      return path.dirname(fileURLToPath(import.meta.url));
+    }
+  } catch {
+    // Fallback below when import.meta.url is unavailable in bundled CJS
+  }
+  return process.cwd();
+})();
 
 const DATAMART_BASE_URL = 'https://api.datamartgh.shop/api/developer';
 const DATAMART_PURCHASE_URL = 'https://api.datamartgh.shop/api/purchase';
@@ -822,6 +831,20 @@ app.use('/api', (req, res, next) => {
   }
   next();
 });
+app.use((req, _res, next) => {
+  const rec = req as express.Request & { _body?: boolean; body?: unknown };
+  if (rec.body !== undefined) {
+    rec._body = true;
+    if (typeof rec.body === 'string') {
+      try {
+        rec.body = JSON.parse(rec.body);
+      } catch {
+        // Leave string body as-is if not JSON
+      }
+    }
+  }
+  next();
+});
 app.use(
   express.json({
     limit: '1mb',
@@ -924,7 +947,7 @@ async function callDatamart(
         status: 'error',
         code: 'MISSING_API_KEY',
         message:
-          'DATAMART_API_KEY is not configured yet. Add it in AI Studio Secrets and restart the preview.',
+          'DATAMART_API_KEY is not configured on the server. Add it in Environment Variables and redeploy.',
       },
     };
   }
@@ -2283,7 +2306,7 @@ async function callPaystack(
         status: 'error',
         code: 'MISSING_PAYSTACK_KEY',
         message:
-          'Add PAYSTACK_SECRET_KEY (your sk_test_... key) in AI Studio Secrets and restart the preview.',
+          'PAYSTACK_SECRET_KEY is not configured on the server. Add it in Environment Variables and redeploy.',
       },
     };
   }
@@ -2819,18 +2842,10 @@ async function fulfillCustomerOrder(reference: string): Promise<{
   alreadyFulfilled?: boolean;
   data?: ReturnType<typeof buildOrderSummary>;
 }> {
-  const order = pendingCustomerOrders.get(reference);
-  if (!order) {
-    return {
-      ok: false,
-      status: 404,
-      code: 'ORDER_NOT_FOUND',
-      message: 'No pending customer order matched that payment reference.',
-    };
-  }
+  let order = pendingCustomerOrders.get(reference);
 
   // Idempotent return: never buy data from DataMart twice for the same payment
-  if (order.status === 'fulfilled') {
+  if (order?.status === 'fulfilled') {
     return {
       ok: true,
       status: 200,
@@ -2840,7 +2855,7 @@ async function fulfillCustomerOrder(reference: string): Promise<{
   }
 
   // Concurrency lock: block duplicate simultaneous calls (webhook + redirect + button)
-  if (order.status === 'fulfilling') {
+  if (order?.status === 'fulfilling') {
     return {
       ok: false,
       status: 409,
@@ -2866,6 +2881,62 @@ async function fulfillCustomerOrder(reference: string): Promise<{
           ? verifyResult.data.message
           : 'Could not verify payment with Paystack yet. Please retry in a moment.',
     };
+  }
+
+  if (!order) {
+    const meta =
+      paystackData.metadata && typeof paystackData.metadata === 'object'
+        ? (paystackData.metadata as Record<string, unknown>)
+        : null;
+    if (!meta || meta.order_type !== 'customer_data_order') {
+      return {
+        ok: false,
+        status: 404,
+        code: 'ORDER_NOT_FOUND',
+        message: 'No pending customer order matched that payment reference.',
+      };
+    }
+    const rawNet = String(meta.network ?? '').trim();
+    const mappedNet = NETWORK_CODE_MAP[rawNet] ?? NETWORK_CODE_MAP[String(meta.api_network ?? '').trim()];
+    const displayNet = mappedNet ? toDisplayNetwork(mappedNet) : null;
+    const capNum = Number(meta.capacity_gb ?? 0);
+    const phoneNum = normalizeGhPhone(meta.phone_number);
+    const bundlePrice = Number(meta.bundle_price ?? 0);
+    const feeAmount = Number(meta.fee_amount ?? 0);
+    const expectedRetail = Number((bundlePrice + (Number.isFinite(feeAmount) ? feeAmount : 0)).toFixed(2));
+    if (!mappedNet || !displayNet || !Number.isFinite(capNum) || capNum <= 0 || !/^0\d{9}$/.test(phoneNum) || !Number.isFinite(expectedRetail) || expectedRetail <= 0) {
+      return {
+        ok: false,
+        status: 404,
+        code: 'ORDER_NOT_FOUND',
+        message: 'Order details could not be recovered from that payment reference.',
+      };
+    }
+    const customerObj =
+      paystackData.customer && typeof paystackData.customer === 'object'
+        ? (paystackData.customer as Record<string, unknown>)
+        : null;
+    order = {
+      reference,
+      apiNetwork: mappedNet,
+      displayNetwork: displayNet,
+      capacity: capNum,
+      phoneNumber: phoneNum,
+      email: String(customerObj?.email ?? '').trim(),
+      channel: paystackData.channel === 'card' ? 'card' : 'mobile_money',
+      retailPrice: expectedRetail,
+      expectedWholesalePrice: Number.isFinite(Number(meta.expected_wholesale))
+        ? Number(meta.expected_wholesale)
+        : bundlePrice,
+      datamartIdempotencyKey:
+        typeof meta.idempotency_key === 'string' && meta.idempotency_key
+          ? meta.idempotency_key
+          : `dm-ord-${crypto.createHash('sha256').update(reference).digest('hex').slice(0, 24)}`,
+      status: 'awaiting_payment',
+      createdAt: String(paystackData.created_at ?? new Date().toISOString()),
+    };
+    pendingCustomerOrders.set(reference, order);
+    pruneCustomerOrders();
   }
 
   const paystackStatus = String(paystackData.status ?? '').toLowerCase();
@@ -3105,10 +3176,13 @@ app.post('/api/customer-orders/initialize', async (req, res) => {
     metadata: {
       order_type: 'customer_data_order',
       network: displayNetwork,
+      api_network: mappedNetwork,
       capacity_gb: capacityNum,
       phone_number: normalizedPhone,
       bundle_price: retailPrice,
       fee_amount: feeAmount,
+      expected_wholesale: wholesalePrice,
+      idempotency_key: datamartIdempotencyKey,
     },
     ...(callbackUrl ? { callback_url: callbackUrl } : {}),
   };
@@ -3255,7 +3329,7 @@ app.get('/api/status', (_req, res) => {
 
 const ADMIN_STORE_DIR = process.env.VERCEL
   ? path.join('/tmp', 'gigamart-data')
-  : path.resolve(__dirname, 'data');
+  : path.resolve(resolvedDirname, 'data');
 const ADMIN_STORE_FILE = path.join(ADMIN_STORE_DIR, 'gigamart_store.json');
 const ADMIN_SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const ALLOWED_ORDER_STATUSES = [
@@ -4510,18 +4584,41 @@ app.delete('/api/admin/messages/:accountId', requireAdmin, (req, res) => {
   res.json({ status: 'success' });
 });
 
+app.use(
+  '/api',
+  (
+    err: unknown,
+    _req: express.Request,
+    res: express.Response,
+    _next: express.NextFunction
+  ) => {
+    const message =
+      err instanceof Error && err.message
+        ? err.message
+        : 'Unexpected server error.';
+    if (!res.headersSent) {
+      res.status(500).json({
+        status: 'error',
+        code: 'INTERNAL_SERVER_ERROR',
+        message,
+      });
+    }
+  }
+);
+
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
 
   if (!isProd) {
-    const { createServer: createViteServer } = await import('vite');
+    const vitePkg = 'vite';
+    const { createServer: createViteServer } = await import(/* @vite-ignore */ vitePkg);
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
+    const distPath = path.resolve(resolvedDirname, 'dist');
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
