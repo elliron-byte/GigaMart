@@ -1,0 +1,2812 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Activity,
+  AlertCircle,
+  ArrowLeft,
+  Bell,
+  Check,
+  ChevronRight,
+  Coins,
+  Database,
+  KeyRound,
+  Loader2,
+  Lock,
+  LogOut,
+  Mail,
+  MessageSquare,
+  Package,
+  Phone,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Search,
+  Send,
+  ShieldCheck,
+  Trash2,
+  User,
+  Users,
+  Wallet,
+} from 'lucide-react';
+import { AdminSecurityTab } from './AdminSecurityTab';
+import { BUNDLE_PLANS } from '../data/catalog';
+import { DeliveryTrackerData, formatNetworkCode } from '../lib/datamartApi';
+import {
+  constantTimeEqualHex,
+  generateSaltHex,
+  hashPbkdf2Sha256,
+} from '../lib/cryptoHash';
+import { formatRelativeTime } from '../lib/timeAgo';
+import {
+  BroadcastNotification,
+  checkIsFirebaseAdmin,
+  clearSupportThreadInFirebase,
+  createBroadcastNotificationInFirebase,
+  deleteBroadcastNotificationInFirebase,
+  FirebaseAdminAuthConfig,
+  getCurrentFirebaseUid,
+  loadAdminAuthConfigFromFirebase,
+  loadAllFirebaseAccounts,
+  loadFirebaseAccountDetail,
+  loadGlobalPricingFromFirebase,
+  markSupportThreadReadInFirebase,
+  saveAdminAuthConfigToFirebase,
+  saveGlobalPricingToFirebase,
+  sendSupportMessageToFirebase,
+  subscribeAllSupportThreads,
+  subscribeBroadcastNotifications,
+  subscribeSupportMessages,
+  updateOrderStatusInFirebase,
+} from '../lib/firebaseSync';
+
+const FIREBASE_SESSION_TOKEN = '__FIREBASE_ADMIN_SESSION__';
+
+const ORDER_STATUS_OPTIONS = [
+  'Pending',
+  'Processing',
+  'Waiting',
+  'Delivered',
+  'Completed',
+  'Failed',
+  'Refunded',
+  'Cancelled',
+] as const;
+
+interface AdminAccountSummary {
+  accountId: string;
+  name: string;
+  email: string;
+  phone: string;
+  createdAt: string;
+  lastSeenAt: string;
+  totalDeposited: number;
+  totalGbSold: number;
+  totalSpent: number;
+  ordersCount: number;
+  messagesCount: number;
+  unreadMessagesCount: number;
+}
+
+interface AdminOrderRecord {
+  id: string;
+  network: string;
+  planLabel: string;
+  recipient: string;
+  gb: number;
+  amount: number;
+  status: string;
+  createdAt: string;
+  updatedAt?: string;
+  source?: string;
+  orderReference?: string;
+  docId?: string;
+}
+
+interface AdminTxRecord {
+  id: string;
+  type: string;
+  method: string;
+  description: string;
+  amount: number;
+  balanceAfter: number;
+  createdAt: string;
+  reference: string;
+}
+
+interface AdminMessage {
+  id: string;
+  from: 'user' | 'admin';
+  text: string;
+  createdAt: string;
+  readByAdmin: boolean;
+}
+
+interface AdminAccountDetail extends AdminAccountSummary {
+  orders: AdminOrderRecord[];
+  transactions: AdminTxRecord[];
+  messages: AdminMessage[];
+}
+
+interface AdminMessageThread {
+  accountId: string;
+  name: string;
+  email: string;
+  phone: string;
+  unreadCount: number;
+  totalCount: number;
+  lastMessage: AdminMessage;
+  messages: AdminMessage[];
+}
+
+interface AdminBundlePriceRow {
+  key: string;
+  network: 'MTN' | 'ATigo' | 'Telecel';
+  gb: number;
+  wholesalePrice: number;
+  effectivePrice: number;
+  customOverride: number | null;
+}
+
+interface AdminCheckerPriceRow {
+  name: string;
+  description: string;
+  basePrice: number;
+  effectivePrice: number;
+  customOverride: number | null;
+  inStock: boolean;
+  stockCount: number;
+}
+
+const API_BASE = String(import.meta.env.VITE_STOREFRONT_API_URL || '')
+  .trim()
+  .replace(/\/+$/, '');
+
+interface AdminPanelViewProps {
+  onBack?: () => void;
+  onPricingChanged?: () => void;
+  onOrderStatusChanged?: () => void;
+  hideBackButton?: boolean;
+}
+
+type AdminTab = 'accounts' | 'messages' | 'notifications' | 'pricing' | 'tracker' | 'security';
+
+function formatDateTime(iso: string) {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso || '—';
+  return dt.toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function formatWholesale(val: number) {
+  if (!Number.isFinite(val) || val > 100000) return 'Anomaly';
+  return `₵${val.toFixed(2)}`;
+}
+
+export function AdminPanelView({
+  onBack,
+  onPricingChanged,
+  onOrderStatusChanged,
+  hideBackButton = false,
+}: AdminPanelViewProps) {
+  // Token kept strictly in React memory (never persisted in browser storage)
+  const [token, setToken] = useState<string | null>(null);
+  const tokenRef = useRef<string | null>(null);
+  const [adminUser, setAdminUser] = useState<string>('');
+  const [authLoading, setAuthLoading] = useState(true);
+  const [requiresSetup, setRequiresSetup] = useState(false);
+  const [authSource, setAuthSource] = useState<'env' | 'setup' | 'unconfigured'>('unconfigured');
+  const [backendMode, setBackendMode] = useState<'server' | 'firebase'>('server');
+  const [fbAuthConfig, setFbAuthConfig] = useState<FirebaseAdminAuthConfig | null>(null);
+
+  // Login / First-run setup form
+  const [usernameInput, setUsernameInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
+  const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState('');
+
+  // Active tab & selection
+  const [activeTab, setActiveTab] = useState<AdminTab>('accounts');
+  const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+
+  // Data states
+  const [accounts, setAccounts] = useState<AdminAccountSummary[]>([]);
+  const [accountDetail, setAccountDetail] = useState<AdminAccountDetail | null>(null);
+  const [accountSearch, setAccountSearch] = useState('');
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [statusSavingId, setStatusSavingId] = useState<string | null>(null);
+
+  const [threads, setThreads] = useState<AdminMessageThread[]>([]);
+  const [replyText, setReplyText] = useState('');
+  const [replySending, setReplySending] = useState(false);
+  const [detailReplyText, setDetailReplyText] = useState('');
+  const [detailReplySending, setDetailReplySending] = useState(false);
+
+  const [bundles, setBundles] = useState<AdminBundlePriceRow[]>([]);
+  const [checkers, setCheckers] = useState<AdminCheckerPriceRow[]>([]);
+  const [pricingFilter, setPricingFilter] = useState<'ALL' | 'MTN' | 'ATigo' | 'Telecel'>('ALL');
+  const [bundleDrafts, setBundleDrafts] = useState<Record<string, string>>({});
+  const [checkerDrafts, setCheckerDrafts] = useState<Record<string, string>>({});
+  const [savingPriceKey, setSavingPriceKey] = useState<string | null>(null);
+
+  const [trackerData, setTrackerData] = useState<DeliveryTrackerData | null>(null);
+  const [trackerError, setTrackerError] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
+  const [bannerNotice, setBannerNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [fbAdminStatus, setFbAdminStatus] = useState<'checking' | 'connected' | 'needs_setup'>('checking');
+  const [fbUid] = useState<string>(() => getCurrentFirebaseUid() || '');
+  const [uidCopied, setUidCopied] = useState(false);
+  const [fbBundleOverrides, setFbBundleOverrides] = useState<Record<string, number>>({});
+  const [fbCheckerOverrides, setFbCheckerOverrides] = useState<Record<string, number>>({});
+  const serverThreadsRef = useRef<AdminMessageThread[]>([]);
+  const fbThreadsRef = useRef<AdminMessageThread[]>([]);
+  const [fbThreadsList, setFbThreadsList] = useState<AdminMessageThread[]>([]);
+
+  // Broadcast notifications state
+  const [broadcastNotifications, setBroadcastNotifications] = useState<BroadcastNotification[]>([]);
+  const [notifTitle, setNotifTitle] = useState('');
+  const [notifMessage, setNotifMessage] = useState('');
+  const [notifPosting, setNotifPosting] = useState(false);
+  const [notifDeletingId, setNotifDeletingId] = useState<string | null>(null);
+  const [notifError, setNotifError] = useState('');
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [confirmClearChatId, setConfirmClearChatId] = useState<string | null>(null);
+  const [clearingChatId, setClearingChatId] = useState<string | null>(null);
+
+  const applySession = (nextToken: string | null, nextUsername?: string) => {
+    tokenRef.current = nextToken;
+    setToken(nextToken);
+    if (nextUsername !== undefined) {
+      setAdminUser(nextUsername);
+    }
+  };
+
+  const flashNotice = (kind: 'ok' | 'err', text: string) => {
+    setBannerNotice({ kind, text });
+    window.setTimeout(() => {
+      setBannerNotice((prev) => (prev?.text === text ? null : prev));
+    }, 3500);
+  };
+
+  const verifyAgainstFirebaseConfig = async (
+    username: string,
+    password: string,
+    cfg: FirebaseAdminAuthConfig
+  ): Promise<boolean> => {
+    const candidateHash = await hashPbkdf2Sha256(password, cfg.salt);
+    return (
+      username.trim() === cfg.username &&
+      constantTimeEqualHex(candidateHash, cfg.passwordHash)
+    );
+  };
+
+  const syncCredentialsToFirebase = async (
+    username: string,
+    password: string,
+    existingCfg: FirebaseAdminAuthConfig | null
+  ) => {
+    const isAdm = await checkIsFirebaseAdmin().catch(() => false);
+    if (!isAdm) return;
+    const salt = generateSaltHex(16);
+    const passwordHash = await hashPbkdf2Sha256(password, salt);
+    const saved = await saveAdminAuthConfigToFirebase({
+      username,
+      salt,
+      passwordHash,
+      securityQuestions: existingCfg?.securityQuestions ?? [],
+    });
+    if (saved.ok && saved.data) {
+      setFbAuthConfig(saved.data);
+      setFbAdminStatus('connected');
+    }
+  };
+
+  const isServerSessionActive = () =>
+    backendMode === 'server' &&
+    Boolean(tokenRef.current) &&
+    tokenRef.current !== FIREBASE_SESSION_TOKEN;
+
+  const adminFetch = async (url: string, options: RequestInit = {}) => {
+    const sentToken = tokenRef.current;
+    if (backendMode === 'firebase' || sentToken === FIREBASE_SESSION_TOKEN) {
+      return new Response(
+        JSON.stringify({ status: 'error', message: 'Running in Firebase Admin mode.' }),
+        { status: 503, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    const headers: Record<string, string> = {
+      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(options.headers as Record<string, string> | undefined),
+      ...(sentToken ? { Authorization: `Bearer ${sentToken}` } : {}),
+    };
+    const res = await fetch(`${API_BASE}${url}`, { ...options, headers });
+    if (res.status === 401) {
+      const errBody = (await res
+        .clone()
+        .json()
+        .catch(() => null)) as { code?: string } | null;
+      if (
+        sentToken &&
+        sentToken === tokenRef.current &&
+        errBody?.code === 'ADMIN_UNAUTHORIZED'
+      ) {
+        applySession(null, '');
+        setAuthError('Your admin session expired. Please sign in again.');
+      }
+    }
+    return res;
+  };
+
+  const fetchAuthStatusWithRetry = async () => {
+    if (!API_BASE) return null;
+    const attemptFetch = async () => {
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 5500);
+      try {
+        const res = await fetch(`${API_BASE}/api/admin/auth-status`, {
+          signal: controller.signal,
+          cache: 'no-store',
+        });
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok || !ct.includes('application/json')) {
+          return null;
+        }
+        const json = (await res.json()) as {
+          status?: 'success' | 'error';
+          data?: {
+            requiresSetup: boolean;
+            source: 'env' | 'setup' | 'unconfigured';
+          };
+        };
+        if (json.status === 'success' && json.data) {
+          return json.data;
+        }
+        return null;
+      } catch {
+        return null;
+      } finally {
+        window.clearTimeout(timeoutId);
+      }
+    };
+
+    const first = await attemptFetch();
+    if (first) return first;
+    await new Promise((resolve) => window.setTimeout(resolve, 700));
+    return attemptFetch();
+  };
+
+  const checkAuthStatus = async () => {
+    setAuthLoading(true);
+    setAuthError('');
+    try {
+      const [serverData, isAdm] = await Promise.all([
+        fetchAuthStatusWithRetry(),
+        checkIsFirebaseAdmin().catch(() => false),
+      ]);
+
+      const fbRes = isAdm
+        ? await loadAdminAuthConfigFromFirebase().catch(() => ({
+            ok: false as const,
+            data: null,
+            permissionDenied: true,
+            error: 'Could not read Firebase admin config.',
+          }))
+        : null;
+
+      if (fbRes?.ok && fbRes.data) {
+        setFbAuthConfig(fbRes.data);
+        setFbAdminStatus('connected');
+      } else if (fbRes?.permissionDenied) {
+        setFbAdminStatus('needs_setup');
+      } else if (isAdm) {
+        setFbAdminStatus('connected');
+      }
+
+      if (serverData) {
+        setBackendMode('server');
+        if (serverData.requiresSetup && fbRes?.ok && fbRes.data) {
+          setRequiresSetup(false);
+          setAuthSource('setup');
+        } else {
+          setRequiresSetup(serverData.requiresSetup);
+          setAuthSource(serverData.source);
+        }
+        return;
+      }
+
+      // Server unreachable (mobile deployment, cold start timeout, or static hosting)
+      if (isAdm) {
+        if (fbRes?.ok && fbRes.data) {
+          setBackendMode('firebase');
+          setFbAuthConfig(fbRes.data);
+          setRequiresSetup(false);
+          setAuthSource('setup');
+          setAuthError('');
+          return;
+        }
+        if (fbRes?.ok && !fbRes.data) {
+          setBackendMode('firebase');
+          setFbAuthConfig(null);
+          setRequiresSetup(true);
+          setAuthSource('unconfigured');
+          setAuthError('');
+          return;
+        }
+        setAuthError(
+          fbRes?.permissionDenied
+            ? 'Could not reach admin server, and Firebase Admin Auth needs the updated firestore.rules published (including /appConfig/adminAuth).'
+            : fbRes?.error || 'Could not reach admin server or Firebase Admin Auth.'
+        );
+        return;
+      }
+
+      const signedInUid = getCurrentFirebaseUid();
+      setAuthError(
+        signedInUid
+          ? 'Could not reach admin server, and this Firebase account is not linked as an Admin (or firestore.rules needs publishing). Check your connection or tap Retry Connection.'
+          : 'Could not reach admin server. Sign in on the storefront with your GigaMart admin Google/email account first for mobile access, or tap Retry Connection.'
+      );
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void checkAuthStatus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const loadAccounts = async () => {
+    if (!tokenRef.current) return;
+    const [serverRes, fbRes] = await Promise.all([
+      isServerSessionActive()
+        ? adminFetch('/api/admin/accounts').catch(() => null)
+        : Promise.resolve(null),
+      loadAllFirebaseAccounts().catch(() => ({ ok: false as const, permissionDenied: true })),
+    ]);
+
+    const merged = new Map<string, AdminAccountSummary>();
+
+    if (serverRes && serverRes.ok) {
+      const json = (await serverRes.json()) as { status: string; data?: AdminAccountSummary[] };
+      if (json.status === 'success' && Array.isArray(json.data)) {
+        for (const a of json.data) {
+          merged.set(a.accountId, a);
+        }
+      }
+    }
+
+    if (fbRes.ok && Array.isArray(fbRes.data)) {
+      setFbAdminStatus('connected');
+      for (const fa of fbRes.data) {
+        const prev = merged.get(fa.accountId);
+        merged.set(fa.accountId, {
+          ...fa,
+          ordersCount: Math.max(fa.ordersCount, prev?.ordersCount ?? 0),
+          totalDeposited: Math.max(fa.totalDeposited, prev?.totalDeposited ?? 0),
+          totalGbSold: Math.max(fa.totalGbSold, prev?.totalGbSold ?? 0),
+          totalSpent: Math.max(fa.totalSpent, prev?.totalSpent ?? 0),
+          messagesCount: Math.max(fa.messagesCount, prev?.messagesCount ?? 0),
+          unreadMessagesCount: Math.max(fa.unreadMessagesCount, prev?.unreadMessagesCount ?? 0),
+        });
+      }
+    } else if (fbRes.permissionDenied) {
+      setFbAdminStatus('needs_setup');
+    }
+
+    setAccounts(
+      Array.from(merged.values()).sort(
+        (a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt)
+      )
+    );
+  };
+
+  const loadAccountDetail = async (id: string) => {
+    if (!tokenRef.current || !id) return;
+    setDetailLoading(true);
+    try {
+      const [serverRes, fbRes] = await Promise.all([
+        isServerSessionActive()
+          ? adminFetch(`/api/admin/accounts/${encodeURIComponent(id)}`).catch(() => null)
+          : Promise.resolve(null),
+        loadFirebaseAccountDetail(id).catch(() => ({ ok: false as const, permissionDenied: true })),
+      ]);
+
+      let serverData: AdminAccountDetail | null = null;
+      if (serverRes && serverRes.ok) {
+        const json = (await serverRes.json()) as { status: string; data?: AdminAccountDetail };
+        if (json.status === 'success' && json.data) serverData = json.data;
+      }
+
+      if (fbRes.ok && fbRes.data) {
+        setFbAdminStatus('connected');
+        const fd = fbRes.data;
+        const orderMap = new Map<string, AdminOrderRecord>();
+        for (const o of serverData?.orders ?? []) {
+          orderMap.set(o.id, o);
+        }
+        for (const fo of fd.orders) {
+          const prev = orderMap.get(fo.id);
+          orderMap.set(fo.id, { ...prev, ...fo, docId: fo.docId });
+        }
+        const mergedOrders = Array.from(orderMap.values()).sort(
+          (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
+        );
+
+        const txMap = new Map<string, AdminTxRecord>();
+        for (const t of serverData?.transactions ?? []) {
+          txMap.set(t.reference || t.id, t);
+        }
+        for (const ft of fd.transactions) {
+          txMap.set(ft.reference || ft.id, ft);
+        }
+        const mergedTx = Array.from(txMap.values()).sort(
+          (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
+        );
+
+        const msgMap = new Map<string, AdminMessage>();
+        for (const m of serverData?.messages ?? []) {
+          msgMap.set(m.id, m);
+        }
+        for (const fm of fd.messages) {
+          msgMap.set(fm.id, {
+            id: fm.id,
+            from: fm.from,
+            text: fm.text,
+            createdAt: fm.createdAt,
+            readByAdmin: true,
+          });
+        }
+        const mergedMsgs = Array.from(msgMap.values()).sort(
+          (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)
+        );
+
+        let totalGbSold = 0;
+        let totalSpent = 0;
+        for (const o of mergedOrders) {
+          const st = o.status.toLowerCase();
+          if (st !== 'failed' && st !== 'cancelled' && st !== 'refunded') {
+            totalGbSold += Number(o.gb ?? 0);
+            totalSpent += Number(o.amount ?? 0);
+          }
+        }
+        let totalDeposited = 0;
+        for (const t of mergedTx) {
+          if (t.type === 'deposit') totalDeposited += Number(t.amount ?? 0);
+        }
+
+        setAccountDetail({
+          accountId: fd.accountId,
+          name: fd.name || serverData?.name || 'Customer',
+          email: fd.email || serverData?.email || '',
+          phone: fd.phone || serverData?.phone || '',
+          createdAt: fd.createdAt || serverData?.createdAt || new Date().toISOString(),
+          lastSeenAt: fd.lastSeenAt || serverData?.lastSeenAt || new Date().toISOString(),
+          totalDeposited: Number(totalDeposited.toFixed(2)),
+          totalGbSold: Number(totalGbSold.toFixed(2)),
+          totalSpent: Number(totalSpent.toFixed(2)),
+          ordersCount: mergedOrders.length,
+          messagesCount: mergedMsgs.length,
+          unreadMessagesCount: serverData?.unreadMessagesCount ?? 0,
+          orders: mergedOrders,
+          transactions: mergedTx,
+          messages: mergedMsgs,
+        });
+        return;
+      }
+
+      if (fbRes.permissionDenied) {
+        setFbAdminStatus('needs_setup');
+      }
+      if (serverData) {
+        setAccountDetail(serverData);
+      }
+    } finally {
+      setDetailLoading(false);
+    }
+  };
+
+  const mergeThreadLists = (srv: AdminMessageThread[], fb: AdminMessageThread[]) => {
+    setThreads((prevThreads) => {
+      const prevById = new Map<string, AdminMessageThread>();
+      for (const p of prevThreads) prevById.set(p.accountId, p);
+
+      const map = new Map<string, AdminMessageThread>();
+      for (const t of srv) {
+        const existingPrev = prevById.get(t.accountId);
+        if (!existingPrev) {
+          map.set(t.accountId, t);
+        } else {
+          const msgMap = new Map<string, AdminMessage>();
+          for (const m of existingPrev.messages) msgMap.set(m.id, m);
+          for (const m of t.messages) msgMap.set(m.id, m);
+          const combined = Array.from(msgMap.values()).sort(
+            (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)
+          );
+          const prevLastMs = Date.parse(existingPrev.lastMessage?.createdAt || '') || 0;
+          const srvLastMs = Date.parse(t.lastMessage?.createdAt || '') || 0;
+          const latestMsg =
+            combined[combined.length - 1] ??
+            (prevLastMs > srvLastMs ? existingPrev.lastMessage : t.lastMessage);
+          map.set(t.accountId, {
+            ...existingPrev,
+            ...t,
+            unreadCount: Math.max(t.unreadCount, existingPrev.unreadCount),
+            totalCount: Math.max(combined.length, t.totalCount, existingPrev.totalCount),
+            lastMessage: latestMsg,
+            messages: combined,
+          });
+        }
+      }
+
+      for (const ft of fb) {
+        const base = map.get(ft.accountId) ?? prevById.get(ft.accountId);
+        if (!base) {
+          map.set(ft.accountId, ft);
+        } else {
+          const msgMap = new Map<string, AdminMessage>();
+          for (const m of base.messages) msgMap.set(m.id, m);
+          for (const m of ft.messages) msgMap.set(m.id, m);
+          const combined = Array.from(msgMap.values()).sort(
+            (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)
+          );
+          const baseLastMs = Date.parse(base.lastMessage?.createdAt || '') || 0;
+          const fbLastMs = Date.parse(ft.lastMessage?.createdAt || '') || 0;
+          const latestCombined = combined[combined.length - 1];
+          const latestCombinedMs = Date.parse(latestCombined?.createdAt || '') || 0;
+          const lastMessage =
+            fbLastMs >= baseLastMs && fbLastMs >= latestCombinedMs
+              ? ft.lastMessage
+              : latestCombined ?? (fbLastMs >= baseLastMs ? ft.lastMessage : base.lastMessage);
+
+          map.set(ft.accountId, {
+            ...base,
+            name: ft.name || base.name,
+            email: ft.email || base.email,
+            phone: ft.phone || base.phone,
+            unreadCount: ft.unreadCount,
+            totalCount: Math.max(combined.length, ft.totalCount, base.totalCount),
+            lastMessage,
+            messages: combined,
+          });
+        }
+      }
+
+      return Array.from(map.values()).sort(
+        (a, b) =>
+          (Date.parse(b.lastMessage?.createdAt || '') || 0) -
+          (Date.parse(a.lastMessage?.createdAt || '') || 0)
+      );
+    });
+  };
+
+  const loadMessages = async () => {
+    if (!isServerSessionActive()) return;
+    const res = await adminFetch('/api/admin/messages').catch(() => null);
+    if (!res || !res.ok) return;
+    const json = (await res.json()) as { status: string; data?: AdminMessageThread[] };
+    if (json.status === 'success' && Array.isArray(json.data)) {
+      serverThreadsRef.current = json.data;
+      mergeThreadLists(json.data, fbThreadsRef.current);
+    }
+  };
+
+  const applyCatalogPricing = (
+    rawBundles: AdminBundlePriceRow[],
+    rawCheckers: AdminCheckerPriceRow[],
+    fbBundles: Record<string, number>,
+    fbCheckers: Record<string, number>
+  ) => {
+    const nextBundles = rawBundles.map((b) => {
+      const fbPrice = fbBundles[b.key];
+      if (typeof fbPrice === 'number' && Number.isFinite(fbPrice) && fbPrice > 0) {
+        return { ...b, effectivePrice: fbPrice, customOverride: fbPrice };
+      }
+      return b;
+    });
+    const nextCheckers = rawCheckers.map((c) => {
+      const fbPrice = fbCheckers[c.name.toUpperCase()] ?? fbCheckers[c.name];
+      if (typeof fbPrice === 'number' && Number.isFinite(fbPrice) && fbPrice > 0) {
+        return { ...c, effectivePrice: fbPrice, customOverride: fbPrice };
+      }
+      return c;
+    });
+    setBundles(nextBundles);
+    setCheckers(nextCheckers);
+    const bDrafts: Record<string, string> = {};
+    for (const b of nextBundles) {
+      bDrafts[b.key] = String(b.effectivePrice);
+    }
+    setBundleDrafts(bDrafts);
+    const cDrafts: Record<string, string> = {};
+    for (const c of nextCheckers) {
+      cDrafts[c.name] = String(c.effectivePrice);
+    }
+    setCheckerDrafts(cDrafts);
+  };
+
+  const loadPricing = async () => {
+    if (!tokenRef.current) return;
+    const [res, fbPricingRes] = await Promise.all([
+      isServerSessionActive()
+        ? adminFetch('/api/admin/pricing').catch(() => null)
+        : Promise.resolve(null),
+      loadGlobalPricingFromFirebase().catch(() => ({ ok: false as const })),
+    ]);
+
+    const fbBundles = fbPricingRes.ok && fbPricingRes.data ? fbPricingRes.data.bundlePrices : {};
+    const fbCheckers = fbPricingRes.ok && fbPricingRes.data ? fbPricingRes.data.checkerPrices : {};
+    setFbBundleOverrides(fbBundles);
+    setFbCheckerOverrides(fbCheckers);
+
+    if (res && res.ok) {
+      const json = (await res.json().catch(() => null)) as {
+        status?: string;
+        data?: { bundles: AdminBundlePriceRow[]; checkers: AdminCheckerPriceRow[] };
+      } | null;
+      if (json?.status === 'success' && json.data) {
+        applyCatalogPricing(json.data.bundles, json.data.checkers, fbBundles, fbCheckers);
+        return;
+      }
+    }
+
+    // Fallback catalog pricing when running in Firebase mode
+    const fallbackBundles: AdminBundlePriceRow[] = BUNDLE_PLANS.filter(
+      (p): p is typeof p & { network: 'MTN' | 'ATigo' | 'Telecel' } =>
+        p.network === 'MTN' || p.network === 'ATigo' || p.network === 'Telecel'
+    ).map((p) => {
+      const key = `${p.network.toUpperCase()}:${p.gb}`;
+      return {
+        key,
+        network: p.network,
+        gb: p.gb,
+        wholesalePrice: Number((p.price / 1.07).toFixed(2)),
+        effectivePrice: p.price,
+        customOverride: null,
+      };
+    });
+    const fallbackCheckers: AdminCheckerPriceRow[] = ['BECE', 'WAEC'].map((name) => ({
+      name,
+      description: `${name} result checker`,
+      basePrice: 15.7,
+      effectivePrice: 15.7,
+      customOverride: null,
+      inStock: true,
+      stockCount: 1,
+    }));
+    applyCatalogPricing(fallbackBundles, fallbackCheckers, fbBundles, fbCheckers);
+  };
+
+  const loadTracker = async () => {
+    if (!tokenRef.current) return;
+    if (!isServerSessionActive()) {
+      setTrackerError(
+        'Delivery Tracker requires direct server connection. Accounts, Messages, Notifications, Pricing, and Security are all live via Firebase.'
+      );
+      return;
+    }
+    setTrackerError('');
+    try {
+      const res = await adminFetch('/api/admin/delivery-tracker');
+      const json = (await res.json()) as {
+        status: string;
+        message?: string;
+        data?: DeliveryTrackerData;
+      };
+      if (res.ok && json.status === 'success' && json.data) {
+        setTrackerData(json.data);
+      } else {
+        setTrackerError(json.message || 'Could not load DataMart delivery tracker right now.');
+      }
+    } catch {
+      setTrackerError('Network error while contacting delivery tracker.');
+    }
+  };
+
+  const refreshAll = async () => {
+    if (!token) return;
+    setRefreshing(true);
+    try {
+      await Promise.all([
+        loadAccounts(),
+        loadMessages(),
+        loadPricing(),
+        loadTracker(),
+        selectedAccountId ? loadAccountDetail(selectedAccountId) : Promise.resolve(),
+      ]);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!token) return;
+    void checkIsFirebaseAdmin().then((isAdm) => {
+      setFbAdminStatus(isAdm ? 'connected' : 'needs_setup');
+    });
+    void refreshAll();
+    const unsubThreads = subscribeAllSupportThreads(
+      (fbThreads) => {
+        setFbAdminStatus('connected');
+        const mapped: AdminMessageThread[] = fbThreads.map((ft) => ({
+          accountId: ft.accountId,
+          name: ft.name,
+          email: ft.email,
+          phone: ft.phone,
+          unreadCount: ft.unreadForAdmin,
+          totalCount: ft.messageCount,
+          lastMessage: {
+            id: `last-${ft.accountId}-${Date.parse(ft.updatedAtIso) || 0}`,
+            from: ft.lastSender,
+            text: ft.lastMessage,
+            createdAt: ft.updatedAtIso,
+            readByAdmin: ft.unreadForAdmin === 0,
+          },
+          messages: [],
+        }));
+        fbThreadsRef.current = mapped;
+        setFbThreadsList(mapped);
+        mergeThreadLists(serverThreadsRef.current, mapped);
+      },
+      (errInfo) => {
+        if (errInfo.permissionDenied) {
+          setFbAdminStatus('needs_setup');
+        }
+      }
+    );
+
+    const unsubNotifs = subscribeBroadcastNotifications(
+      (items) => {
+        setBroadcastNotifications(items);
+        setNotifError('');
+      },
+      (errInfo) => {
+        if (errInfo.permissionDenied) {
+          setFbAdminStatus('needs_setup');
+          setNotifError(
+            'Publish the updated firestore.rules file in Firebase Console to enable posting notifications.'
+          );
+        } else {
+          setNotifError(errInfo.error);
+        }
+      }
+    );
+
+    return () => {
+      unsubThreads();
+      unsubNotifs();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token]);
+
+  useEffect(() => {
+    if (!token) return;
+    const pollMs = activeTab === 'messages' ? 4_000 : 12_000;
+    const interval = window.setInterval(() => {
+      if (!document.hidden) {
+        setNowMs(Date.now());
+        void loadMessages();
+        if (activeTab === 'accounts') void loadAccounts();
+        if (activeTab === 'tracker') void loadTracker();
+      }
+    }, pollMs);
+    return () => {
+      window.clearInterval(interval);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token, activeTab]);
+
+  const handlePostNotification = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanTitle = notifTitle.trim();
+    const cleanMessage = notifMessage.trim();
+    if (!cleanTitle || !cleanMessage) {
+      setNotifError('Please enter both a title and a message.');
+      return;
+    }
+    setNotifError('');
+    setNotifPosting(true);
+    try {
+      const res = await createBroadcastNotificationInFirebase({
+        title: cleanTitle,
+        message: cleanMessage,
+      });
+      if (!res.ok) {
+        if (res.permissionDenied) {
+          setFbAdminStatus('needs_setup');
+          setNotifError(
+            'Permission denied. Make sure you published the latest firestore.rules (including /notifications) and your UID is in admins.'
+          );
+        } else {
+          setNotifError(res.error || 'Could not post notification.');
+        }
+        return;
+      }
+      setNotifTitle('');
+      setNotifMessage('');
+      setNowMs(Date.now());
+      flashNotice('ok', 'Notification posted! Every signed-in user can see it live.');
+    } finally {
+      setNotifPosting(false);
+    }
+  };
+
+  const handleDeleteNotification = async (id: string) => {
+    setNotifDeletingId(id);
+    setNotifError('');
+    try {
+      const res = await deleteBroadcastNotificationInFirebase(id);
+      if (!res.ok) {
+        if (res.permissionDenied) {
+          setFbAdminStatus('needs_setup');
+          setNotifError(
+            'Permission denied while deleting. Check firestore.rules and admin UID.'
+          );
+        } else {
+          setNotifError(res.error || 'Could not delete notification.');
+        }
+        return;
+      }
+      flashNotice('ok', 'Notification deleted.');
+    } finally {
+      setNotifDeletingId(null);
+    }
+  };
+
+  useEffect(() => {
+    const activeChatId = selectedThreadId || selectedAccountId;
+    if (!token || !activeChatId) {
+      return;
+    }
+    const unsubMsgs = subscribeSupportMessages(
+      activeChatId,
+      (fbMsgs) => {
+        const mapped: AdminMessage[] = fbMsgs.map((m) => ({
+          id: m.id,
+          from: m.from,
+          text: m.text,
+          createdAt: m.createdAt,
+          readByAdmin: true,
+        }));
+        setThreads((prev) =>
+          prev.map((t) => {
+            if (t.accountId !== activeChatId) return t;
+            const msgMap = new Map<string, AdminMessage>();
+            for (const m of t.messages) msgMap.set(m.id, m);
+            for (const m of mapped) msgMap.set(m.id, m);
+            const combined = Array.from(msgMap.values()).sort(
+              (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)
+            );
+            return {
+              ...t,
+              messages: combined,
+              totalCount: Math.max(t.totalCount, combined.length),
+              lastMessage: combined[combined.length - 1] ?? t.lastMessage,
+            };
+          })
+        );
+        if (selectedAccountId === activeChatId) {
+          setAccountDetail((prev) => {
+            if (!prev || prev.accountId !== activeChatId) return prev;
+            const msgMap = new Map<string, AdminMessage>();
+            for (const m of prev.messages) msgMap.set(m.id, m);
+            for (const m of mapped) msgMap.set(m.id, m);
+            return {
+              ...prev,
+              messages: Array.from(msgMap.values()).sort(
+                (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)
+              ),
+            };
+          });
+        }
+      },
+      () => undefined
+    );
+    return () => unsubMsgs();
+  }, [token, selectedThreadId, selectedAccountId]);
+
+  useEffect(() => {
+    if (selectedAccountId && token) {
+      void loadAccountDetail(selectedAccountId);
+    } else {
+      setAccountDetail(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedAccountId, token]);
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError('');
+    const trimmedUsername = usernameInput.trim();
+    if (!trimmedUsername || trimmedUsername.length < 2) {
+      setAuthError('Enter a valid admin username (at least 2 characters).');
+      return;
+    }
+    if (requiresSetup && passwordInput !== confirmPasswordInput) {
+      setAuthError('Passwords do not match.');
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      if (backendMode === 'firebase') {
+        if (requiresSetup) {
+          if (passwordInput.length < 4) {
+            setAuthError('Password must be at least 4 characters.');
+            return;
+          }
+          const salt = generateSaltHex(16);
+          const passwordHash = await hashPbkdf2Sha256(passwordInput, salt);
+          const saved = await saveAdminAuthConfigToFirebase({
+            username: trimmedUsername,
+            salt,
+            passwordHash,
+            securityQuestions: [],
+          });
+          if (!saved.ok || !saved.data) {
+            setAuthError(saved.error || 'Could not save admin login to Firebase.');
+            return;
+          }
+          setFbAuthConfig(saved.data);
+          applySession(FIREBASE_SESSION_TOKEN, saved.data.username);
+          setRequiresSetup(false);
+          setAuthSource('setup');
+          setPasswordInput('');
+          setConfirmPasswordInput('');
+          return;
+        }
+
+        const latestRes = await loadAdminAuthConfigFromFirebase().catch(() => null);
+        const cfg = latestRes?.ok && latestRes.data ? latestRes.data : fbAuthConfig;
+        if (!cfg) {
+          setAuthError('No Firebase admin credentials found. Tap Retry Connection.');
+          return;
+        }
+        const ok = await verifyAgainstFirebaseConfig(trimmedUsername, passwordInput, cfg);
+        if (!ok) {
+          setAuthError('Invalid admin username or password.');
+          return;
+        }
+        setFbAuthConfig(cfg);
+        applySession(FIREBASE_SESSION_TOKEN, cfg.username);
+        setPasswordInput('');
+        setConfirmPasswordInput('');
+        return;
+      }
+
+      // Server mode
+      const endpoint = requiresSetup ? '/api/admin/setup' : '/api/admin/login';
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: trimmedUsername,
+          password: passwordInput,
+        }),
+      }).catch(() => null);
+
+      const ct = res?.headers.get('content-type') || '';
+      if (!res || !ct.includes('application/json')) {
+        // Server unavailable mid-request -> try Firebase Admin Auth fallback
+        const latestRes = await loadAdminAuthConfigFromFirebase().catch(() => null);
+        const cfg = latestRes?.ok && latestRes.data ? latestRes.data : fbAuthConfig;
+        if (cfg && !requiresSetup) {
+          const ok = await verifyAgainstFirebaseConfig(trimmedUsername, passwordInput, cfg);
+          if (!ok) {
+            setAuthError('Invalid admin username or password.');
+            return;
+          }
+          setBackendMode('firebase');
+          setFbAuthConfig(cfg);
+          applySession(FIREBASE_SESSION_TOKEN, cfg.username);
+          setPasswordInput('');
+          setConfirmPasswordInput('');
+          return;
+        }
+        setAuthError('Could not connect to admin server. Tap Retry Connection.');
+        return;
+      }
+
+      const json = (await res.json()) as {
+        status: 'success' | 'error';
+        code?: string;
+        message?: string;
+        data?: { token: string; username: string };
+      };
+
+      // Fresh container has empty local store while Firebase Admin Auth already exists
+      if (res.status === 409 && json.code === 'ADMIN_SETUP_REQUIRED' && fbAuthConfig) {
+        const ok = await verifyAgainstFirebaseConfig(
+          trimmedUsername,
+          passwordInput,
+          fbAuthConfig
+        );
+        if (!ok) {
+          setAuthError('Invalid admin username or password.');
+          return;
+        }
+        const setupRes = await fetch('/api/admin/setup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: fbAuthConfig.username,
+            password: passwordInput,
+          }),
+        }).catch(() => null);
+        const setupJson = setupRes
+          ? ((await setupRes.json().catch(() => null)) as {
+              status?: string;
+              data?: { token: string; username: string };
+            } | null)
+          : null;
+        if (setupRes?.ok && setupJson?.status === 'success' && setupJson.data) {
+          applySession(setupJson.data.token, setupJson.data.username);
+        } else {
+          setBackendMode('firebase');
+          applySession(FIREBASE_SESSION_TOKEN, fbAuthConfig.username);
+        }
+        setRequiresSetup(false);
+        setAuthSource('setup');
+        setPasswordInput('');
+        setConfirmPasswordInput('');
+        return;
+      }
+
+      if (!res.ok || json.status !== 'success' || !json.data) {
+        setAuthError(json.message || 'Authentication failed.');
+        return;
+      }
+
+      applySession(json.data.token, json.data.username);
+      setRequiresSetup(false);
+      setAuthSource(requiresSetup ? 'setup' : authSource);
+      void syncCredentialsToFirebase(json.data.username, passwordInput, fbAuthConfig);
+      setPasswordInput('');
+      setConfirmPasswordInput('');
+    } catch {
+      setAuthError('Could not connect to server.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    const activeToken = tokenRef.current;
+    if (isServerSessionActive() && activeToken) {
+      await fetch('/api/admin/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${activeToken}` },
+      }).catch(() => undefined);
+    }
+    applySession(null, '');
+    setSelectedAccountId(null);
+    setSelectedThreadId(null);
+  };
+
+  const handleUpdateOrderStatus = async (
+    accountId: string,
+    orderId: string,
+    nextStatus: string
+  ) => {
+    setStatusSavingId(orderId);
+    try {
+      const targetOrder = accountDetail?.orders.find((o) => o.id === orderId);
+      const docKey = targetOrder?.docId || targetOrder?.orderReference || orderId;
+      const [fbRes, res] = await Promise.all([
+        updateOrderStatusInFirebase(accountId, docKey, nextStatus).catch(() => ({
+          ok: false as const,
+          permissionDenied: true,
+        })),
+        adminFetch(
+          `/api/admin/accounts/${encodeURIComponent(accountId)}/orders/${encodeURIComponent(orderId)}/status`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({ status: nextStatus }),
+          }
+        ),
+      ]);
+      if (fbRes.ok) {
+        setFbAdminStatus('connected');
+      } else if (fbRes.permissionDenied) {
+        setFbAdminStatus('needs_setup');
+      }
+      if (res.ok || fbRes.ok) {
+        flashNotice(
+          'ok',
+          fbRes.ok
+            ? `Order status updated to ${nextStatus} (synced live in Firebase).`
+            : `Order status updated to ${nextStatus}.`
+        );
+        await Promise.all([loadAccountDetail(accountId), loadAccounts()]);
+        onOrderStatusChanged?.();
+      } else {
+        const json = (await res.json().catch(() => null)) as { message?: string } | null;
+        flashNotice('err', json?.message || 'Failed to update order status.');
+      }
+    } finally {
+      setStatusSavingId(null);
+    }
+  };
+
+  const handleSendReply = async (accountId: string, text: string, fromDetail: boolean) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    if (fromDetail) setDetailReplySending(true);
+    else setReplySending(true);
+    try {
+      const targetMeta =
+        threads.find((t) => t.accountId === accountId) ??
+        accounts.find((a) => a.accountId === accountId);
+
+      const fbRes = await sendSupportMessageToFirebase({
+        accountId,
+        sender: 'admin',
+        text: trimmed,
+        name: targetMeta?.name,
+        email: targetMeta?.email,
+        phone: targetMeta?.phone,
+      }).catch(() => ({ ok: false as const, permissionDenied: true, data: undefined }));
+
+      const res = await adminFetch(`/api/admin/messages/${encodeURIComponent(accountId)}/reply`, {
+        method: 'POST',
+        body: JSON.stringify({
+          id: fbRes.ok && fbRes.data ? fbRes.data.id : undefined,
+          text: trimmed,
+        }),
+      }).catch(() => null);
+
+      if (fbRes.ok) {
+        setFbAdminStatus('connected');
+      } else if (fbRes.permissionDenied) {
+        setFbAdminStatus('needs_setup');
+      }
+
+      if ((res && res.ok) || fbRes.ok) {
+        if (fromDetail) setDetailReplyText('');
+        else setReplyText('');
+        flashNotice(
+          'ok',
+          fbRes.ok
+            ? 'Reply saved in Firebase & sent live to customer.'
+            : 'Reply sent to customer.'
+        );
+        await Promise.all([
+          loadMessages(),
+          loadAccounts(),
+          selectedAccountId === accountId ? loadAccountDetail(accountId) : Promise.resolve(),
+        ]);
+      } else {
+        flashNotice('err', 'Could not send reply.');
+      }
+    } finally {
+      if (fromDetail) setDetailReplySending(false);
+      else setReplySending(false);
+    }
+  };
+
+  const handleOpenThread = async (threadId: string) => {
+    setSelectedThreadId(threadId);
+    setConfirmClearChatId(null);
+    const thread = threads.find((t) => t.accountId === threadId);
+    if (thread && thread.unreadCount > 0) {
+      await Promise.all([
+        markSupportThreadReadInFirebase(threadId),
+        adminFetch(`/api/admin/messages/${encodeURIComponent(threadId)}/read`, {
+          method: 'POST',
+        }).catch(() => null),
+      ]);
+      await Promise.all([loadMessages(), loadAccounts()]);
+    }
+  };
+
+  const handleClearChat = async (accountId: string) => {
+    setClearingChatId(accountId);
+    try {
+      const [fbRes, srvRes] = await Promise.all([
+        clearSupportThreadInFirebase(accountId),
+        adminFetch(`/api/admin/messages/${encodeURIComponent(accountId)}`, {
+          method: 'DELETE',
+        }).catch(() => null),
+      ]);
+
+      if (!fbRes.ok && fbRes.permissionDenied) {
+        setFbAdminStatus('needs_setup');
+        flashNotice(
+          'err',
+          'Publish the updated firestore.rules (with delete permission on supportThreads) to clear chats from Firebase.'
+        );
+        return;
+      }
+
+      if (!fbRes.ok && !(srvRes && srvRes.ok)) {
+        flashNotice('err', fbRes.error || 'Could not clear chat right now.');
+        return;
+      }
+
+      serverThreadsRef.current = serverThreadsRef.current.filter(
+        (t) => t.accountId !== accountId
+      );
+      fbThreadsRef.current = fbThreadsRef.current.filter(
+        (t) => t.accountId !== accountId
+      );
+      setFbThreadsList((prev) => prev.filter((t) => t.accountId !== accountId));
+      setThreads((prev) => prev.filter((t) => t.accountId !== accountId));
+      setAccountDetail((prev) =>
+        prev && prev.accountId === accountId
+          ? { ...prev, messages: [], messagesCount: 0, unreadMessagesCount: 0 }
+          : prev
+      );
+      if (selectedThreadId === accountId) {
+        setSelectedThreadId(null);
+      }
+      setConfirmClearChatId(null);
+      flashNotice('ok', 'Whole chat cleared permanently.');
+      await loadAccounts();
+    } finally {
+      setClearingChatId(null);
+    }
+  };
+
+  const handleSaveBundlePrice = async (key: string, reset = false) => {
+    setSavingPriceKey(key);
+    try {
+      const rawVal = bundleDrafts[key];
+      const numericVal = Number(rawVal);
+      const payload = reset ? { key, price: null } : { key, price: numericVal };
+      const res = await adminFetch('/api/admin/pricing/bundle', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+      const json = (await res.json().catch(() => null)) as { message?: string } | null;
+
+      const nextBundleMap = { ...fbBundleOverrides };
+      if (reset) {
+        delete nextBundleMap[key];
+      } else if (Number.isFinite(numericVal) && numericVal > 0) {
+        nextBundleMap[key] = Number(numericVal.toFixed(2));
+      }
+      const fbRes = await saveGlobalPricingToFirebase({
+        bundlePrices: nextBundleMap,
+        checkerPrices: fbCheckerOverrides,
+      }).catch(() => ({ ok: false as const, permissionDenied: true }));
+
+      if (fbRes.ok) {
+        setFbBundleOverrides(nextBundleMap);
+        setFbAdminStatus('connected');
+      } else if (fbRes.permissionDenied) {
+        setFbAdminStatus('needs_setup');
+      }
+
+      if (res.ok || fbRes.ok) {
+        flashNotice(
+          'ok',
+          reset
+            ? `${key} reset to default price${fbRes.ok ? ' for all users' : ''}.`
+            : `${key} price updated${fbRes.ok ? ' live for all users in Firebase' : ''}.`
+        );
+        await loadPricing();
+        onPricingChanged?.();
+      } else {
+        flashNotice('err', json?.message || 'Failed to save bundle price.');
+      }
+    } finally {
+      setSavingPriceKey(null);
+    }
+  };
+
+  const handleSaveCheckerPrice = async (name: string, reset = false) => {
+    setSavingPriceKey(`CHK:${name}`);
+    try {
+      const rawVal = checkerDrafts[name];
+      const numericVal = Number(rawVal);
+      const upperName = name.toUpperCase();
+      const payload = reset ? { name, price: null } : { name, price: numericVal };
+      const res = await adminFetch('/api/admin/pricing/checker', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+      const json = (await res.json().catch(() => null)) as { message?: string } | null;
+
+      const nextCheckerMap = { ...fbCheckerOverrides };
+      if (reset) {
+        delete nextCheckerMap[upperName];
+        delete nextCheckerMap[name];
+      } else if (Number.isFinite(numericVal) && numericVal > 0) {
+        nextCheckerMap[upperName] = Number(numericVal.toFixed(2));
+      }
+      const fbRes = await saveGlobalPricingToFirebase({
+        bundlePrices: fbBundleOverrides,
+        checkerPrices: nextCheckerMap,
+      }).catch(() => ({ ok: false as const, permissionDenied: true }));
+
+      if (fbRes.ok) {
+        setFbCheckerOverrides(nextCheckerMap);
+        setFbAdminStatus('connected');
+      } else if (fbRes.permissionDenied) {
+        setFbAdminStatus('needs_setup');
+      }
+
+      if (res.ok || fbRes.ok) {
+        flashNotice(
+          'ok',
+          reset
+            ? `${name} reset to default price${fbRes.ok ? ' for all users' : ''}.`
+            : `${name} price updated${fbRes.ok ? ' live for all users in Firebase' : ''}.`
+        );
+        await loadPricing();
+        onPricingChanged?.();
+      } else {
+        flashNotice('err', json?.message || 'Failed to save checker price.');
+      }
+    } finally {
+      setSavingPriceKey(null);
+    }
+  };
+
+  const filteredAccounts = useMemo(() => {
+    const q = accountSearch.trim().toLowerCase();
+    if (!q) return accounts;
+    return accounts.filter(
+      (a) =>
+        a.name.toLowerCase().includes(q) ||
+        a.email.toLowerCase().includes(q) ||
+        a.phone.toLowerCase().includes(q)
+    );
+  }, [accounts, accountSearch]);
+
+  const totalUnreadMessages = useMemo(
+    () => threads.reduce((sum, t) => sum + t.unreadCount, 0),
+    [threads]
+  );
+
+  const totalDepositedAll = useMemo(
+    () => accounts.reduce((sum, a) => sum + a.totalDeposited, 0),
+    [accounts]
+  );
+  const totalGbAll = useMemo(
+    () => accounts.reduce((sum, a) => sum + a.totalGbSold, 0),
+    [accounts]
+  );
+
+  const visibleBundles = useMemo(() => {
+    if (pricingFilter === 'ALL') return bundles;
+    return bundles.filter((b) => b.network === pricingFilter);
+  }, [bundles, pricingFilter]);
+
+  const activeThread = useMemo(
+    () => threads.find((t) => t.accountId === selectedThreadId) ?? null,
+    [threads, selectedThreadId]
+  );
+
+  /* ----------------------------- Auth / Login UI ---------------------------- */
+  if (authLoading) {
+    return (
+      <div className="max-w-[440px] mx-auto py-16 text-center">
+        <Loader2 className="w-7 h-7 animate-spin mx-auto text-[#ffc107]" />
+        <p className="text-sm text-slate-400 mt-3">Checking admin access...</p>
+      </div>
+    );
+  }
+
+  if (!token) {
+    return (
+      <div className="max-w-[440px] mx-auto py-6 sm:py-10 space-y-4">
+        {!hideBackButton && onBack && (
+          <button
+            type="button"
+            onClick={onBack}
+            className="inline-flex items-center gap-2 text-sm font-semibold text-slate-300 hover:text-white cursor-pointer"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            Back to Dashboard
+          </button>
+        )}
+
+        <section className="rounded-[22px] bg-[#141d2e] border border-white/[0.08] overflow-hidden shadow-2xl">
+          <div className="h-1.5 dm-rainbow-strip" aria-hidden="true" />
+          <div className="p-6 space-y-5">
+            <div className="flex items-center gap-3">
+              <div className="w-11 h-11 rounded-2xl bg-[#ffc107]/15 border border-[#ffc107]/30 flex items-center justify-center text-[#ffc107]">
+                <Lock className="w-5 h-5" />
+              </div>
+              <div>
+                <h1 className="text-xl font-extrabold text-white">
+                  {requiresSetup ? 'Set Up Admin Login' : 'Admin Panel Sign In'}
+                </h1>
+                <p className="text-xs text-slate-400">
+                  {requiresSetup
+                    ? 'Create your initial admin username and password once.'
+                    : 'Enter your administrator credentials to continue.'}
+                </p>
+              </div>
+            </div>
+
+            {requiresSetup && (
+              <div className="rounded-xl bg-[#ffc107]/10 border border-[#ffc107]/30 px-3.5 py-2.5 text-xs text-amber-200 leading-relaxed">
+                No server <span className="font-mono font-bold">ADMIN_PASSWORD</span> is set yet.
+                Claim your temporary admin username &amp; password below—it is hashed securely and
+                locks automatically after setup.
+              </div>
+            )}
+
+            <form onSubmit={handleAuthSubmit} className="space-y-3.5">
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                  Admin Username
+                </label>
+                <input
+                  type="text"
+                  autoComplete="username"
+                  value={usernameInput}
+                  onChange={(e) => setUsernameInput(e.target.value)}
+                  placeholder="Enter username"
+                  className="w-full px-4 py-2.5 rounded-xl bg-[#0c1526] border border-white/10 text-sm text-white focus:border-[#ffc107] focus:outline-none"
+                  required
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                  Password
+                </label>
+                <input
+                  type="password"
+                  autoComplete={requiresSetup ? 'new-password' : 'current-password'}
+                  value={passwordInput}
+                  onChange={(e) => setPasswordInput(e.target.value)}
+                  placeholder="Enter password"
+                  className="w-full px-4 py-2.5 rounded-xl bg-[#0c1526] border border-white/10 text-sm text-white focus:border-[#ffc107] focus:outline-none"
+                  required
+                />
+              </div>
+
+              {requiresSetup && (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                    Confirm Password
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={confirmPasswordInput}
+                    onChange={(e) => setConfirmPasswordInput(e.target.value)}
+                    placeholder="Re-enter password"
+                    className="w-full px-4 py-2.5 rounded-xl bg-[#0c1526] border border-white/10 text-sm text-white focus:border-[#ffc107] focus:outline-none"
+                    required
+                  />
+                </div>
+              )}
+
+              {authError && (
+                <div className="rounded-xl bg-rose-500/15 border border-rose-500/30 px-3.5 py-2.5 text-xs text-rose-200 space-y-2">
+                  <div className="flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+                    <span>{authError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void checkAuthStatus()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-[11px] font-bold text-white cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Retry Connection
+                  </button>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={authBusy}
+                className="w-full py-2.5 rounded-xl bg-[#ffc107] hover:brightness-105 text-[#0c1424] text-sm font-extrabold flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
+              >
+                {authBusy && <Loader2 className="w-4 h-4 animate-spin" />}
+                {requiresSetup ? 'Save & Open Admin Panel' : 'Sign In to Admin Panel'}
+              </button>
+            </form>
+          </div>
+        </section>
+      </div>
+    );
+  }
+
+  /* ------------------------------ Authenticated ----------------------------- */
+  return (
+    <div className="space-y-4">
+      {/* Top Admin Header Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          {!hideBackButton && onBack && (
+            <button
+              type="button"
+              onClick={onBack}
+              className="inline-flex items-center gap-2 px-3 py-2 rounded-xl bg-[#141d2e] hover:bg-white/[0.08] border border-white/[0.08] text-xs sm:text-sm font-semibold text-slate-200 cursor-pointer"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              Storefront
+            </button>
+          )}
+          <div>
+            <h1 className="text-lg sm:text-xl font-extrabold text-white flex items-center gap-2">
+              <ShieldCheck className="w-5 h-5 text-[#ffc107]" />
+              GigaMart Admin Panel
+            </h1>
+            <p className="text-[11px] text-slate-400">
+              Signed in as <span className="text-slate-200 font-semibold">{adminUser}</span>
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void refreshAll()}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#141d2e] hover:bg-white/[0.08] border border-white/[0.08] text-xs font-bold text-slate-200 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleLogout()}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs font-bold text-rose-200 cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            Lock
+          </button>
+        </div>
+      </div>
+
+      {bannerNotice && (
+        <div
+          className={`px-4 py-2.5 rounded-xl border text-xs font-semibold flex items-center gap-2 ${
+            bannerNotice.kind === 'ok'
+              ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-200'
+              : 'bg-rose-500/15 border-rose-500/35 text-rose-200'
+          }`}
+        >
+          {bannerNotice.kind === 'ok' ? (
+            <Check className="w-4 h-4 shrink-0" />
+          ) : (
+            <AlertCircle className="w-4 h-4 shrink-0" />
+          )}
+          <span>{bannerNotice.text}</span>
+        </div>
+      )}
+
+      {fbAdminStatus === 'needs_setup' && (
+        <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-4 py-3 text-xs text-amber-100 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-bold text-amber-200 flex items-center gap-1.5">
+              <Database className="w-4 h-4 shrink-0" />
+              Finish linking Firebase Admin sync so changes update live for every user
+            </p>
+            {fbUid && (
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(fbUid);
+                  setUidCopied(true);
+                  window.setTimeout(() => setUidCopied(false), 1800);
+                }}
+                className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 text-[11px] font-bold cursor-pointer"
+              >
+                {uidCopied ? 'UID Copied!' : 'Copy My Admin UID'}
+              </button>
+            )}
+          </div>
+          <p className="text-amber-100/85 leading-relaxed">
+            In Firebase Console: (1) Publish the updated <strong className="text-white">firestore.rules</strong> file, and (2) add a document in collection{' '}
+            <strong className="text-white">admins</strong> with ID{' '}
+            <span className="font-mono text-white break-all">{fbUid || '<your-uid>'}</span>{' '}
+            and field <span className="font-mono text-white">role: &quot;admin&quot;</span>.
+          </p>
+        </div>
+      )}
+
+      {/* Navigation Tabs */}
+      <nav className="flex items-center gap-2 overflow-x-auto pb-1">
+        {(
+          [
+            { id: 'accounts', label: 'Accounts', icon: Users, badge: accounts.length },
+            { id: 'messages', label: 'Messages', icon: MessageSquare, badge: totalUnreadMessages },
+            { id: 'notifications', label: 'Notifications', icon: Bell, badge: broadcastNotifications.length },
+            { id: 'pricing', label: 'Pricing', icon: Coins, badge: 0 },
+            { id: 'tracker', label: 'Delivery Tracker', icon: Activity, badge: 0 },
+            { id: 'security', label: 'Security', icon: KeyRound, badge: 0 },
+          ] as const
+        ).map((tab) => {
+          const Icon = tab.icon;
+          const active = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                setActiveTab(tab.id);
+                if (tab.id !== 'accounts') setSelectedAccountId(null);
+              }}
+              className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border text-xs sm:text-sm font-bold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                active
+                  ? 'bg-[#ffc107] text-[#0c1424] border-[#ffc107]'
+                  : 'bg-[#141d2e] text-slate-200 border-white/[0.08] hover:bg-white/[0.06]'
+              }`}
+            >
+              <Icon className="w-4 h-4" />
+              <span>{tab.label}</span>
+              {tab.badge > 0 && (
+                <span
+                  className={`px-1.5 py-0.5 rounded-md text-[10.5px] font-extrabold tabular-nums ${
+                    tab.id === 'messages'
+                      ? active
+                        ? 'bg-[#0c1424] text-[#ffc107]'
+                        : 'bg-rose-500 text-white'
+                      : active
+                      ? 'bg-[#0c1424]/15 text-[#0c1424]'
+                      : 'bg-white/10 text-slate-300'
+                  }`}
+                >
+                  {tab.badge}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* ============================== ACCOUNTS TAB ============================== */}
+      {activeTab === 'accounts' && !selectedAccountId && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="rounded-2xl bg-[#141d2e] border border-white/[0.08] p-4">
+              <p className="text-[11px] font-semibold text-slate-400">Total Accounts</p>
+              <p className="text-2xl font-extrabold text-white tabular-nums mt-1">
+                {accounts.length}
+              </p>
+            </div>
+            <div className="rounded-2xl bg-[#141d2e] border border-white/[0.08] p-4">
+              <p className="text-[11px] font-semibold text-slate-400">Total Deposited</p>
+              <p className="text-2xl font-extrabold text-[#00e676] tabular-nums mt-1">
+                ₵{totalDepositedAll.toFixed(2)}
+              </p>
+            </div>
+            <div className="rounded-2xl bg-[#141d2e] border border-white/[0.08] p-4">
+              <p className="text-[11px] font-semibold text-slate-400">Total GB Sold</p>
+              <p className="text-2xl font-extrabold text-[#ffc107] tabular-nums mt-1">
+                {totalGbAll} GB
+              </p>
+            </div>
+            <div className="rounded-2xl bg-[#141d2e] border border-white/[0.08] p-4">
+              <p className="text-[11px] font-semibold text-slate-400">Unread Messages</p>
+              <p className="text-2xl font-extrabold text-[#a78bfa] tabular-nums mt-1">
+                {totalUnreadMessages}
+              </p>
+            </div>
+          </div>
+
+          <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] overflow-hidden shadow-xl">
+            <div className="p-4 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-sm sm:text-base font-extrabold text-white">
+                Customer Accounts ({filteredAccounts.length})
+              </h2>
+              <div className="relative w-full sm:w-[280px]">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={accountSearch}
+                  onChange={(e) => setAccountSearch(e.target.value)}
+                  placeholder="Search name, email, or phone..."
+                  className="w-full pl-9 pr-3 py-2 rounded-xl bg-[#0c1526] border border-white/10 text-xs text-white placeholder:text-slate-500 focus:border-[#ffc107] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            {filteredAccounts.length === 0 ? (
+              <div className="p-10 text-center text-xs text-slate-400">
+                No accounts recorded yet. Accounts appear here automatically as customers sign in,
+                deposit, order, or send support messages.
+              </div>
+            ) : (
+              <div className="divide-y divide-white/[0.06]">
+                {filteredAccounts.map((acc) => (
+                  <button
+                    key={acc.accountId}
+                    type="button"
+                    onClick={() => setSelectedAccountId(acc.accountId)}
+                    className="w-full p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-white/[0.04] transition-colors text-left cursor-pointer"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="w-10 h-10 rounded-xl bg-[#ffc107]/15 border border-[#ffc107]/30 flex items-center justify-center text-[#ffc107] font-extrabold text-sm shrink-0">
+                        {(acc.name || 'C').charAt(0).toUpperCase()}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <p className="text-sm font-bold text-white truncate">{acc.name}</p>
+                          {acc.unreadMessagesCount > 0 && (
+                            <span className="px-2 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-extrabold">
+                              {acc.unreadMessagesCount} new msg
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-400 truncate">
+                          {acc.email || 'No email'} {acc.phone ? `· ${acc.phone}` : ''}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-3 sm:gap-5 text-xs shrink-0">
+                      <div>
+                        <p className="text-[10px] text-slate-400 uppercase font-semibold">
+                          Deposited
+                        </p>
+                        <p className="font-extrabold text-[#00e676] tabular-nums">
+                          ₵{acc.totalDeposited.toFixed(2)}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] text-slate-400 uppercase font-semibold">
+                          GB Sold
+                        </p>
+                        <p className="font-extrabold text-[#ffc107] tabular-nums">
+                          {acc.totalGbSold} GB
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] text-slate-400 uppercase font-semibold">Orders</p>
+                        <p className="font-extrabold text-white tabular-nums">{acc.ordersCount}</p>
+                      </div>
+                      <ChevronRight className="w-4 h-4 text-slate-400 hidden sm:block" />
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* ========================== ACCOUNT DETAIL PAGE =========================== */}
+      {activeTab === 'accounts' && selectedAccountId && (
+        <div className="space-y-4">
+          <button
+            type="button"
+            onClick={() => setSelectedAccountId(null)}
+            className="inline-flex items-center gap-2 text-xs sm:text-sm font-semibold text-slate-300 hover:text-white cursor-pointer"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            Back to All Accounts
+          </button>
+
+          {detailLoading || !accountDetail ? (
+            <div className="rounded-2xl bg-[#141d2e] border border-white/[0.08] p-12 text-center">
+              <Loader2 className="w-6 h-6 animate-spin mx-auto text-[#ffc107]" />
+              <p className="text-xs text-slate-400 mt-2">Loading account details...</p>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {/* Profile & Totals */}
+              <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <span className="w-12 h-12 rounded-2xl bg-[#ffc107]/15 border border-[#ffc107]/30 flex items-center justify-center text-[#ffc107] shrink-0">
+                      <User className="w-6 h-6" />
+                    </span>
+                    <div className="min-w-0">
+                      <h2 className="text-lg font-extrabold text-white truncate">
+                        {accountDetail.name}
+                      </h2>
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-400 mt-0.5">
+                        {accountDetail.email && (
+                          <span className="inline-flex items-center gap-1">
+                            <Mail className="w-3.5 h-3.5" />
+                            {accountDetail.email}
+                          </span>
+                        )}
+                        {accountDetail.phone && (
+                          <span className="inline-flex items-center gap-1 font-mono">
+                            <Phone className="w-3.5 h-3.5" />
+                            {accountDetail.phone}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    Joined {formatDateTime(accountDetail.createdAt)} · Last active{' '}
+                    {formatDateTime(accountDetail.lastSeenAt)}
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2">
+                  <div className="rounded-xl bg-[#0c1526] border border-white/[0.07] p-3.5">
+                    <p className="text-[11px] text-slate-400 flex items-center gap-1.5">
+                      <Wallet className="w-3.5 h-3.5 text-[#00e676]" /> Deposited
+                    </p>
+                    <p className="text-xl font-extrabold text-[#00e676] tabular-nums mt-1">
+                      ₵{accountDetail.totalDeposited.toFixed(2)}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-[#0c1526] border border-white/[0.07] p-3.5">
+                    <p className="text-[11px] text-slate-400 flex items-center gap-1.5">
+                      <Database className="w-3.5 h-3.5 text-[#ffc107]" /> GB Sold
+                    </p>
+                    <p className="text-xl font-extrabold text-[#ffc107] tabular-nums mt-1">
+                      {accountDetail.totalGbSold} GB
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-[#0c1526] border border-white/[0.07] p-3.5">
+                    <p className="text-[11px] text-slate-400 flex items-center gap-1.5">
+                      <Package className="w-3.5 h-3.5 text-sky-400" /> Orders
+                    </p>
+                    <p className="text-xl font-extrabold text-white tabular-nums mt-1">
+                      {accountDetail.orders.length}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-[#0c1526] border border-white/[0.07] p-3.5">
+                    <p className="text-[11px] text-slate-400 flex items-center gap-1.5">
+                      <MessageSquare className="w-3.5 h-3.5 text-[#a78bfa]" /> Messages
+                    </p>
+                    <p className="text-xl font-extrabold text-[#a78bfa] tabular-nums mt-1">
+                      {accountDetail.messages.length}
+                    </p>
+                  </div>
+                </div>
+              </section>
+
+              {/* Orders with Manual Status Control */}
+              <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] overflow-hidden">
+                <div className="px-5 py-4 border-b border-white/[0.08]">
+                  <h3 className="text-sm sm:text-base font-extrabold text-white">
+                    Past Order Records ({accountDetail.orders.length})
+                  </h3>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Change any order status manually using the selector on the right.
+                  </p>
+                </div>
+
+                {accountDetail.orders.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-slate-400">
+                    No orders recorded for this account yet.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-white/[0.06] overflow-x-auto">
+                    {accountDetail.orders.map((ord) => (
+                      <div
+                        key={ord.id}
+                        className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <p className="text-sm font-bold text-white">
+                            {ord.network} · {ord.planLabel || `${ord.gb}GB`}
+                          </p>
+                          <p className="text-xs text-slate-400 font-mono">
+                            To: {ord.recipient} · Ref: {ord.orderReference || ord.id}
+                          </p>
+                          <p className="text-[11px] text-slate-500">
+                            {formatDateTime(ord.createdAt)} · ₵{Number(ord.amount).toFixed(2)}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <select
+                            aria-label={`Change status for order ${ord.id}`}
+                            value={ord.status}
+                            disabled={statusSavingId === ord.id}
+                            onChange={(e) =>
+                              void handleUpdateOrderStatus(
+                                accountDetail.accountId,
+                                ord.id,
+                                e.target.value
+                              )
+                            }
+                            className="px-3 py-2 rounded-xl bg-[#0c1526] border border-white/15 text-xs font-bold text-white focus:border-[#ffc107] focus:outline-none cursor-pointer"
+                          >
+                            {ORDER_STATUS_OPTIONS.map((st) => (
+                              <option key={st} value={st} className="bg-[#0c1526] text-white">
+                                {st}
+                              </option>
+                            ))}
+                          </select>
+                          {statusSavingId === ord.id && (
+                            <Loader2 className="w-4 h-4 animate-spin text-[#ffc107]" />
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {/* Deposits & Transactions */}
+              <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] overflow-hidden">
+                <div className="px-5 py-4 border-b border-white/[0.08]">
+                  <h3 className="text-sm sm:text-base font-extrabold text-white">
+                    Deposits &amp; Transactions ({accountDetail.transactions.length})
+                  </h3>
+                </div>
+                {accountDetail.transactions.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-slate-400">
+                    No deposit or transaction records yet.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-white/[0.06]">
+                    {accountDetail.transactions.map((tx) => (
+                      <div
+                        key={tx.id}
+                        className="p-4 flex items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-bold text-white capitalize">
+                            {tx.type} · {tx.method}
+                          </p>
+                          <p className="text-slate-400 truncate mt-0.5">{tx.description}</p>
+                          <p className="text-[11px] text-slate-500 mt-0.5 font-mono">
+                            {tx.reference} · {formatDateTime(tx.createdAt)}
+                          </p>
+                        </div>
+                        <span
+                          className={`text-sm font-extrabold tabular-nums shrink-0 ${
+                            tx.type === 'deposit' || tx.type === 'refund'
+                              ? 'text-[#00e676]'
+                              : 'text-slate-200'
+                          }`}
+                        >
+                          {tx.type === 'deposit' || tx.type === 'refund' ? '+' : '-'}₵
+                          {Number(tx.amount).toFixed(2)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {/* Customer Messages inside User Detail Page */}
+              <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] overflow-hidden">
+                <div className="px-5 py-4 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm sm:text-base font-extrabold text-white">
+                    Support Messages ({accountDetail.messages.length})
+                  </h3>
+                  {accountDetail.messages.length > 0 &&
+                    (confirmClearChatId === accountDetail.accountId ? (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={clearingChatId === accountDetail.accountId}
+                          onClick={() => void handleClearChat(accountDetail.accountId)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-500 text-white text-xs font-extrabold hover:bg-rose-600 disabled:opacity-60 cursor-pointer"
+                        >
+                          {clearingChatId === accountDetail.accountId ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="w-3.5 h-3.5" />
+                          )}
+                          Confirm Clear
+                        </button>
+                        <button
+                          type="button"
+                          disabled={clearingChatId === accountDetail.accountId}
+                          onClick={() => setConfirmClearChatId(null)}
+                          className="px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-slate-200 text-xs font-bold cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmClearChatId(accountDetail.accountId)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-200 text-xs font-bold cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Clear Chat
+                      </button>
+                    ))}
+                </div>
+
+                <div className="p-4 space-y-2.5 max-h-[320px] overflow-y-auto">
+                  {accountDetail.messages.length === 0 ? (
+                    <p className="text-xs text-slate-400 text-center py-6">
+                      This user has not sent any messages yet.
+                    </p>
+                  ) : (
+                    accountDetail.messages.map((m) => (
+                      <div
+                        key={m.id}
+                        className={`flex flex-col ${
+                          m.from === 'admin' ? 'items-end' : 'items-start'
+                        }`}
+                      >
+                        <div
+                          className={`max-w-[85%] px-3.5 py-2.5 rounded-2xl text-xs leading-relaxed ${
+                            m.from === 'admin'
+                              ? 'bg-[#4f1bd8] text-white font-medium'
+                              : 'bg-[#0c1526] text-slate-200 border border-white/[0.08]'
+                          }`}
+                        >
+                          {m.text}
+                        </div>
+                        <span className="text-[10px] text-slate-500 mt-1 px-1">
+                          {m.from === 'admin' ? 'Admin' : accountDetail.name} ·{' '}
+                          {formatDateTime(m.createdAt)}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleSendReply(accountDetail.accountId, detailReplyText, true);
+                  }}
+                  className="p-3 border-t border-white/[0.08] bg-[#0e1729] flex items-center gap-2"
+                >
+                  <input
+                    type="text"
+                    value={detailReplyText}
+                    onChange={(e) => setDetailReplyText(e.target.value)}
+                    placeholder={`Reply to ${accountDetail.name}...`}
+                    className="flex-1 px-3.5 py-2 rounded-xl bg-[#09111f] border border-white/10 text-xs text-white focus:border-[#ffc107] focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={detailReplySending}
+                    className="px-4 py-2 rounded-xl bg-[#4f1bd8] hover:bg-[#4314be] text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+                  >
+                    {detailReplySending ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Send className="w-3.5 h-3.5" />
+                    )}
+                    Reply
+                  </button>
+                </form>
+              </section>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ============================== MESSAGES TAB ============================== */}
+      {activeTab === 'messages' && (
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
+          <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] overflow-hidden">
+            <div className="px-4 py-3.5 border-b border-white/[0.08]">
+              <h2 className="text-sm font-extrabold text-white">
+                All Conversations ({threads.length})
+              </h2>
+            </div>
+            {threads.length === 0 ? (
+              <div className="p-8 text-center text-xs text-slate-400">
+                No routed support messages yet. When a user says they want an agent and skips
+                email, their messages arrive here.
+              </div>
+            ) : (
+              <div className="divide-y divide-white/[0.06] max-h-[520px] overflow-y-auto">
+                {threads.map((t) => {
+                  const active = selectedThreadId === t.accountId;
+                  return (
+                    <button
+                      key={t.accountId}
+                      type="button"
+                      onClick={() => void handleOpenThread(t.accountId)}
+                      className={`w-full p-4 text-left transition-colors cursor-pointer ${
+                        active ? 'bg-[#4f1bd8]/20' : 'hover:bg-white/[0.04]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-sm font-bold text-white truncate">{t.name}</p>
+                        {t.unreadCount > 0 && (
+                          <span className="px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-extrabold">
+                            {t.unreadCount}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-slate-400 truncate mt-1">
+                        {t.lastMessage?.text}
+                      </p>
+                      <p className="text-[10.5px] text-slate-500 mt-1">
+                        {formatDateTime(t.lastMessage?.createdAt ?? '')}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          <section className="lg:col-span-2 rounded-[20px] bg-[#141d2e] border border-white/[0.08] overflow-hidden flex flex-col min-h-[420px]">
+            {!activeThread ? (
+              <div className="flex-1 flex items-center justify-center p-10 text-center text-xs text-slate-400">
+                Select a conversation on the left to read messages and reply.
+              </div>
+            ) : (
+              <>
+                <div className="px-5 py-3.5 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-extrabold text-white">{activeThread.name}</h3>
+                    <p className="text-[11px] text-slate-400">
+                      {activeThread.email || 'No email'}{' '}
+                      {activeThread.phone ? `· ${activeThread.phone}` : ''}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTab('accounts');
+                        setSelectedAccountId(activeThread.accountId);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-[#ffc107]/15 border border-[#ffc107]/30 text-[#ffc107] text-xs font-bold hover:bg-[#ffc107]/25 cursor-pointer"
+                    >
+                      View Full Account
+                    </button>
+                    {confirmClearChatId === activeThread.accountId ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={clearingChatId === activeThread.accountId}
+                          onClick={() => void handleClearChat(activeThread.accountId)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-500 text-white text-xs font-extrabold hover:bg-rose-600 disabled:opacity-60 cursor-pointer"
+                        >
+                          {clearingChatId === activeThread.accountId ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="w-3.5 h-3.5" />
+                          )}
+                          Confirm Clear
+                        </button>
+                        <button
+                          type="button"
+                          disabled={clearingChatId === activeThread.accountId}
+                          onClick={() => setConfirmClearChatId(null)}
+                          className="px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-slate-200 text-xs font-bold cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmClearChatId(activeThread.accountId)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-200 text-xs font-bold cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Clear Chat
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-4 space-y-2.5 max-h-[380px]">
+                  {activeThread.messages.map((m) => (
+                    <div
+                      key={m.id}
+                      className={`flex flex-col ${
+                        m.from === 'admin' ? 'items-end' : 'items-start'
+                      }`}
+                    >
+                      <div
+                        className={`max-w-[85%] px-4 py-2.5 rounded-2xl text-xs sm:text-sm leading-relaxed ${
+                          m.from === 'admin'
+                            ? 'bg-[#4f1bd8] text-white'
+                            : 'bg-[#0c1526] text-slate-200 border border-white/[0.08]'
+                        }`}
+                      >
+                        {m.text}
+                      </div>
+                      <span className="text-[10px] text-slate-500 mt-1 px-1">
+                        {m.from === 'admin' ? 'Admin' : activeThread.name} ·{' '}
+                        {formatDateTime(m.createdAt)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleSendReply(activeThread.accountId, replyText, false);
+                  }}
+                  className="p-3 border-t border-white/[0.08] bg-[#0e1729] flex items-center gap-2"
+                >
+                  <input
+                    type="text"
+                    value={replyText}
+                    onChange={(e) => setReplyText(e.target.value)}
+                    placeholder="Type your reply to the customer..."
+                    className="flex-1 px-4 py-2.5 rounded-xl bg-[#09111f] border border-white/10 text-sm text-white focus:border-[#4f1bd8] focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={replySending}
+                    className="px-4 py-2.5 rounded-xl bg-[#4f1bd8] hover:bg-[#4314be] text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+                  >
+                    {replySending ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Send className="w-4 h-4" />
+                    )}
+                    Send
+                  </button>
+                </form>
+              </>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* =============================== PRICING TAB ============================== */}
+      {activeTab === 'pricing' && (
+        <div className="space-y-4">
+          {/* Result Checkers Pricing */}
+          <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] overflow-hidden">
+            <div className="px-5 py-4 border-b border-white/[0.08]">
+              <h2 className="text-sm sm:text-base font-extrabold text-white">
+                Result Checkers Pricing
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Override WAEC / BECE checker selling prices manually.
+              </p>
+            </div>
+            <div className="divide-y divide-white/[0.06]">
+              {checkers.map((chk) => {
+                const saving = savingPriceKey === `CHK:${chk.name}`;
+                return (
+                  <div
+                    key={chk.name}
+                    className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div>
+                      <p className="text-sm font-bold text-white flex items-center gap-2">
+                        {chk.name} Checker
+                        {chk.customOverride !== null && (
+                          <span className="px-2 py-0.5 rounded-md bg-[#ffc107]/15 text-[#ffc107] text-[10px] font-extrabold">
+                            Custom
+                          </span>
+                        )}
+                      </p>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        Base: ₵{chk.basePrice.toFixed(2)} · Stock:{' '}
+                        {chk.inStock ? `${chk.stockCount} available` : 'Out of Stock'}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="text-xs font-bold text-slate-400">₵</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0.01"
+                        value={checkerDrafts[chk.name] ?? ''}
+                        onChange={(e) =>
+                          setCheckerDrafts((prev) => ({ ...prev, [chk.name]: e.target.value }))
+                        }
+                        className="w-24 px-3 py-2 rounded-xl bg-[#0c1526] border border-white/15 text-xs font-bold text-white tabular-nums focus:border-[#ffc107] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => void handleSaveCheckerPrice(chk.name, false)}
+                        className="px-3 py-2 rounded-xl bg-[#ffc107] text-[#0c1424] text-xs font-extrabold inline-flex items-center gap-1 disabled:opacity-60 cursor-pointer"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        Save
+                      </button>
+                      {chk.customOverride !== null && (
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => void handleSaveCheckerPrice(chk.name, true)}
+                          className="p-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-slate-300 cursor-pointer"
+                          title="Reset to default price"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* Data Bundles Pricing */}
+          <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] overflow-hidden">
+            <div className="px-5 py-4 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm sm:text-base font-extrabold text-white">
+                  Data Package Pricing ({visibleBundles.length})
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Regulate the exact selling price of every bundle manually.
+                </p>
+              </div>
+              <div className="flex items-center gap-1 p-1 rounded-xl bg-[#0c1526] border border-white/[0.08]">
+                {(['ALL', 'MTN', 'ATigo', 'Telecel'] as const).map((net) => (
+                  <button
+                    key={net}
+                    type="button"
+                    onClick={() => setPricingFilter(net)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                      pricingFilter === net
+                        ? 'bg-[#ffc107] text-[#0c1424]'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {net}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="divide-y divide-white/[0.06]">
+              {visibleBundles.map((b) => {
+                const saving = savingPriceKey === b.key;
+                const draftNum = Number(bundleDrafts[b.key]);
+                const belowWholesale =
+                  Number.isFinite(draftNum) &&
+                  b.wholesalePrice < 100000 &&
+                  draftNum > 0 &&
+                  draftNum < b.wholesalePrice;
+                return (
+                  <div
+                    key={b.key}
+                    className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div>
+                      <p className="text-sm font-bold text-white flex items-center gap-2">
+                        {b.network} · {b.gb}GB
+                        {b.customOverride !== null && (
+                          <span className="px-2 py-0.5 rounded-md bg-[#ffc107]/15 text-[#ffc107] text-[10px] font-extrabold">
+                            Custom
+                          </span>
+                        )}
+                      </p>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        Wholesale: {formatWholesale(b.wholesalePrice)} · Active: ₵
+                        {b.effectivePrice.toFixed(2)}
+                      </p>
+                      {belowWholesale && (
+                        <p className="text-[11px] text-rose-300 font-semibold mt-0.5">
+                          Warning: below wholesale price
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="text-xs font-bold text-slate-400">₵</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0.01"
+                        value={bundleDrafts[b.key] ?? ''}
+                        onChange={(e) =>
+                          setBundleDrafts((prev) => ({ ...prev, [b.key]: e.target.value }))
+                        }
+                        className="w-24 px-3 py-2 rounded-xl bg-[#0c1526] border border-white/15 text-xs font-bold text-white tabular-nums focus:border-[#ffc107] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => void handleSaveBundlePrice(b.key, false)}
+                        className="px-3 py-2 rounded-xl bg-[#ffc107] text-[#0c1424] text-xs font-extrabold inline-flex items-center gap-1 disabled:opacity-60 cursor-pointer"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        Save
+                      </button>
+                      {b.customOverride !== null && (
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => void handleSaveBundlePrice(b.key, true)}
+                          className="p-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-slate-300 cursor-pointer"
+                          title="Reset to default price"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* =========================== DELIVERY TRACKER TAB ========================= */}
+      {activeTab === 'tracker' && (
+        <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-extrabold text-white">
+                DataMart Delivery Tracker
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                {trackerData?.message || 'Live scanner status directly from DataMart.'}
+              </p>
+            </div>
+            {trackerData?.scanner && (
+              <span className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#0c1526] border border-white/10 text-xs font-bold">
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    trackerData.scanner.active
+                      ? 'bg-[#22c55e]'
+                      : trackerData.scanner.waiting
+                      ? 'bg-[#ffc107]'
+                      : 'bg-slate-500'
+                  }`}
+                />
+                {trackerData.scanner.active
+                  ? 'Scanner Active'
+                  : trackerData.scanner.waiting
+                  ? `Waiting${trackerData.scanner.waitSeconds ? ` · ${trackerData.scanner.waitSeconds}s` : ''}`
+                  : 'Idle'}
+              </span>
+            )}
+          </div>
+
+          {trackerError && (
+            <div className="rounded-xl bg-rose-500/15 border border-rose-500/30 px-4 py-3 text-xs text-rose-200">
+              {trackerError}
+            </div>
+          )}
+
+          {trackerData?.stats && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="rounded-xl bg-[#0c1526] border border-emerald-500/20 p-4 text-center">
+                <p className="text-2xl font-extrabold text-[#34d399] tabular-nums">
+                  {trackerData.stats.delivered}
+                </p>
+                <p className="text-[10.5px] font-bold text-slate-400 uppercase mt-1">Delivered</p>
+              </div>
+              <div className="rounded-xl bg-[#0c1526] border border-amber-500/20 p-4 text-center">
+                <p className="text-2xl font-extrabold text-[#ffc107] tabular-nums">
+                  {trackerData.stats.pending}
+                </p>
+                <p className="text-[10.5px] font-bold text-slate-400 uppercase mt-1">Pending</p>
+              </div>
+              <div className="rounded-xl bg-[#0c1526] border border-orange-500/20 p-4 text-center">
+                <p className="text-2xl font-extrabold text-orange-300 tabular-nums">
+                  {trackerData.stats.partial}
+                </p>
+                <p className="text-[10.5px] font-bold text-slate-400 uppercase mt-1">Partial</p>
+              </div>
+              <div className="rounded-xl bg-[#0c1526] border border-blue-500/20 p-4 text-center">
+                <p className="text-2xl font-extrabold text-[#93c5fd] tabular-nums">
+                  {trackerData.stats.checked}
+                </p>
+                <p className="text-[10.5px] font-bold text-slate-400 uppercase mt-1">Checked</p>
+              </div>
+            </div>
+          )}
+
+          {trackerData?.lastDelivered?.summary && (
+            <div className="rounded-xl bg-[#06181a] border border-emerald-500/25 p-4 flex items-center justify-between gap-3">
+              <div>
+                <p className="text-xs font-bold text-[#34d399]">Last Delivered</p>
+                <p className="text-xs text-emerald-200/90 font-mono mt-1">
+                  {trackerData.lastDelivered.summary}
+                </p>
+              </div>
+              {trackerData.lastDelivered.trackingId && (
+                <span className="px-2.5 py-1 rounded-lg bg-emerald-900/60 text-emerald-200 font-mono text-xs font-bold shrink-0">
+                  #{trackerData.lastDelivered.trackingId}
+                </span>
+              )}
+            </div>
+          )}
+
+          {trackerData?.checkingNow?.summary && (
+            <div className="rounded-xl bg-[#0c1526] border border-blue-500/25 p-4">
+              <p className="text-xs font-bold text-[#93c5fd]">Checking Now</p>
+              <p className="text-xs text-blue-200/90 font-mono mt-1">
+                {trackerData.checkingNow.summary}
+              </p>
+            </div>
+          )}
+
+          {trackerData?.yourOrders?.inCurrentBatch &&
+            trackerData.yourOrders.inCurrentBatch.length > 0 && (
+              <div className="rounded-xl bg-[#0c1526] border border-white/[0.08] p-4 space-y-2">
+                <p className="text-xs font-bold text-slate-200 uppercase tracking-wide">
+                  Orders in Current Batch
+                </p>
+                <div className="divide-y divide-white/[0.06]">
+                  {trackerData.yourOrders.inCurrentBatch.map((item, idx) => (
+                    <div
+                      key={`${item.phone}-${idx}`}
+                      className="py-2 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <span className="font-mono text-slate-200">
+                        {item.phone} · {formatNetworkCode(item.network)} {item.capacity}GB
+                      </span>
+                      <span className="font-bold text-[#34d399]">{item.deliveryStatus}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+          {!trackerData && !trackerError && (
+            <div className="p-8 text-center text-xs text-slate-400">
+              Loading DataMart delivery tracker...
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* =========================== NOTIFICATIONS TAB ============================ */}
+      {activeTab === 'notifications' && (
+        <div className="space-y-4">
+          <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] p-5 space-y-4 shadow-xl">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-extrabold text-white flex items-center gap-2">
+                  <Bell className="w-4 h-4 text-[#ffc107]" />
+                  Post Notification to All Users
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Announcements posted here appear immediately in the Notifications page for every registered account.
+                </p>
+              </div>
+              <span className="px-2.5 py-1 rounded-lg bg-[#0c1526] border border-white/10 text-[11px] font-bold text-slate-300">
+                {broadcastNotifications.length} published
+              </span>
+            </div>
+
+            {notifError && (
+              <div className="rounded-xl bg-rose-500/15 border border-rose-500/35 px-3.5 py-2.5 text-xs text-rose-200 flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{notifError}</span>
+              </div>
+            )}
+
+            <form onSubmit={(e) => void handlePostNotification(e)} className="space-y-3">
+              <div>
+                <label
+                  htmlFor="admin-notif-title"
+                  className="block text-[11px] font-bold text-slate-300 uppercase tracking-wide mb-1.5"
+                >
+                  Notification Title
+                </label>
+                <input
+                  id="admin-notif-title"
+                  type="text"
+                  maxLength={120}
+                  value={notifTitle}
+                  onChange={(e) => setNotifTitle(e.target.value)}
+                  placeholder="e.g. Fast Delivery Restored or New Promo Prices"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#0c1526] border border-white/15 text-sm text-white placeholder:text-slate-500 focus:border-[#ffc107] focus:outline-none"
+                />
+                <p className="text-[10.5px] text-slate-500 mt-1 text-right tabular-nums">
+                  {notifTitle.length}/120
+                </p>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="admin-notif-message"
+                  className="block text-[11px] font-bold text-slate-300 uppercase tracking-wide mb-1.5"
+                >
+                  Message
+                </label>
+                <textarea
+                  id="admin-notif-message"
+                  rows={4}
+                  maxLength={1500}
+                  value={notifMessage}
+                  onChange={(e) => setNotifMessage(e.target.value)}
+                  placeholder="Write the announcement every user should see..."
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#0c1526] border border-white/15 text-sm text-white placeholder:text-slate-500 focus:border-[#ffc107] focus:outline-none resize-y"
+                />
+                <p className="text-[10.5px] text-slate-500 mt-1 text-right tabular-nums">
+                  {notifMessage.length}/1500
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <p className="text-[11px] text-slate-400">
+                  Synced live with Firebase Firestore across all accounts.
+                </p>
+                <button
+                  type="submit"
+                  disabled={notifPosting || !notifTitle.trim() || !notifMessage.trim()}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#ffc107] text-[#0c1424] text-xs sm:text-sm font-extrabold hover:brightness-105 disabled:opacity-50 transition cursor-pointer"
+                >
+                  {notifPosting ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Send className="w-4 h-4" />
+                  )}
+                  <span>{notifPosting ? 'Posting...' : 'Post Notification'}</span>
+                </button>
+              </div>
+            </form>
+          </section>
+
+          <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] overflow-hidden shadow-xl">
+            <div className="px-5 py-4 border-b border-white/[0.08]">
+              <h3 className="text-sm sm:text-base font-extrabold text-white">
+                Posted Notifications ({broadcastNotifications.length})
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                Removing a notification deletes it for all users right away.
+              </p>
+            </div>
+
+            {broadcastNotifications.length === 0 ? (
+              <div className="p-10 text-center space-y-1.5">
+                <Bell className="w-6 h-6 text-slate-500 mx-auto" />
+                <p className="text-sm font-bold text-slate-300">No announcements posted yet</p>
+                <p className="text-xs text-slate-400">
+                  Use the form above to send a live notification to every GigaMart account.
+                </p>
+              </div>
+            ) : (
+              <div className="divide-y divide-white/[0.06]">
+                {broadcastNotifications.map((item) => (
+                  <div
+                    key={item.id}
+                    className="p-4 sm:p-5 flex items-start justify-between gap-4"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="text-sm font-bold text-white">{item.title}</p>
+                        <span
+                          className="text-[11px] font-medium text-slate-400 tabular-nums"
+                          title={new Date(item.createdAtIso).toLocaleString()}
+                        >
+                          · {formatRelativeTime(item.createdAtIso, nowMs)}
+                        </span>
+                      </div>
+                      <p className="text-xs sm:text-[13px] text-slate-300 leading-relaxed whitespace-pre-wrap">
+                        {item.message}
+                      </p>
+                      <p className="text-[10.5px] text-slate-500 pt-0.5">
+                        Posted {formatDateTime(item.createdAtIso)}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={notifDeletingId === item.id}
+                      onClick={() => void handleDeleteNotification(item.id)}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs font-bold text-rose-200 shrink-0 disabled:opacity-50 cursor-pointer"
+                      aria-label={`Delete notification ${item.title}`}
+                    >
+                      {notifDeletingId === item.id ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Trash2 className="w-3.5 h-3.5" />
+                      )}
+                      <span className="hidden sm:inline">Delete</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* ============================== SECURITY TAB ============================== */}
+      {activeTab === 'security' && (
+        <AdminSecurityTab
+          adminFetch={adminFetch}
+          backendMode={backendMode}
+          activeUsername={adminUser}
+          onCredentialsChanged={({ username, token: nextToken, fbConfig }) => {
+            if (fbConfig) setFbAuthConfig(fbConfig);
+            if (nextToken) {
+              applySession(nextToken, username ?? adminUser);
+            } else if (username) {
+              setAdminUser(username);
+            }
+          }}
+          onNotice={flashNotice}
+        />
+      )}
+    </div>
+  );
+}
