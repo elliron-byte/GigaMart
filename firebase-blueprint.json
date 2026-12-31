@@ -124,6 +124,21 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["messageId", "accountId", "sender", "senderUid", "text", "createdAtIso", "createdAtMs", "updatedAt"]
+    },
+    "BroadcastNotification": {
+      "title": "BroadcastNotification",
+      "description": "Admin-posted announcement notification visible live to every registered user account",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 1500 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAtIso": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "createdAtMs": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "message", "createdBy", "createdAtIso", "createdAtMs", "updatedAt"]
     }
   },
   "firestore": {
@@ -154,6 +169,10 @@
     "/supportThreads/{accountId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/SupportMessage" },
       "description": "Persistent two-way customer and admin chat messages"
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/BroadcastNotification" },
+      "description": "Admin-posted broadcast notifications shown in real time to all signed-in accounts"
     }
   }
 }

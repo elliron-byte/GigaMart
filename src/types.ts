@@ -111,6 +111,8 @@ export interface NotificationItem {
   message: string;
   time: string;
   read: boolean;
+  createdAt?: string;
+  source?: 'welcome' | 'admin' | 'order';
 }
 
 export interface AppState {

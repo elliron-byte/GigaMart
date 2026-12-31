@@ -8,12 +8,13 @@ import {
   BundlePlan,
   ColorMode,
   NetworkId,
+  NotificationItem,
   OrderRecord,
   ServiceAvailabilitySnapshot,
   TransactionRecord,
   UserProfile,
 } from './types';
-import { BUNDLE_PLANS, INITIAL_NOTIFICATIONS } from './data/catalog';
+import { BUNDLE_PLANS } from './data/catalog';
 import {
   getApiConfigStatus,
   purchaseDataBundle,
@@ -53,11 +54,14 @@ import {
   signInWithGoogleAccount,
   signInWithGoogleIfRegistered,
   signOutFirebaseAccount,
+  subscribeBroadcastNotifications,
   subscribeFirebaseAuth,
   subscribeGlobalPricing,
   subscribeOwnOrders,
   testFirestoreConnection,
+  type BroadcastNotification,
 } from './lib/firebaseSync';
+import { formatRelativeTime, parseTimestampMs } from './lib/timeAgo';
 import { AuthPage } from './components/AuthPage';
 import { GigaMartLogo } from './components/BrandLogos';
 import { Header } from './components/Header';
@@ -92,6 +96,34 @@ import {
 const STORAGE_KEY = 'datamart_gh_state_v1';
 const COLOR_MODE_KEY = 'datamart_color_mode_v1';
 const GUEST_ID_KEY = 'gigamart_guest_id_v1';
+const LEGACY_STATIC_NOTIFICATION_IDS = new Set(['n-1', 'n-2', 'n-3', 'welcome']);
+
+function getReadNotifsStorageKey(uid: string): string {
+  return `gigamart_read_notifs_${uid}`;
+}
+
+function loadReadNotificationIds(uid: string | null): string[] {
+  if (!uid) return [];
+  try {
+    const raw = localStorage.getItem(getReadNotifsStorageKey(uid));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((id): id is string => typeof id === 'string')
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveReadNotificationIds(uid: string | null, ids: string[]): void {
+  if (!uid) return;
+  try {
+    localStorage.setItem(getReadNotifsStorageKey(uid), JSON.stringify(ids.slice(-300)));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 function loadOrCreateGuestId(): string {
   try {
@@ -132,7 +164,7 @@ const DEFAULT_STATE: AppState = {
     announcement: 'Fast, reliable MTN, ATigo & Telecel bundles 24/7!',
     isPublished: true,
   },
-  notifications: INITIAL_NOTIFICATIONS,
+  notifications: [],
 };
 
 function replaceDatamartBrand(value: string): string {
@@ -154,14 +186,15 @@ function loadInitialState(): AppState {
               : tx.description,
         }))
       : [];
-    const normalizedNotifications =
-      Array.isArray(parsed.notifications) && parsed.notifications.length > 0
-        ? parsed.notifications.map((n) => ({
+    const normalizedNotifications = Array.isArray(parsed.notifications)
+      ? parsed.notifications
+          .filter((n) => n && typeof n.id === 'string' && !LEGACY_STATIC_NOTIFICATION_IDS.has(n.id))
+          .map((n) => ({
             ...n,
             title: typeof n.title === 'string' ? replaceDatamartBrand(n.title) : n.title,
             message: typeof n.message === 'string' ? replaceDatamartBrand(n.message) : n.message,
           }))
-        : INITIAL_NOTIFICATIONS;
+      : [];
     return {
       ...DEFAULT_STATE,
       ...parsed,
@@ -319,6 +352,9 @@ export default function App() {
   const [switchToSignupSignal, setSwitchToSignupSignal] = useState(0);
   const [firebaseSyncError, setFirebaseSyncError] = useState<string | null>(null);
   const firebaseUidRef = useRef<string | null>(null);
+  const [cloudAccountCreatedAt, setCloudAccountCreatedAt] = useState<string | null>(null);
+  const [broadcastNotifications, setBroadcastNotifications] = useState<BroadcastNotification[]>([]);
+  const [readNotificationIds, setReadNotificationIds] = useState<string[]>([]);
   const pendingSignupProfileRef = useRef<{ name: string; email: string; phone: string } | null>(
     null
   );
@@ -847,6 +883,7 @@ export default function App() {
         if (cancelled) return;
 
         setFirebaseSyncError(null);
+        setCloudAccountCreatedAt(cloudSettings?.createdAtIso ?? null);
         const pendingSignup = pendingSignupProfileRef.current;
         pendingSignupProfileRef.current = null;
         const resolvedFallbackName =
@@ -988,6 +1025,27 @@ export default function App() {
     });
     return () => unsubPricing();
   }, []);
+
+  // Load per-user read notification IDs and subscribe live to admin-posted broadcast notifications
+  useEffect(() => {
+    const uid = firebaseUser?.uid ?? null;
+    if (!uid || googleAuthPending) {
+      setCloudAccountCreatedAt(null);
+      setBroadcastNotifications([]);
+      setReadNotificationIds([]);
+      return;
+    }
+    setReadNotificationIds(loadReadNotificationIds(uid));
+    const unsub = subscribeBroadcastNotifications(
+      (items) => {
+        setBroadcastNotifications(items);
+      },
+      () => {
+        // Keep Welcome & personal notifications visible even if /notifications rules aren't published yet
+      }
+    );
+    return () => unsub();
+  }, [firebaseUser?.uid, googleAuthPending]);
 
   const supportAccountId = useMemo(() => {
     if (firebaseUser?.uid) return firebaseUser.uid;
@@ -1158,6 +1216,8 @@ export default function App() {
             title: 'Customer Order Fulfilled',
             message: `${summary.network} ${summary.capacity}GB paid ₵${summary.paidAmount.toFixed(2)}${wholesaleNote}.`,
             time: 'Just now',
+            createdAt: new Date().toISOString(),
+            source: 'order',
             read: false,
           },
           ...prev.notifications.slice(0, 9),
@@ -1300,6 +1360,8 @@ export default function App() {
             title: 'Wallet Credited',
             message: `GHS ${amount.toFixed(2)} added to your wallet via ${method}.`,
             time: 'Just now',
+            createdAt: new Date().toISOString(),
+            source: 'order',
             read: false,
           },
           ...prev.notifications.slice(0, 9),
@@ -1660,7 +1722,68 @@ export default function App() {
     void syncSettingsToCloud(profile, state.theme);
   };
 
+  const resolvedAccountCreatedAt = useMemo(() => {
+    if (cloudAccountCreatedAt) {
+      const parsed = parseTimestampMs(cloudAccountCreatedAt);
+      if (parsed) return new Date(parsed).toISOString();
+    }
+    const authCreationTime = firebaseUser?.metadata?.creationTime;
+    if (authCreationTime) {
+      const parsed = parseTimestampMs(authCreationTime);
+      if (parsed) return new Date(parsed).toISOString();
+    }
+    return new Date().toISOString();
+  }, [cloudAccountCreatedAt, firebaseUser?.metadata?.creationTime]);
+
+  const combinedNotifications = useMemo<NotificationItem[]>(() => {
+    const readSet = new Set(readNotificationIds);
+    const items: NotificationItem[] = [];
+
+    for (const b of broadcastNotifications) {
+      items.push({
+        id: b.id,
+        title: b.title,
+        message: b.message,
+        time: formatRelativeTime(b.createdAtIso),
+        createdAt: b.createdAtIso,
+        source: 'admin',
+        read: readSet.has(b.id),
+      });
+    }
+
+    for (const n of state.notifications) {
+      if (LEGACY_STATIC_NOTIFICATION_IDS.has(n.id)) continue;
+      items.push({
+        ...n,
+        time: n.createdAt ? formatRelativeTime(n.createdAt) : n.time,
+        source: n.source ?? 'order',
+        read: n.read || readSet.has(n.id),
+      });
+    }
+
+    items.push({
+      id: 'welcome',
+      title: 'Welcome to GigaMart',
+      message:
+        'Top up your wallet anytime using Mobile Money to start placing instant data orders.',
+      time: formatRelativeTime(resolvedAccountCreatedAt),
+      createdAt: resolvedAccountCreatedAt,
+      source: 'welcome',
+      read: readSet.has('welcome'),
+    });
+
+    return items.sort(
+      (a, b) => (parseTimestampMs(b.createdAt) ?? 0) - (parseTimestampMs(a.createdAt) ?? 0)
+    );
+  }, [broadcastNotifications, readNotificationIds, state.notifications, resolvedAccountCreatedAt]);
+
   const handleMarkAllRead = () => {
+    const uid = firebaseUser?.uid ?? null;
+    const mergedIds = Array.from(
+      new Set([...readNotificationIds, ...combinedNotifications.map((n) => n.id)])
+    );
+    setReadNotificationIds(mergedIds);
+    saveReadNotificationIds(uid, mergedIds);
     setState((prev) => ({
       ...prev,
       notifications: prev.notifications.map((n) => ({ ...n, read: true })),
@@ -1668,6 +1791,12 @@ export default function App() {
   };
 
   const handleMarkOneRead = (id: string) => {
+    const uid = firebaseUser?.uid ?? null;
+    if (!readNotificationIds.includes(id)) {
+      const nextIds = [...readNotificationIds, id];
+      setReadNotificationIds(nextIds);
+      saveReadNotificationIds(uid, nextIds);
+    }
     setState((prev) => ({
       ...prev,
       notifications: prev.notifications.map((n) =>
@@ -1860,7 +1989,7 @@ export default function App() {
         onOpenProfile={() => setProfileOpen(true)}
         onOpenHelp={() => setHelpOpen(true)}
         onOpenWhatsApp={() => setWhatsAppOpen((prev) => !prev)}
-        notifications={state.notifications}
+        notifications={combinedNotifications}
         balance={state.balance}
         userName={state.profile.name}
         onSignOut={() => void handleFirebaseSignOut()}
@@ -2066,7 +2195,7 @@ export default function App() {
 
         {activeView === 'notifications' && (
           <NotificationsView
-            notifications={state.notifications}
+            notifications={combinedNotifications}
             onBack={() => {
               navigateToView('dashboard');
               window.scrollTo({ top: 0, behavior: 'smooth' });

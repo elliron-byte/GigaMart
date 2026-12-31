@@ -118,25 +118,12 @@ export const DEPOSIT_PRESETS = [10, 20, 50, 100, 200, 500];
 
 export const INITIAL_NOTIFICATIONS: NotificationItem[] = [
   {
-    id: 'n-1',
+    id: 'welcome',
     title: 'Welcome to GigaMart',
     message: 'Top up your wallet anytime using Mobile Money to start placing instant data orders.',
     time: 'Just now',
     read: false,
-  },
-  {
-    id: 'n-2',
-    title: 'Fast Delivery Active',
-    message: 'MTN, AirtelTigo, and Telecel non-expiry orders are currently processing smoothly 24/7.',
-    time: '2h ago',
-    read: false,
-  },
-  {
-    id: 'n-3',
-    title: 'Bulk Order Tool Ready',
-    message: 'Paste up to 100 phone numbers at once in the Bulk tab to serve customers faster.',
-    time: 'Yesterday',
-    read: true,
+    source: 'welcome',
   },
 ];
 

@@ -128,6 +128,18 @@ service cloud.firestore {
         && data.updatedAt == request.time;
     }
 
+    function isValidBroadcastNotification(data, notificationId) {
+      return data.keys().hasAll(['id', 'title', 'message', 'createdBy', 'createdAtIso', 'createdAtMs', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'title', 'message', 'createdBy', 'createdAtIso', 'createdAtMs', 'updatedAt'])
+        && data.id == notificationId
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 1500
+        && data.createdBy == request.auth.uid
+        && data.createdAtIso is string && data.createdAtIso.size() >= 1 && data.createdAtIso.size() <= 40
+        && data.createdAtMs is number && data.createdAtMs > 0
+        && data.updatedAt == request.time;
+    }
+
     // Admin roster: managed exclusively in Firebase Console (never writable from clients)
     match /admins/{uid} {
       allow get: if isValidId(uid) && isOwner(uid);
@@ -232,6 +244,15 @@ service cloud.firestore {
             || (isAdmin() && incoming().sender == 'admin')
           );
       }
+    }
+
+    // Admin-posted broadcast notifications: readable by every signed-in user, writable only by admins
+    match /notifications/{notificationId} {
+      allow get, list: if isSignedIn();
+      allow create: if isValidId(notificationId)
+        && isAdmin()
+        && isValidBroadcastNotification(incoming(), notificationId);
+      allow delete: if isValidId(notificationId) && isAdmin();
     }
   }
 }

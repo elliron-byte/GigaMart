@@ -3,6 +3,7 @@ import {
   Activity,
   AlertCircle,
   ArrowLeft,
+  Bell,
   Check,
   ChevronRight,
   Coins,
@@ -20,13 +21,18 @@ import {
   Search,
   Send,
   ShieldCheck,
+  Trash2,
   User,
   Users,
   Wallet,
 } from 'lucide-react';
 import { DeliveryTrackerData, formatNetworkCode } from '../lib/datamartApi';
+import { formatRelativeTime } from '../lib/timeAgo';
 import {
+  BroadcastNotification,
   checkIsFirebaseAdmin,
+  createBroadcastNotificationInFirebase,
+  deleteBroadcastNotificationInFirebase,
   getCurrentFirebaseUid,
   loadAllFirebaseAccounts,
   loadFirebaseAccountDetail,
@@ -35,6 +41,7 @@ import {
   saveGlobalPricingToFirebase,
   sendSupportMessageToFirebase,
   subscribeAllSupportThreads,
+  subscribeBroadcastNotifications,
   subscribeSupportMessages,
   updateOrderStatusInFirebase,
 } from '../lib/firebaseSync';
@@ -141,7 +148,7 @@ interface AdminPanelViewProps {
   onOrderStatusChanged?: () => void;
 }
 
-type AdminTab = 'accounts' | 'messages' | 'pricing' | 'tracker';
+type AdminTab = 'accounts' | 'messages' | 'notifications' | 'pricing' | 'tracker';
 
 function formatDateTime(iso: string) {
   const dt = new Date(iso);
@@ -214,6 +221,15 @@ export function AdminPanelView({
   const [fbCheckerOverrides, setFbCheckerOverrides] = useState<Record<string, number>>({});
   const serverThreadsRef = useRef<AdminMessageThread[]>([]);
   const [fbThreadsList, setFbThreadsList] = useState<AdminMessageThread[]>([]);
+
+  // Broadcast notifications state
+  const [broadcastNotifications, setBroadcastNotifications] = useState<BroadcastNotification[]>([]);
+  const [notifTitle, setNotifTitle] = useState('');
+  const [notifMessage, setNotifMessage] = useState('');
+  const [notifPosting, setNotifPosting] = useState(false);
+  const [notifDeletingId, setNotifDeletingId] = useState<string | null>(null);
+  const [notifError, setNotifError] = useState('');
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const flashNotice = (kind: 'ok' | 'err', text: string) => {
     setBannerNotice({ kind, text });
@@ -573,8 +589,26 @@ export function AdminPanelView({
       }
     );
 
+    const unsubNotifs = subscribeBroadcastNotifications(
+      (items) => {
+        setBroadcastNotifications(items);
+        setNotifError('');
+      },
+      (errInfo) => {
+        if (errInfo.permissionDenied) {
+          setFbAdminStatus('needs_setup');
+          setNotifError(
+            'Publish the updated firestore.rules file in Firebase Console to enable posting notifications.'
+          );
+        } else {
+          setNotifError(errInfo.error);
+        }
+      }
+    );
+
     const interval = window.setInterval(() => {
       if (!document.hidden) {
+        setNowMs(Date.now());
         void loadAccounts();
         void loadMessages();
         if (activeTab === 'tracker') void loadTracker();
@@ -582,10 +616,68 @@ export function AdminPanelView({
     }, 20_000);
     return () => {
       unsubThreads();
+      unsubNotifs();
       window.clearInterval(interval);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, activeTab]);
+
+  const handlePostNotification = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanTitle = notifTitle.trim();
+    const cleanMessage = notifMessage.trim();
+    if (!cleanTitle || !cleanMessage) {
+      setNotifError('Please enter both a title and a message.');
+      return;
+    }
+    setNotifError('');
+    setNotifPosting(true);
+    try {
+      const res = await createBroadcastNotificationInFirebase({
+        title: cleanTitle,
+        message: cleanMessage,
+      });
+      if (!res.ok) {
+        if (res.permissionDenied) {
+          setFbAdminStatus('needs_setup');
+          setNotifError(
+            'Permission denied. Make sure you published the latest firestore.rules (including /notifications) and your UID is in admins.'
+          );
+        } else {
+          setNotifError(res.error || 'Could not post notification.');
+        }
+        return;
+      }
+      setNotifTitle('');
+      setNotifMessage('');
+      setNowMs(Date.now());
+      flashNotice('ok', 'Notification posted! Every signed-in user can see it live.');
+    } finally {
+      setNotifPosting(false);
+    }
+  };
+
+  const handleDeleteNotification = async (id: string) => {
+    setNotifDeletingId(id);
+    setNotifError('');
+    try {
+      const res = await deleteBroadcastNotificationInFirebase(id);
+      if (!res.ok) {
+        if (res.permissionDenied) {
+          setFbAdminStatus('needs_setup');
+          setNotifError(
+            'Permission denied while deleting. Check firestore.rules and admin UID.'
+          );
+        } else {
+          setNotifError(res.error || 'Could not delete notification.');
+        }
+        return;
+      }
+      flashNotice('ok', 'Notification deleted.');
+    } finally {
+      setNotifDeletingId(null);
+    }
+  };
 
   useEffect(() => {
     const activeChatId = selectedThreadId || selectedAccountId;
@@ -1162,6 +1254,7 @@ export function AdminPanelView({
           [
             { id: 'accounts', label: 'Accounts', icon: Users, badge: accounts.length },
             { id: 'messages', label: 'Messages', icon: MessageSquare, badge: totalUnreadMessages },
+            { id: 'notifications', label: 'Notifications', icon: Bell, badge: broadcastNotifications.length },
             { id: 'pricing', label: 'Pricing', icon: Coins, badge: 0 },
             { id: 'tracker', label: 'Delivery Tracker', icon: Activity, badge: 0 },
           ] as const
@@ -2012,6 +2105,159 @@ export function AdminPanelView({
             </div>
           )}
         </section>
+      )}
+
+      {/* =========================== NOTIFICATIONS TAB ============================ */}
+      {activeTab === 'notifications' && (
+        <div className="space-y-4">
+          <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] p-5 space-y-4 shadow-xl">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-extrabold text-white flex items-center gap-2">
+                  <Bell className="w-4 h-4 text-[#ffc107]" />
+                  Post Notification to All Users
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Announcements posted here appear immediately in the Notifications page for every registered account.
+                </p>
+              </div>
+              <span className="px-2.5 py-1 rounded-lg bg-[#0c1526] border border-white/10 text-[11px] font-bold text-slate-300">
+                {broadcastNotifications.length} published
+              </span>
+            </div>
+
+            {notifError && (
+              <div className="rounded-xl bg-rose-500/15 border border-rose-500/35 px-3.5 py-2.5 text-xs text-rose-200 flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{notifError}</span>
+              </div>
+            )}
+
+            <form onSubmit={(e) => void handlePostNotification(e)} className="space-y-3">
+              <div>
+                <label
+                  htmlFor="admin-notif-title"
+                  className="block text-[11px] font-bold text-slate-300 uppercase tracking-wide mb-1.5"
+                >
+                  Notification Title
+                </label>
+                <input
+                  id="admin-notif-title"
+                  type="text"
+                  maxLength={120}
+                  value={notifTitle}
+                  onChange={(e) => setNotifTitle(e.target.value)}
+                  placeholder="e.g. Fast Delivery Restored or New Promo Prices"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#0c1526] border border-white/15 text-sm text-white placeholder:text-slate-500 focus:border-[#ffc107] focus:outline-none"
+                />
+                <p className="text-[10.5px] text-slate-500 mt-1 text-right tabular-nums">
+                  {notifTitle.length}/120
+                </p>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="admin-notif-message"
+                  className="block text-[11px] font-bold text-slate-300 uppercase tracking-wide mb-1.5"
+                >
+                  Message
+                </label>
+                <textarea
+                  id="admin-notif-message"
+                  rows={4}
+                  maxLength={1500}
+                  value={notifMessage}
+                  onChange={(e) => setNotifMessage(e.target.value)}
+                  placeholder="Write the announcement every user should see..."
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#0c1526] border border-white/15 text-sm text-white placeholder:text-slate-500 focus:border-[#ffc107] focus:outline-none resize-y"
+                />
+                <p className="text-[10.5px] text-slate-500 mt-1 text-right tabular-nums">
+                  {notifMessage.length}/1500
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <p className="text-[11px] text-slate-400">
+                  Synced live with Firebase Firestore across all accounts.
+                </p>
+                <button
+                  type="submit"
+                  disabled={notifPosting || !notifTitle.trim() || !notifMessage.trim()}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#ffc107] text-[#0c1424] text-xs sm:text-sm font-extrabold hover:brightness-105 disabled:opacity-50 transition cursor-pointer"
+                >
+                  {notifPosting ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Send className="w-4 h-4" />
+                  )}
+                  <span>{notifPosting ? 'Posting...' : 'Post Notification'}</span>
+                </button>
+              </div>
+            </form>
+          </section>
+
+          <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] overflow-hidden shadow-xl">
+            <div className="px-5 py-4 border-b border-white/[0.08]">
+              <h3 className="text-sm sm:text-base font-extrabold text-white">
+                Posted Notifications ({broadcastNotifications.length})
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                Removing a notification deletes it for all users right away.
+              </p>
+            </div>
+
+            {broadcastNotifications.length === 0 ? (
+              <div className="p-10 text-center space-y-1.5">
+                <Bell className="w-6 h-6 text-slate-500 mx-auto" />
+                <p className="text-sm font-bold text-slate-300">No announcements posted yet</p>
+                <p className="text-xs text-slate-400">
+                  Use the form above to send a live notification to every GigaMart account.
+                </p>
+              </div>
+            ) : (
+              <div className="divide-y divide-white/[0.06]">
+                {broadcastNotifications.map((item) => (
+                  <div
+                    key={item.id}
+                    className="p-4 sm:p-5 flex items-start justify-between gap-4"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="text-sm font-bold text-white">{item.title}</p>
+                        <span
+                          className="text-[11px] font-medium text-slate-400 tabular-nums"
+                          title={new Date(item.createdAtIso).toLocaleString()}
+                        >
+                          · {formatRelativeTime(item.createdAtIso, nowMs)}
+                        </span>
+                      </div>
+                      <p className="text-xs sm:text-[13px] text-slate-300 leading-relaxed whitespace-pre-wrap">
+                        {item.message}
+                      </p>
+                      <p className="text-[10.5px] text-slate-500 pt-0.5">
+                        Posted {formatDateTime(item.createdAtIso)}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={notifDeletingId === item.id}
+                      onClick={() => void handleDeleteNotification(item.id)}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs font-bold text-rose-200 shrink-0 disabled:opacity-50 cursor-pointer"
+                      aria-label={`Delete notification ${item.title}`}
+                    >
+                      {notifDeletingId === item.id ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Trash2 className="w-3.5 h-3.5" />
+                      )}
+                      <span className="hidden sm:inline">Delete</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
       )}
     </div>
   );

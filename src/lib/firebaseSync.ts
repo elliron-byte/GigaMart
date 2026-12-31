@@ -12,6 +12,7 @@ import {
 } from 'firebase/auth';
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocFromServer,
@@ -199,6 +200,7 @@ export interface CloudUserSettings {
   phone: string;
   greetingStyle: 'twi' | 'english';
   theme: AccentTheme;
+  createdAtIso?: string;
 }
 
 const VALID_THEMES = new Set<AccentTheme>([
@@ -230,12 +232,23 @@ export async function loadCloudUserSettings(uid: string): Promise<CloudUserSetti
     if (!snap.exists()) return null;
     const data = snap.data() as Record<string, unknown>;
     const rawTheme = String(data.theme ?? 'gold') as AccentTheme;
+    const rawCreated = data.createdAt as { toDate?: () => Date } | string | undefined;
+    let createdAtIso: string | undefined;
+    if (rawCreated && typeof rawCreated === 'object' && typeof rawCreated.toDate === 'function') {
+      createdAtIso = rawCreated.toDate().toISOString();
+    } else if (typeof rawCreated === 'string' && rawCreated.trim()) {
+      const parsed = Date.parse(rawCreated);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        createdAtIso = new Date(parsed).toISOString();
+      }
+    }
     return {
       name: String(data.name ?? '').slice(0, 100),
       email: String(data.email ?? '').slice(0, 160),
       phone: String(data.phone ?? '').slice(0, 20),
       greetingStyle: data.greetingStyle === 'english' ? 'english' : 'twi',
       theme: VALID_THEMES.has(rawTheme) ? rawTheme : 'gold',
+      createdAtIso,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
@@ -1128,4 +1141,126 @@ export async function updateOrderStatusInFirebase(
     };
   }
 }
+
+export interface BroadcastNotification {
+  id: string;
+  title: string;
+  message: string;
+  createdBy: string;
+  createdAtIso: string;
+  createdAtMs: number;
+}
+
+export function subscribeBroadcastNotifications(
+  onUpdate: (items: BroadcastNotification[]) => void,
+  onError?: (errInfo: { permissionDenied: boolean; error: string }) => void
+): () => void {
+  const q = query(
+    collection(db, 'notifications'),
+    orderBy('createdAtMs', 'desc'),
+    limit(50)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: BroadcastNotification[] = snap.docs
+        .map((d) => {
+          const data = d.data() as Record<string, unknown>;
+          const createdAtMs = Number(data.createdAtMs ?? 0);
+          const createdAtIso =
+            typeof data.createdAtIso === 'string' && data.createdAtIso.trim()
+              ? data.createdAtIso
+              : createdAtMs > 0
+              ? new Date(createdAtMs).toISOString()
+              : new Date().toISOString();
+          return {
+            id: String(data.id ?? d.id),
+            title: String(data.title ?? '').trim(),
+            message: String(data.message ?? '').trim(),
+            createdBy: String(data.createdBy ?? ''),
+            createdAtIso,
+            createdAtMs: createdAtMs > 0 ? createdAtMs : Date.parse(createdAtIso) || Date.now(),
+          };
+        })
+        .filter((item) => item.title.length > 0 && item.message.length > 0)
+        .sort((a, b) => b.createdAtMs - a.createdAtMs);
+      onUpdate(list);
+    },
+    (err) => {
+      onError?.({
+        permissionDenied: isPermissionDeniedError(err),
+        error: formatFsError(err, 'Could not load notifications from Firebase.'),
+      });
+    }
+  );
+}
+
+export async function createBroadcastNotificationInFirebase({
+  title,
+  message,
+}: {
+  title: string;
+  message: string;
+}): Promise<FirebaseOpResult<BroadcastNotification>> {
+  const currentUid = auth.currentUser?.uid;
+  if (!currentUid) {
+    return { ok: false, error: 'Please sign in with your Firebase admin account first.' };
+  }
+  const cleanTitle = title.trim().slice(0, 120);
+  const cleanMessage = message.trim().slice(0, 1500);
+  if (!cleanTitle || !cleanMessage) {
+    return { ok: false, error: 'Title and message are both required.' };
+  }
+  const nowMs = Date.now();
+  const createdAtIso = new Date(nowMs).toISOString();
+  const id = sanitizeDocId(`notif_${nowMs}_${Math.random().toString(36).slice(2, 7)}`);
+  try {
+    await setDoc(doc(db, 'notifications', id), {
+      id,
+      title: cleanTitle,
+      message: cleanMessage,
+      createdBy: currentUid,
+      createdAtIso,
+      createdAtMs: nowMs,
+      updatedAt: serverTimestamp(),
+    });
+    return {
+      ok: true,
+      data: {
+        id,
+        title: cleanTitle,
+        message: cleanMessage,
+        createdBy: currentUid,
+        createdAtIso,
+        createdAtMs: nowMs,
+      },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      permissionDenied: isPermissionDeniedError(err),
+      error: formatFsError(err, 'Could not post notification to Firebase.'),
+    };
+  }
+}
+
+export async function deleteBroadcastNotificationInFirebase(
+  notificationId: string
+): Promise<FirebaseOpResult> {
+  const safeId = sanitizeDocId(notificationId);
+  if (!auth.currentUser || !safeId) {
+    return { ok: false, error: 'Invalid notification ID.' };
+  }
+  try {
+    await deleteDoc(doc(db, 'notifications', safeId));
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      permissionDenied: isPermissionDeniedError(err),
+      error: formatFsError(err, 'Could not delete notification from Firebase.'),
+    };
+  }
+}
+
 

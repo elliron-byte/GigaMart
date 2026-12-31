@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ArrowLeft, Bell, CheckCheck, CheckCircle2 } from 'lucide-react';
 import { NotificationItem } from '../types';
+import { formatRelativeTime } from '../lib/timeAgo';
 
 interface NotificationsViewProps {
   notifications: NotificationItem[];
@@ -16,6 +17,21 @@ export function NotificationsView({
   onMarkOneRead,
 }: NotificationsViewProps) {
   const [filter, setFilter] = useState<'all' | 'unread'>('all');
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const tick = () => setNowMs(Date.now());
+    const interval = window.setInterval(tick, 15_000);
+    const onVisibility = () => {
+      if (!document.hidden) tick();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, []);
+
   const unreadCount = notifications.filter((n) => !n.read).length;
   const visible =
     filter === 'unread' ? notifications.filter((n) => !n.read) : notifications;
@@ -119,47 +135,62 @@ export function NotificationsView({
             </div>
           ) : (
             <div className="space-y-2.5">
-              {visible.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    if (!item.read) onMarkOneRead(item.id);
-                  }}
-                  className={`w-full text-left rounded-2xl p-4 sm:p-5 border transition-colors ${
-                    item.read
-                      ? 'bg-[#0c1526] border-white/[0.07] hover:border-white/15 cursor-default'
-                      : 'bg-[#ffc107]/[0.06] border-[#ffc107]/30 hover:border-[#ffc107]/50 cursor-pointer'
-                  }`}
-                >
-                  <div className="flex items-start gap-3">
-                    <span
-                      className={`w-2.5 h-2.5 rounded-full shrink-0 mt-1.5 ${
-                        item.read ? 'bg-slate-600' : 'bg-[#ffc107]'
-                      }`}
-                      aria-hidden="true"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-start justify-between gap-2">
-                        <p className="text-sm sm:text-[15px] font-bold text-white leading-snug">
-                          {item.title}
+              {visible.map((item) => {
+                const relativeLabel = item.createdAt
+                  ? formatRelativeTime(item.createdAt, nowMs)
+                  : item.time;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      if (!item.read) onMarkOneRead(item.id);
+                    }}
+                    className={`w-full text-left rounded-2xl p-4 sm:p-5 border transition-colors ${
+                      item.read
+                        ? 'bg-[#0c1526] border-white/[0.07] hover:border-white/15 cursor-default'
+                        : 'bg-[#ffc107]/[0.06] border-[#ffc107]/30 hover:border-[#ffc107]/50 cursor-pointer'
+                    }`}
+                  >
+                    <div className="flex items-start gap-3">
+                      <span
+                        className={`w-2.5 h-2.5 rounded-full shrink-0 mt-1.5 ${
+                          item.read ? 'bg-slate-600' : 'bg-[#ffc107]'
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2 min-w-0">
+                            <p className="text-sm sm:text-[15px] font-bold text-white leading-snug">
+                              {item.title}
+                            </p>
+                            {item.source === 'admin' && (
+                              <span className="px-1.5 py-0.5 rounded-md bg-sky-500/15 border border-sky-400/30 text-[10px] font-bold text-sky-300 uppercase tracking-wide">
+                                Announcement
+                              </span>
+                            )}
+                          </div>
+                          <span
+                            className="text-[11px] font-medium text-slate-400 whitespace-nowrap shrink-0 tabular-nums"
+                            title={item.createdAt ? new Date(item.createdAt).toLocaleString() : undefined}
+                          >
+                            {relativeLabel}
+                          </span>
+                        </div>
+                        <p className="text-xs sm:text-[13.5px] text-slate-300 mt-1.5 leading-relaxed whitespace-pre-wrap">
+                          {item.message}
                         </p>
-                        <span className="text-[11px] font-medium text-slate-400 whitespace-nowrap shrink-0">
-                          {item.time}
-                        </span>
+                        {!item.read && (
+                          <p className="text-[11px] font-semibold text-[#ffc107] mt-2">
+                            Tap to mark as read
+                          </p>
+                        )}
                       </div>
-                      <p className="text-xs sm:text-[13.5px] text-slate-300 mt-1.5 leading-relaxed">
-                        {item.message}
-                      </p>
-                      {!item.read && (
-                        <p className="text-[11px] font-semibold text-[#ffc107] mt-2">
-                          Tap to mark as read
-                        </p>
-                      )}
                     </div>
-                  </div>
-                </button>
-              ))}
+                  </button>
+                );
+              })}
             </div>
           )}
         </div>
