@@ -3,7 +3,6 @@ import { GigaMartLogo, WhatsAppGlyph } from './BrandLogos';
 import { ActiveView, NetworkId } from '../types';
 
 interface FooterProps {
-  minimal?: boolean;
   onNavigate: (view: ActiveView) => void;
   onSelectNetwork: (network: NetworkId) => void;
   onOpenProfile: () => void;
@@ -12,7 +11,6 @@ interface FooterProps {
 }
 
 export function Footer({
-  minimal = false,
   onNavigate,
   onSelectNetwork,
   onOpenProfile,
@@ -23,16 +21,6 @@ export function Footer({
     onNavigate(view);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
-
-  if (minimal) {
-    return (
-      <footer className="bg-[#0b1322] border-t border-white/[0.06] mt-6">
-        <div className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 py-5 text-center text-[12px] text-slate-400">
-          © 2026 GigaMart Ghana. All rights reserved.
-        </div>
-      </footer>
-    );
-  }
 
   return (
     <footer className="bg-[#0b1322] border-t border-white/[0.06] mt-6">

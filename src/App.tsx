@@ -82,7 +82,6 @@ import { PurchaseHistoryView } from './components/PurchaseHistoryView';
 import { InfoPagesView, InfoPageId } from './components/InfoPagesView';
 import { NotificationsView } from './components/NotificationsView';
 import { LiveChatView } from './components/LiveChatView';
-import { AdminPanelView } from './components/AdminPanelView';
 import {
   ProfileModal,
   HelpModal,
@@ -2039,10 +2038,6 @@ export default function App() {
               onOpenDeposit={() => openDepositPage()}
               onNavigate={setActiveView}
               onOpenHelp={() => setHelpOpen(true)}
-              onOpenAdmin={() => {
-                setActiveView('admin');
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }}
             />
 
             <NetworkOrderGrid
@@ -2221,22 +2216,6 @@ export default function App() {
             }}
           />
         )}
-        {activeView === 'admin' && (
-          <AdminPanelView
-            onBack={() => {
-              setActiveView('dashboard');
-              void refreshPricing();
-              void syncAccountSnapshotToServer(true);
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            }}
-            onPricingChanged={() => {
-              void refreshPricing();
-            }}
-            onOrderStatusChanged={() => {
-              void syncAccountSnapshotToServer(true);
-            }}
-          />
-        )}
         {isInfoPage(activeView) && (
           <InfoPagesView
             page={activeView}
@@ -2261,7 +2240,6 @@ export default function App() {
       </main>
 
       <Footer
-        minimal={activeView === 'admin'}
         onNavigate={navigateToView}
         onSelectNetwork={handleSelectNetwork}
         onOpenProfile={() => setProfileOpen(true)}

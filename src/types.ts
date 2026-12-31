@@ -28,7 +28,6 @@ export type ActiveView =
   | 'status'
   | 'notifications'
   | 'chat'
-  | 'admin'
   | 'about'
   | 'faqs'
   | 'terms'
