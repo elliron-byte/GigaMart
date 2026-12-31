@@ -523,6 +523,7 @@ export interface DeliveryTrackerData {
 
 export interface DeliveryTrackerResponse {
   status: 'success' | 'error';
+  code?: string;
   message?: string;
   data?: DeliveryTrackerData;
 }

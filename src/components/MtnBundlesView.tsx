@@ -110,7 +110,7 @@ export function MtnBundlesView({
   const [verifyInput, setVerifyInput] = useState('');
   const [verifying, setVerifying] = useState(false);
   const [verifyResult, setVerifyResult] = useState<{
-    kind: 'sell_any' | 'activate_first' | 'error';
+    kind: 'sell_any' | 'activate_first' | 'upstream_offline' | 'error';
     msg: string;
     phone?: string;
     cached?: boolean;
@@ -126,8 +126,10 @@ export function MtnBundlesView({
   );
   const [prefillPhone, setPrefillPhone] = useState(defaultPhone);
 
-  // Custom Live Delivery Tracker (polls GET /api/delivery-tracker when API key is configured)
+  // Custom Live Delivery Tracker (polls GET /api/delivery-tracker)
   const [trackerData, setTrackerData] = useState<DeliveryTrackerData | null>(null);
+  const [trackerLoading, setTrackerLoading] = useState(true);
+  const [trackerError, setTrackerError] = useState<string | null>(null);
 
   useEffect(() => {
     const timer = setInterval(() => setCountdown(getTimeLeftToDec31()), 1000);
@@ -135,25 +137,27 @@ export function MtnBundlesView({
   }, []);
 
   const loadTracker = async () => {
-    if (!apiConfigured) return;
     try {
       const res = await fetchDeliveryTracker();
       if (res.ok && res.payload.data) {
         setTrackerData(res.payload.data);
+        setTrackerError(null);
+      } else if (res.payload.code === 'MISSING_API_KEY') {
+        setTrackerError('Live tracker needs DATAMART_API_KEY set in server environment variables.');
+      } else if (!res.ok) {
+        setTrackerError(res.payload.message || 'Live tracker temporarily unavailable.');
       }
     } catch {
-      // Keep last known tracker state on transient errors
+      setTrackerError('Could not reach live delivery tracker.');
+    } finally {
+      setTrackerLoading(false);
     }
   };
 
   useEffect(() => {
-    if (!apiConfigured) {
-      setTrackerData(null);
-      return;
-    }
-    loadTracker();
+    void loadTracker();
     const interval = setInterval(() => {
-      if (!document.hidden) loadTracker();
+      if (!document.hidden) void loadTracker();
     }, 20000);
     return () => clearInterval(interval);
   }, [apiConfigured]);
@@ -216,10 +220,18 @@ export function MtnBundlesView({
         return;
       }
 
-      if (payload.code === 'VERIFY_UNAVAILABLE') {
+      if (
+        payload.code === 'VERIFY_UPSTREAM_DOWN' ||
+        payload.code === 'VERIFY_UNAVAILABLE'
+      ) {
+        const prefix = normalized.slice(0, 3);
+        const isKnownMtnPrefix = mtnPrefixes.includes(prefix);
         setVerifyResult({
-          kind: 'error',
-          msg: payload.message || 'Verification network is momentarily busy. Please retry.',
+          kind: 'upstream_offline',
+          phone: normalized,
+          msg: isKnownMtnPrefix
+            ? `${normalized} is a valid MTN Ghana prefix (${prefix}), though DataMart's live SIM checker is temporarily offline. Active SIMs work normally—if it's a brand-new SIM, buy 1GB first.`
+            : payload.message || 'Live SIM verification is temporarily offline on DataMart.',
         });
         return;
       }
@@ -420,7 +432,8 @@ export function MtnBundlesView({
                 className={`text-xs font-medium px-3.5 py-3 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
                   verifyResult.kind === 'sell_any'
                     ? 'bg-[#00c853]/10 border-[#00c853]/35 text-[#6ee7b7]'
-                    : verifyResult.kind === 'activate_first'
+                    : verifyResult.kind === 'activate_first' ||
+                      verifyResult.kind === 'upstream_offline'
                     ? 'bg-amber-500/10 border-amber-500/40 text-amber-200'
                     : 'bg-rose-500/10 border-rose-500/35 text-rose-200'
                 }`}
@@ -428,7 +441,8 @@ export function MtnBundlesView({
                 <div className="flex items-start gap-2">
                   {verifyResult.kind === 'sell_any' ? (
                     <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-[#34d399]" />
-                  ) : verifyResult.kind === 'activate_first' ? (
+                  ) : verifyResult.kind === 'activate_first' ||
+                    verifyResult.kind === 'upstream_offline' ? (
                     <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#fbbf24]" />
                   ) : (
                     <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
@@ -439,6 +453,8 @@ export function MtnBundlesView({
                         ? `Active Line · sell_any${verifyResult.phone ? ` (${verifyResult.phone})` : ''}`
                         : verifyResult.kind === 'activate_first'
                         ? `New / Frozen Line · activate_first${verifyResult.phone ? ` (${verifyResult.phone})` : ''}`
+                        : verifyResult.kind === 'upstream_offline'
+                        ? `Live SIM Check Temporarily Offline${verifyResult.phone ? ` (${verifyResult.phone})` : ''}`
                         : 'Could not verify'}
                     </p>
                     <p className="mt-0.5 opacity-95">{verifyResult.msg}</p>
@@ -447,7 +463,9 @@ export function MtnBundlesView({
                     )}
                   </div>
                 </div>
-                {verifyResult.kind === 'activate_first' && !isNetworkBlocked && (
+                {(verifyResult.kind === 'activate_first' ||
+                  verifyResult.kind === 'upstream_offline') &&
+                  !isNetworkBlocked && (
                   <button
                     type="button"
                     onClick={() => {
@@ -636,30 +654,27 @@ export function MtnBundlesView({
               )}
           </div>
         ) : (
-          <div className="space-y-2">
-            <div className="rounded-lg bg-[#06181a]/90 border border-[#00c853]/15 px-3.5 py-2.5 flex items-center justify-between gap-3">
-              <div>
-                <p className="text-[12.5px] font-bold text-[#34d399]">Fast lane · 3 min</p>
-                <p className="text-[11px] text-[#34d399]/75 font-mono mt-0.5">
-                  placed 21 Dec, 12:24 am → delivered 21 Dec, 12:27 am
-                </p>
-              </div>
-              <span className="px-2 py-0.5 rounded bg-[#065f46]/60 text-[#6ee7b7] font-mono text-[11px] font-bold shrink-0">
-                #2413254
-              </span>
+          <div className="rounded-lg bg-[#06181a]/90 border border-[#00c853]/15 px-3.5 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-xs text-slate-300">
+              {trackerLoading ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#22c55e] shrink-0" />
+                  <span>Loading live MTN batch &amp; scanner status...</span>
+                </>
+              ) : (
+                <span>
+                  {trackerError ||
+                    'Live MTN batch tracker is syncing. Click Refresh to check again.'}
+                </span>
+              )}
             </div>
-
-            <div className="rounded-lg bg-[#06181a]/90 border border-blue-500/15 px-3.5 py-2.5 flex items-center justify-between gap-3">
-              <div>
-                <p className="text-[12.5px] font-bold text-[#93c5fd]">Standard queue · 15 min</p>
-                <p className="text-[11px] text-[#60a5fa]/75 font-mono mt-0.5">
-                  placed 21 Dec, 02:40 am → delivered 21 Dec, 02:56 am
-                </p>
-              </div>
-              <span className="px-2 py-0.5 rounded bg-[#1d4ed8]/60 text-blue-100 font-mono text-[11px] font-bold shrink-0">
-                #658266
-              </span>
-            </div>
+            <button
+              type="button"
+              onClick={() => void loadTracker()}
+              className="px-2.5 py-1 rounded-lg bg-[#065f46]/50 hover:bg-[#065f46]/80 text-[#6ee7b7] text-[11px] font-bold cursor-pointer"
+            >
+              Refresh Tracker
+            </button>
           </div>
         )}
       </section>

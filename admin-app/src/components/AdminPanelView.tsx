@@ -783,15 +783,18 @@ export function AdminPanelView({
 
   const loadTracker = async () => {
     if (!tokenRef.current) return;
-    if (!isServerSessionActive()) {
-      setTrackerError(
-        'Delivery Tracker requires direct server connection. Accounts, Messages, Notifications, Pricing, and Security are all live via Firebase.'
-      );
-      return;
-    }
     setTrackerError('');
     try {
-      const res = await adminFetch('/api/admin/delivery-tracker');
+      const res = isServerSessionActive()
+        ? await adminFetch('/api/admin/delivery-tracker')
+        : await fetch(`${API_BASE}/api/delivery-tracker`, { cache: 'no-store' });
+      const ct = res.headers.get('content-type') || '';
+      if (!ct.includes('application/json')) {
+        setTrackerError(
+          'Delivery Tracker endpoint is not available yet. Redeploy with DATAMART_API_KEY in Vercel Environment Variables.'
+        );
+        return;
+      }
       const json = (await res.json()) as {
         status: string;
         message?: string;

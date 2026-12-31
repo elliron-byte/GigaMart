@@ -806,6 +806,22 @@ function getBundleBlockResponse(network: ServiceNetworkKey, capacityNum: number)
 }
 
 const app = express();
+app.use('/api', (req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader(
+    'Access-Control-Allow-Methods',
+    'GET, POST, PUT, PATCH, DELETE, OPTIONS'
+  );
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Authorization, X-Idempotency-Key'
+  );
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
 app.use(
   express.json({
     limit: '1mb',
@@ -981,9 +997,42 @@ app.post('/api/verify-number', async (req, res) => {
     return;
   }
 
-  const result = await callDatamart('/verify-number', 'POST', {
+  let result = await callDatamart('/verify-number', 'POST', {
     phoneNumber: normalized,
   });
+
+  if (result.status === 404) {
+    result = await callDatamart('https://api.datamartgh.shop/api/verify-number', 'POST', {
+      phoneNumber: normalized,
+    });
+  }
+
+  const rawMsg = typeof result.data?.message === 'string' ? result.data.message : '';
+  const rawCode = typeof result.data?.code === 'string' ? result.data.code : '';
+  const isInternalNetError =
+    /EHOSTUNREACH|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|ECONNRESET|10\.\d+\.\d+\.\d+|192\.168\./i.test(
+      rawMsg
+    );
+
+  if (rawCode === 'MISSING_API_KEY') {
+    res.status(503).json({
+      status: 'error',
+      code: 'MISSING_API_KEY',
+      message:
+        'DATAMART_API_KEY is missing in your server environment variables. Add it in Vercel Project Settings → Environment Variables and redeploy.',
+    });
+    return;
+  }
+
+  if (isInternalNetError || (result.status >= 500 && rawCode === 'VERIFY_UNAVAILABLE')) {
+    res.status(503).json({
+      status: 'error',
+      code: 'VERIFY_UPSTREAM_DOWN',
+      message:
+        "DataMart's live MTN SIM-status checker is temporarily offline on their network. Existing active MTN SIMs work normally; if this is a brand-new or inactive SIM, buy 1GB first.",
+    });
+    return;
+  }
 
   res.status(result.status).json(result.data);
 });
@@ -3204,7 +3253,9 @@ app.get('/api/status', (_req, res) => {
 
 // ======================== ADMIN STORE, AUTH & SUPPORT ========================
 
-const ADMIN_STORE_DIR = path.resolve(__dirname, 'data');
+const ADMIN_STORE_DIR = process.env.VERCEL
+  ? path.join('/tmp', 'gigamart-data')
+  : path.resolve(__dirname, 'data');
 const ADMIN_STORE_FILE = path.join(ADMIN_STORE_DIR, 'gigamart_store.json');
 const ADMIN_SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const ALLOWED_ORDER_STATUSES = [
@@ -4489,4 +4540,8 @@ async function startServer() {
   });
 }
 
-startServer();
+if (!process.env.VERCEL) {
+  void startServer();
+}
+
+export default app;
