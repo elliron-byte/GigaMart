@@ -254,18 +254,17 @@ export function PurchaseHistoryView({
   } | null>(null);
 
   const loadTracker = async () => {
-    if (!apiConfigured) {
-      setTrackerData(null);
-      setLastCheckedAt(new Date());
-      return;
-    }
     try {
       const res = await fetchDeliveryTracker();
       if (res.ok && res.payload.data) {
         setTrackerData(res.payload.data);
         setTrackerError('');
       } else {
-        setTrackerError(res.payload.message || 'Could not load live delivery tracker.');
+        setTrackerError(
+          res.payload.code === 'MISSING_API_KEY'
+            ? 'Live delivery queue speeds are currently unavailable. Please try again later.'
+            : res.payload.message || 'Could not load live delivery tracker.'
+        );
       }
       setLastCheckedAt(new Date());
     } catch {
@@ -317,7 +316,7 @@ export function PurchaseHistoryView({
   useEffect(() => {
     void loadTracker();
     const interval = setInterval(() => {
-      if (!document.hidden && apiConfigured) {
+      if (!document.hidden) {
         void loadTracker();
       }
     }, 20_000);
@@ -638,7 +637,7 @@ export function PurchaseHistoryView({
         return;
       }
 
-      setLookupError('Connect DATAMART_API_KEY in Secrets to look up live GigaMart order references.');
+      setLookupError('No matching order reference found or live lookup is temporarily unavailable.');
     } catch {
       setLookupError('Could not reach the order status server. Please retry.');
     } finally {
@@ -814,9 +813,7 @@ export function PurchaseHistoryView({
               ? trackerData.message
               : trackerError
               ? trackerError
-              : apiConfigured
-              ? 'Loading live delivery queue status from GigaMart...'
-              : 'Connect DATAMART_API_KEY in Secrets to see live delivery progress and queue speeds.'}
+              : 'Loading live delivery queue status...'}
           </p>
         </div>
 

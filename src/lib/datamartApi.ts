@@ -469,7 +469,7 @@ export function getCancelOrderErrorMessage(code?: string, fallback?: string): st
     case 'ORDER_NOT_FOUND':
       return fallback || 'No order with that reference was found on your account.';
     case 'API_KEY_REQUIRED':
-      return fallback || 'DATAMART_API_KEY is missing. Add it in AI Studio Secrets.';
+      return fallback || 'Live order cancellation is temporarily unavailable.';
     default:
       return fallback || 'Could not cancel this order. Please check its status and try again.';
   }
@@ -1082,7 +1082,7 @@ export function getWithdrawalStatusSurfaceClass(status: string): string {
 export function getWithdrawalErrorMessage(code?: string, fallback?: string): string {
   switch (code) {
     case 'MISSING_API_KEY':
-      return fallback || 'Add DATAMART_API_KEY in AI Studio Secrets to enable live withdrawals.';
+      return fallback || 'Live withdrawals are temporarily unavailable.';
     case 'MISSING_SIGNING_SECRET':
       return (
         fallback ||

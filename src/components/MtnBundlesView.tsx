@@ -143,7 +143,7 @@ export function MtnBundlesView({
         setTrackerData(res.payload.data);
         setTrackerError(null);
       } else if (res.payload.code === 'MISSING_API_KEY') {
-        setTrackerError('Live tracker needs DATAMART_API_KEY set in server environment variables.');
+        setTrackerError('Live delivery tracker is temporarily offline.');
       } else if (!res.ok) {
         setTrackerError(res.payload.message || 'Live tracker temporarily unavailable.');
       }
