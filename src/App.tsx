@@ -8,9 +8,11 @@ import {
   BundlePlan,
   ColorMode,
   NetworkId,
+  NetworkServiceStatus,
   NotificationItem,
   OrderRecord,
   ServiceAvailabilitySnapshot,
+  ServiceNetworkKey,
   TransactionRecord,
   UserProfile,
 } from './types';
@@ -57,9 +59,12 @@ import {
   subscribeBroadcastNotifications,
   subscribeFirebaseAuth,
   subscribeGlobalPricing,
+  subscribeNetworkAvailability,
   subscribeOwnOrders,
   testFirestoreConnection,
+  DEFAULT_NETWORK_AVAILABILITY,
   type BroadcastNotification,
+  type NetworkAvailabilitySnapshot,
 } from './lib/firebaseSync';
 import { formatRelativeTime, parseTimestampMs } from './lib/timeAgo';
 import { AuthPage } from './components/AuthPage';
@@ -350,6 +355,8 @@ export default function App() {
   } | null>(null);
   const [serviceAvailability, setServiceAvailability] =
     useState<ServiceAvailabilitySnapshot | null>(null);
+  const [fbNetworkAvailability, setFbNetworkAvailability] =
+    useState<NetworkAvailabilitySnapshot>(DEFAULT_NETWORK_AVAILABILITY);
   const paystackCallbackCheckedRef = useRef(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -1028,8 +1035,87 @@ export default function App() {
       setFbBundlePriceMap(pricing.bundlePrices);
       setFbCheckerPriceMap(pricing.checkerPrices);
     });
-    return () => unsubPricing();
+    const unsubAvailability = subscribeNetworkAvailability(
+      (avail) => {
+        setFbNetworkAvailability(avail);
+      },
+      () => {
+        // Keep polled backend availability if Firestore rules are not yet updated
+      }
+    );
+    return () => {
+      unsubPricing();
+      unsubAvailability();
+    };
   }, []);
+
+  const effectiveServiceAvailability = useMemo<ServiceAvailabilitySnapshot>(() => {
+    const buildEntry = (
+      key: ServiceNetworkKey,
+      label: string,
+      apiCode: 'YELLO' | 'AT_PREMIUM' | 'TELECEL'
+    ): NetworkServiceStatus => {
+      const polled = serviceAvailability?.networks[key];
+      const base: NetworkServiceStatus = polled ?? {
+        network: key,
+        label,
+        apiCode,
+        status: 'operational',
+        purchasable: true,
+        message: `${label} is in stock.`,
+        lastCheckedAt: null,
+        lastHealthyAt: null,
+        lastStatusChangeAt: null,
+        latencyMs: null,
+        source: 'startup',
+        packageCount: null,
+        inStockCount: null,
+        outOfStockCount: null,
+        bundles: {},
+        consecutiveFailures: 0,
+      };
+      if (fbNetworkAvailability[key] === false) {
+        return {
+          ...base,
+          status: 'out_of_stock',
+          purchasable: false,
+          message: `${label} is currently Out of Stock.`,
+          detail: 'Temporarily paused by GigaMart admin.',
+          inStockCount: 0,
+        };
+      }
+      return base;
+    };
+
+    const networks: Record<ServiceNetworkKey, NetworkServiceStatus> = {
+      MTN: buildEntry('MTN', 'MTN', 'YELLO'),
+      Telecel: buildEntry('Telecel', 'Telecel', 'TELECEL'),
+      ATigo: buildEntry('ATigo', 'AirtelTigo (AT)', 'AT_PREMIUM'),
+    };
+    const list = Object.values(networks);
+    const maintenanceCount = list.filter((n) => n.status === 'maintenance').length;
+    const unavailableCount = list.filter((n) => !n.purchasable).length;
+    const degradedCount = list.filter((n) => n.status === 'degraded').length;
+    const overall: ServiceAvailabilitySnapshot['overall'] =
+      maintenanceCount === list.length
+        ? 'all_maintenance'
+        : unavailableCount === list.length
+        ? 'all_unavailable'
+        : maintenanceCount > 0
+        ? 'partial_maintenance'
+        : degradedCount > 0
+        ? 'degraded'
+        : unavailableCount > 0
+        ? 'partial_unavailable'
+        : 'operational';
+
+    return {
+      overall,
+      apiConfigured: serviceAvailability?.apiConfigured ?? apiConfigured,
+      pollIntervalMs: serviceAvailability?.pollIntervalMs ?? 30_000,
+      networks,
+    };
+  }, [serviceAvailability, fbNetworkAvailability, apiConfigured]);
 
   // Load per-user read notification IDs and subscribe live to admin-posted broadcast notifications
   useEffect(() => {
@@ -1402,6 +1488,23 @@ export default function App() {
     balanceAfter?: number;
     cards?: CheckerCard[];
   }> => {
+    // Freeze purchases immediately if admin or monitor marked the network out of stock / maintenance
+    if (network !== 'Checkers') {
+      const netStatus = effectiveServiceAvailability.networks[network as ServiceNetworkKey];
+      if (netStatus?.status === 'out_of_stock') {
+        return {
+          ok: false,
+          error: `${netStatus.label} is currently Out of Stock. Ordering is paused until stock is turned back on.`,
+        };
+      }
+      if (netStatus?.status === 'maintenance') {
+        return {
+          ok: false,
+          error: `${netStatus.label} is temporarily under maintenance. Please try again later.`,
+        };
+      }
+    }
+
     // Live Result Checkers purchase (single or bulk 1-20) when DATAMART_API_KEY is configured
     if (network === 'Checkers' && apiConfigured) {
       const checkerType = plan.label.toUpperCase().includes('BECE') ? 'BECE' : 'WAEC';
@@ -2048,7 +2151,7 @@ export default function App() {
             />
 
             <NetworkOrderGrid
-              serviceAvailability={serviceAvailability}
+              serviceAvailability={effectiveServiceAvailability}
               onSelectNetwork={handleSelectNetwork}
             />
 
@@ -2080,7 +2183,7 @@ export default function App() {
             apiConfigured={apiConfigured}
             paystackConfigured={paystackConfigured}
             paystackMode={paystackMode}
-            serviceStatus={serviceAvailability?.networks.MTN}
+            serviceStatus={effectiveServiceAvailability.networks.MTN}
             onRefreshAvailability={handleRefreshServiceAvailability}
             onOpenDeposit={() => openDepositPage()}
             onOpenHelp={() => setHelpOpen(true)}
@@ -2101,7 +2204,7 @@ export default function App() {
             apiConfigured={apiConfigured}
             paystackConfigured={paystackConfigured}
             paystackMode={paystackMode}
-            serviceStatus={serviceAvailability?.networks.ATigo}
+            serviceStatus={effectiveServiceAvailability.networks.ATigo}
             onRefreshAvailability={handleRefreshServiceAvailability}
             onOpenDeposit={() => openDepositPage()}
             onOpenHelp={() => setHelpOpen(true)}
@@ -2122,7 +2225,7 @@ export default function App() {
             apiConfigured={apiConfigured}
             paystackConfigured={paystackConfigured}
             paystackMode={paystackMode}
-            serviceStatus={serviceAvailability?.networks.Telecel}
+            serviceStatus={effectiveServiceAvailability.networks.Telecel}
             onRefreshAvailability={handleRefreshServiceAvailability}
             onOpenDeposit={() => openDepositPage()}
             onOpenHelp={() => setHelpOpen(true)}
@@ -2173,7 +2276,7 @@ export default function App() {
             defaultEmail={state.profile.email}
             paystackConfigured={paystackConfigured}
             paystackMode={paystackMode}
-            serviceAvailability={serviceAvailability}
+            serviceAvailability={effectiveServiceAvailability}
             onBack={() => {
               setActiveView('dashboard');
               window.scrollTo({ top: 0, behavior: 'smooth' });

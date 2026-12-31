@@ -14,9 +14,11 @@ import {
   LogOut,
   Menu,
   MessageSquare,
+  Palette,
   RefreshCw,
   ShieldAlert,
   Users,
+  Wifi,
   X,
 } from 'lucide-react';
 import { AdminPanelMeta, AdminPanelView, AdminTab } from './components/AdminPanelView';
@@ -29,6 +31,52 @@ import {
   signOutFirebaseAccount,
   subscribeFirebaseAuth,
 } from './lib/firebaseSync';
+
+type AdminBgThemeId =
+  | 'navy'
+  | 'white'
+  | 'cream'
+  | 'slate'
+  | 'obsidian'
+  | 'forest'
+  | 'indigo'
+  | 'plum'
+  | 'teal'
+  | 'burgundy'
+  | 'espresso';
+
+const ADMIN_BG_STORAGE_KEY = 'gigamart_admin_bg_theme';
+
+const ADMIN_BG_THEMES: Array<{
+  id: AdminBgThemeId;
+  label: string;
+  swatch: string;
+  mode: 'dark' | 'light';
+}> = [
+  { id: 'navy', label: 'Navy', swatch: '#09111f', mode: 'dark' },
+  { id: 'white', label: 'White', swatch: '#ffffff', mode: 'light' },
+  { id: 'cream', label: 'Cream', swatch: '#faf6ef', mode: 'light' },
+  { id: 'slate', label: 'Soft Slate', swatch: '#e9eff7', mode: 'light' },
+  { id: 'obsidian', label: 'Black', swatch: '#09090b', mode: 'dark' },
+  { id: 'forest', label: 'Forest', swatch: '#071a14', mode: 'dark' },
+  { id: 'indigo', label: 'Indigo', swatch: '#10122d', mode: 'dark' },
+  { id: 'plum', label: 'Plum', swatch: '#1c0d29', mode: 'dark' },
+  { id: 'teal', label: 'Teal', swatch: '#061a22', mode: 'dark' },
+  { id: 'burgundy', label: 'Burgundy', swatch: '#210c14', mode: 'dark' },
+  { id: 'espresso', label: 'Espresso', swatch: '#1c140e', mode: 'dark' },
+];
+
+function loadSavedAdminBgTheme(): AdminBgThemeId {
+  try {
+    const raw = localStorage.getItem(ADMIN_BG_STORAGE_KEY);
+    if (ADMIN_BG_THEMES.some((t) => t.id === raw)) {
+      return raw as AdminBgThemeId;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'navy';
+}
 
 export function App() {
   const [authUser, setAuthUser] = useState<User | null>(null);
@@ -45,12 +93,26 @@ export function App() {
 
   const [activeTab, setActiveTab] = useState<AdminTab>('accounts');
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [bgPickerOpen, setBgPickerOpen] = useState(false);
+  const [bgTheme, setBgTheme] = useState<AdminBgThemeId>(loadSavedAdminBgTheme);
   const [panelMeta, setPanelMeta] = useState<AdminPanelMeta>({
     accountsCount: 0,
     unreadMessages: 0,
     notificationsCount: 0,
     verifiedCount: 0,
+    outOfStockCount: 0,
   });
+
+  useEffect(() => {
+    const meta = ADMIN_BG_THEMES.find((t) => t.id === bgTheme) ?? ADMIN_BG_THEMES[0];
+    document.documentElement.setAttribute('data-admin-bg', meta.id);
+    document.documentElement.setAttribute('data-admin-mode', meta.mode);
+    try {
+      localStorage.setItem(ADMIN_BG_STORAGE_KEY, meta.id);
+    } catch {
+      // ignore storage errors
+    }
+  }, [bgTheme]);
 
   const verifyAdminRole = useCallback(async (user: User | null) => {
     if (!user) {
@@ -131,10 +193,13 @@ export function App() {
       badge: panelMeta.notificationsCount,
     },
     { id: 'pricing', label: 'Pricing', icon: Coins, badge: 0 },
+    { id: 'availability', label: 'Availability', icon: Wifi, badge: panelMeta.outOfStockCount },
     { id: 'tracker', label: 'Delivery Tracker', icon: Activity, badge: 0 },
     { id: 'verify', label: 'Verify Numbers', icon: BadgeCheck, badge: panelMeta.verifiedCount },
     { id: 'security', label: 'Security', icon: KeyRound, badge: 0 },
   ];
+
+  const activeBgMeta = ADMIN_BG_THEMES.find((t) => t.id === bgTheme) ?? ADMIN_BG_THEMES[0];
 
   return (
     <div className="min-h-screen flex flex-col bg-[#09111f] text-slate-100">
@@ -154,35 +219,113 @@ export function App() {
             </div>
           </div>
 
-          {authUser && (
-            <div className="flex items-center gap-2 min-w-0">
-              <span className="hidden md:inline-block text-xs text-slate-400 truncate max-w-[220px]">
-                {authUser.email || authUser.uid}
-              </span>
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="relative">
               <button
                 type="button"
-                onClick={() => void handleSignOut()}
-                disabled={authBusy}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.1] border border-white/10 text-xs font-bold text-slate-200 disabled:opacity-50 cursor-pointer"
+                onClick={() => setBgPickerOpen((prev) => !prev)}
+                aria-label="Change background color"
+                title={`Background: ${activeBgMeta.label}`}
+                className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-white/[0.07] hover:bg-white/[0.13] border border-white/12 text-xs font-bold text-slate-100 cursor-pointer"
               >
-                <LogOut className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Sign Out</span>
+                <span
+                  className="w-3.5 h-3.5 rounded-full border border-slate-400/70 shrink-0"
+                  style={{ backgroundColor: activeBgMeta.swatch }}
+                  aria-hidden="true"
+                />
+                <Palette className="w-3.5 h-3.5" />
+                <span className="hidden md:inline">{activeBgMeta.label}</span>
               </button>
-              {isAdmin && (
-                <button
-                  type="button"
-                  onClick={() => setDrawerOpen(true)}
-                  aria-label="Open admin menu"
-                  className="relative p-2 rounded-xl bg-white/[0.07] hover:bg-white/[0.13] border border-white/12 text-white cursor-pointer"
-                >
-                  <Menu className="w-5 h-5" />
-                  {panelMeta.unreadMessages > 0 && (
-                    <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-rose-500 ring-2 ring-[#0c1424]" />
-                  )}
-                </button>
+
+              {bgPickerOpen && (
+                <>
+                  <div
+                    className="fixed inset-0 z-30"
+                    onClick={() => setBgPickerOpen(false)}
+                    aria-hidden="true"
+                  />
+                  <div className="absolute right-0 mt-2 w-[260px] rounded-2xl bg-[#141d2e] border border-white/[0.12] shadow-2xl p-3.5 z-40 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-extrabold text-white">Background Color</p>
+                      <button
+                        type="button"
+                        onClick={() => setBgPickerOpen(false)}
+                        aria-label="Close background picker"
+                        className="p-1 rounded-lg hover:bg-white/10 text-slate-400 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      {ADMIN_BG_THEMES.map((t) => {
+                        const selected = bgTheme === t.id;
+                        return (
+                          <button
+                            key={t.id}
+                            type="button"
+                            onClick={() => {
+                              setBgTheme(t.id);
+                              setBgPickerOpen(false);
+                            }}
+                            className={`flex flex-col items-center gap-1 p-2 rounded-xl border text-[10.5px] font-bold transition-all cursor-pointer ${
+                              selected
+                                ? 'border-[#ffc107] bg-[#ffc107]/15 text-white ring-1 ring-[#ffc107]'
+                                : 'border-white/[0.08] bg-[#0c1526] text-slate-300 hover:border-white/25'
+                            }`}
+                          >
+                            <span
+                              className="w-6 h-6 rounded-full border border-slate-400/60 shadow-inner flex items-center justify-center"
+                              style={{ backgroundColor: t.swatch }}
+                            >
+                              {selected && (
+                                <Check
+                                  className={`w-3.5 h-3.5 ${
+                                    t.mode === 'light' ? 'text-[#0c1424]' : 'text-[#ffc107]'
+                                  }`}
+                                  strokeWidth={3}
+                                />
+                              )}
+                            </span>
+                            <span className="truncate max-w-full">{t.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </>
               )}
             </div>
-          )}
+
+            {authUser && (
+              <>
+                <span className="hidden md:inline-block text-xs text-slate-400 truncate max-w-[200px]">
+                  {authUser.email || authUser.uid}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  disabled={authBusy}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.1] border border-white/10 text-xs font-bold text-slate-200 disabled:opacity-50 cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Sign Out</span>
+                </button>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => setDrawerOpen(true)}
+                    aria-label="Open admin menu"
+                    className="relative p-2 rounded-xl bg-white/[0.07] hover:bg-white/[0.13] border border-white/12 text-white cursor-pointer"
+                  >
+                    <Menu className="w-5 h-5" />
+                    {(panelMeta.unreadMessages > 0 || panelMeta.outOfStockCount > 0) && (
+                      <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-rose-500 ring-2 ring-[#0c1424]" />
+                    )}
+                  </button>
+                )}
+              </>
+            )}
+          </div>
         </div>
       </header>
 
@@ -241,7 +384,7 @@ export function App() {
                     {item.badge > 0 && (
                       <span
                         className={`px-2 py-0.5 rounded-md text-[11px] font-extrabold tabular-nums ${
-                          item.id === 'messages'
+                          item.id === 'messages' || item.id === 'availability'
                             ? active
                               ? 'bg-[#0c1424] text-[#ffc107]'
                               : 'bg-rose-500 text-white'
@@ -260,6 +403,45 @@ export function App() {
                   </button>
                 );
               })}
+
+              <div className="pt-3 mt-2 border-t border-white/[0.08] space-y-2">
+                <div className="flex items-center gap-1.5 px-1 text-[11px] font-extrabold uppercase tracking-wider text-slate-400">
+                  <Palette className="w-3.5 h-3.5" />
+                  <span>Background Color</span>
+                </div>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {ADMIN_BG_THEMES.map((t) => {
+                    const selected = bgTheme === t.id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => setBgTheme(t.id)}
+                        className={`flex flex-col items-center gap-1 py-1.5 px-1 rounded-xl border text-[9.5px] font-bold transition-all cursor-pointer ${
+                          selected
+                            ? 'border-[#ffc107] bg-[#ffc107]/15 text-white ring-1 ring-[#ffc107]'
+                            : 'border-white/[0.08] bg-[#141d2e] text-slate-300 hover:border-white/25'
+                        }`}
+                      >
+                        <span
+                          className="w-5 h-5 rounded-full border border-slate-400/60 flex items-center justify-center"
+                          style={{ backgroundColor: t.swatch }}
+                        >
+                          {selected && (
+                            <Check
+                              className={`w-3 h-3 ${
+                                t.mode === 'light' ? 'text-[#0c1424]' : 'text-[#ffc107]'
+                              }`}
+                              strokeWidth={3}
+                            />
+                          )}
+                        </span>
+                        <span className="truncate max-w-full">{t.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </nav>
 
             <div className="p-3 border-t border-white/[0.08]">

@@ -28,6 +28,7 @@ import {
   User,
   Users,
   Wallet,
+  Wifi,
 } from 'lucide-react';
 import { AdminSecurityTab } from './AdminSecurityTab';
 import { BUNDLE_PLANS, NETWORK_META } from '../data/catalog';
@@ -45,6 +46,7 @@ import {
   createBroadcastNotificationInFirebase,
   deleteBroadcastNotificationInFirebase,
   deleteVerifiedNumberFromFirebase,
+  DEFAULT_NETWORK_AVAILABILITY,
   FirebaseAdminAuthConfig,
   getCurrentFirebaseUid,
   loadAdminAuthConfigFromFirebase,
@@ -53,12 +55,15 @@ import {
   loadGlobalPricingFromFirebase,
   loadVerifiedNumbersFromFirebase,
   markSupportThreadReadInFirebase,
+  NetworkAvailabilitySnapshot,
   saveAdminAuthConfigToFirebase,
   saveGlobalPricingToFirebase,
+  saveNetworkAvailabilityToFirebase,
   saveVerifiedNumberInFirebase,
   sendSupportMessageToFirebase,
   subscribeAllSupportThreads,
   subscribeBroadcastNotifications,
+  subscribeNetworkAvailability,
   subscribeSupportMessages,
   updateOrderStatusInFirebase,
   VerifiedNetworkName,
@@ -183,6 +188,7 @@ export type AdminTab =
   | 'messages'
   | 'notifications'
   | 'pricing'
+  | 'availability'
   | 'tracker'
   | 'verify'
   | 'security';
@@ -192,6 +198,7 @@ export const ADMIN_TAB_ORDER: AdminTab[] = [
   'messages',
   'notifications',
   'pricing',
+  'availability',
   'tracker',
   'verify',
   'security',
@@ -202,6 +209,7 @@ export interface AdminPanelMeta {
   unreadMessages: number;
   notificationsCount: number;
   verifiedCount: number;
+  outOfStockCount: number;
 }
 
 interface AdminPanelViewProps {
@@ -306,6 +314,14 @@ export function AdminPanelView({
 
   const [trackerData, setTrackerData] = useState<DeliveryTrackerData | null>(null);
   const [trackerError, setTrackerError] = useState('');
+  const [networkAvail, setNetworkAvail] = useState<NetworkAvailabilitySnapshot>(
+    DEFAULT_NETWORK_AVAILABILITY
+  );
+  const [selectedAvailNetwork, setSelectedAvailNetwork] =
+    useState<VerifiedNetworkName | null>(null);
+  const [savingAvailNetwork, setSavingAvailNetwork] =
+    useState<VerifiedNetworkName | null>(null);
+  const [availError, setAvailError] = useState('');
   const [refreshing, setRefreshing] = useState(false);
   const [bannerNotice, setBannerNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [fbAdminStatus, setFbAdminStatus] = useState<'checking' | 'connected' | 'needs_setup'>('checking');
@@ -1002,9 +1018,36 @@ export function AdminPanelView({
       }
     );
 
+    const unsubAvailability = subscribeNetworkAvailability(
+      (avail) => {
+        setNetworkAvail(avail);
+        setAvailError('');
+      },
+      () => {
+        // Keep current availability state if rules are not yet published
+      }
+    );
+
+    if (isServerSessionActive()) {
+      adminFetch('/api/admin/availability')
+        .then((res) => (res.ok ? res.json() : null))
+        .then((json: { status?: string; data?: Partial<NetworkAvailabilitySnapshot> } | null) => {
+          if (json?.status === 'success' && json.data) {
+            setNetworkAvail((prev) => ({
+              ...prev,
+              MTN: json.data?.MTN !== false,
+              ATigo: json.data?.ATigo !== false,
+              Telecel: json.data?.Telecel !== false,
+            }));
+          }
+        })
+        .catch(() => undefined);
+    }
+
     return () => {
       unsubThreads();
       unsubNotifs();
+      unsubAvailability();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
@@ -1774,6 +1817,14 @@ export function AdminPanelView({
     return { total: verifiedNumbers.length, delivered, admin };
   }, [verifiedNumbers]);
 
+  const outOfStockCount = useMemo(() => {
+    let count = 0;
+    if (!networkAvail.MTN) count += 1;
+    if (!networkAvail.ATigo) count += 1;
+    if (!networkAvail.Telecel) count += 1;
+    return count;
+  }, [networkAvail]);
+
   useEffect(() => {
     if (!token) return;
     onMetaChange?.({
@@ -1781,6 +1832,7 @@ export function AdminPanelView({
       unreadMessages: totalUnreadMessages,
       notificationsCount: broadcastNotifications.length,
       verifiedCount: verifiedNumbers.length,
+      outOfStockCount,
     });
   }, [
     token,
@@ -1788,8 +1840,81 @@ export function AdminPanelView({
     totalUnreadMessages,
     broadcastNotifications.length,
     verifiedNumbers.length,
+    outOfStockCount,
     onMetaChange,
   ]);
+
+  const handleToggleNetworkAvailability = async (
+    network: VerifiedNetworkName,
+    nextInStock: boolean
+  ) => {
+    const prevSnapshot = networkAvail;
+    const nextSnapshot: NetworkAvailabilitySnapshot = {
+      ...networkAvail,
+      [network]: nextInStock,
+      updatedAtIso: new Date().toISOString(),
+    };
+    const netLabel =
+      network === 'ATigo' ? 'AirtelTigo (AT)' : network;
+
+    setNetworkAvail(nextSnapshot);
+    setSavingAvailNetwork(network);
+    setAvailError('');
+    setBannerNotice(null);
+
+    try {
+      const fbRes = await saveNetworkAvailabilityToFirebase({
+        MTN: nextSnapshot.MTN,
+        ATigo: nextSnapshot.ATigo,
+        Telecel: nextSnapshot.Telecel,
+      });
+
+      let serverSaved = false;
+      if (isServerSessionActive()) {
+        try {
+          const sRes = await adminFetch(`/api/admin/availability/${network}`, {
+            method: 'PUT',
+            body: JSON.stringify({ inStock: nextInStock }),
+          });
+          serverSaved = sRes.ok;
+        } catch {
+          serverSaved = false;
+        }
+      }
+
+      if (!fbRes.ok && !serverSaved) {
+        setNetworkAvail(prevSnapshot);
+        if (fbRes.permissionDenied) {
+          setFbAdminStatus('needs_setup');
+          setAvailError(
+            'Permission denied. Publish the updated firestore.rules file (including /appConfig/availability) in Firebase Console, then try again.'
+          );
+        } else {
+          setAvailError(fbRes.error || 'Could not update network availability.');
+        }
+        return;
+      }
+
+      if (!fbRes.ok && fbRes.permissionDenied) {
+        setFbAdminStatus('needs_setup');
+        setAvailError(
+          'Saved to server only. Publish the updated firestore.rules file so storefront devices update live via Firebase.'
+        );
+      }
+
+      setBannerNotice({
+        kind: 'ok',
+        text: nextInStock
+          ? `${netLabel} is now In Stock — customers can purchase bundles.`
+          : `${netLabel} is now Out of Stock — all ${netLabel} bundles are frozen on the storefront.`,
+      });
+    } catch {
+      setNetworkAvail(prevSnapshot);
+      setAvailError('Network error while saving availability. Please try again.');
+    } finally {
+      setSavingAvailNetwork(null);
+    }
+  };
 
   const saveVerifiedRecordAndNotify = async (
     phone: string,
@@ -2262,6 +2387,12 @@ export function AdminPanelView({
                 badge: broadcastNotifications.length,
               },
               { id: 'pricing', label: 'Pricing', icon: Coins, badge: 0 },
+              {
+                id: 'availability',
+                label: 'Availability',
+                icon: Wifi,
+                badge: outOfStockCount,
+              },
               { id: 'tracker', label: 'Delivery Tracker', icon: Activity, badge: 0 },
               { id: 'verify', label: 'Verify Numbers', icon: BadgeCheck, badge: verifiedNumbers.length },
               { id: 'security', label: 'Security', icon: KeyRound, badge: 0 },
@@ -2286,7 +2417,7 @@ export function AdminPanelView({
                 {tab.badge > 0 && (
                   <span
                     className={`px-1.5 py-0.5 rounded-md text-[10.5px] font-extrabold tabular-nums ${
-                      tab.id === 'messages'
+                      tab.id === 'messages' || tab.id === 'availability'
                         ? active
                           ? 'bg-[#0c1424] text-[#ffc107]'
                           : 'bg-rose-500 text-white'
@@ -3250,6 +3381,279 @@ export function AdminPanelView({
                 );
               })}
             </div>
+          </section>
+        </div>
+      )}
+
+      {/* =========================== AVAILABILITY TAB ============================= */}
+      {activeTab === 'availability' && (
+        <div className="space-y-4">
+          <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] p-5 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-base font-extrabold text-white">
+                  Network Availability
+                </h2>
+                <p className="text-xs text-slate-400 mt-1 max-w-[600px]">
+                  Tap any of the three networks below to open its stock switch. Turning a network
+                  OFF immediately marks it <strong className="text-red-400">Out of Stock</strong>{' '}
+                  on the storefront banner with a red dot and freezes all bundles for that network
+                  until you turn it back ON.
+                </p>
+              </div>
+              <span
+                className={`dm-keep-dark inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-extrabold ${
+                  outOfStockCount > 0
+                    ? 'bg-red-500/15 border border-red-500/40 text-red-300'
+                    : 'bg-emerald-500/15 border border-emerald-500/35 text-emerald-300'
+                }`}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    outOfStockCount > 0 ? 'bg-red-500' : 'bg-[#22c55e]'
+                  }`}
+                  aria-hidden="true"
+                />
+                {outOfStockCount === 0
+                  ? 'All 3 Networks In Stock'
+                  : `${outOfStockCount} Network${outOfStockCount > 1 ? 's' : ''} Out of Stock`}
+              </span>
+            </div>
+
+            {availError && (
+              <div className="rounded-xl bg-rose-500/15 border border-rose-500/35 px-3.5 py-2.5 text-xs text-rose-200 flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+                <span>{availError}</span>
+              </div>
+            )}
+
+            {/* 3 Clickable Network Cards */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+              {(
+                [
+                  {
+                    id: 'MTN' as VerifiedNetworkName,
+                    name: 'MTN',
+                    subtitle: 'MTN Ghana Non-Expiry',
+                    emblemBg: 'bg-[#ffcc00] text-[#0c1424]',
+                    emblemText: 'MTN',
+                    ringColor: 'ring-[#ffcc00]',
+                  },
+                  {
+                    id: 'ATigo' as VerifiedNetworkName,
+                    name: 'AirtelTigo (AT)',
+                    subtitle: 'iShare & BigTime Bundles',
+                    emblemBg: 'bg-[#0057b8] text-white',
+                    emblemText: 'AT',
+                    ringColor: 'ring-[#3898ff]',
+                  },
+                  {
+                    id: 'Telecel' as VerifiedNetworkName,
+                    name: 'Telecel',
+                    subtitle: 'Telecel Ghana Data Bundles',
+                    emblemBg: 'bg-[#e60000] text-white',
+                    emblemText: 'T',
+                    ringColor: 'ring-[#e60000]',
+                  },
+                ]
+              ).map((net) => {
+                const isInStock = networkAvail[net.id];
+                const isSelected = selectedAvailNetwork === net.id;
+                return (
+                  <button
+                    key={net.id}
+                    type="button"
+                    onClick={() =>
+                      setSelectedAvailNetwork((prev) => (prev === net.id ? null : net.id))
+                    }
+                    className={`group rounded-[18px] p-4 border text-left transition-all cursor-pointer flex flex-col gap-3.5 ${
+                      isSelected
+                        ? `bg-[#0c1526] border-transparent ring-2 ${net.ringColor} shadow-lg`
+                        : isInStock
+                        ? 'bg-[#0c1526] border-white/[0.08] hover:border-white/25'
+                        : 'bg-[#211015] border-red-500/45 hover:border-red-400/70'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div
+                        className={`dm-keep-dark w-12 h-12 rounded-2xl ${net.emblemBg} font-black text-sm tracking-tight flex items-center justify-center shadow-md shrink-0`}
+                      >
+                        {net.emblemText}
+                      </div>
+                      <span
+                        className={`dm-keep-dark inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-extrabold shrink-0 ${
+                          isInStock
+                            ? 'bg-emerald-500/15 border border-emerald-500/35 text-emerald-300'
+                            : 'bg-red-500/20 border border-red-500/50 text-red-200'
+                        }`}
+                      >
+                        <span
+                          className={`w-2 h-2 rounded-full ${
+                            isInStock ? 'bg-[#22c55e]' : 'bg-red-500'
+                          }`}
+                          aria-hidden="true"
+                        />
+                        {isInStock ? 'In Stock' : 'Out of Stock'}
+                      </span>
+                    </div>
+
+                    <div>
+                      <p className="text-[15px] font-extrabold text-white">{net.name}</p>
+                      <p className="text-[11.5px] text-slate-400 mt-0.5">{net.subtitle}</p>
+                    </div>
+
+                    <div className="flex items-center justify-between pt-1 border-t border-white/[0.06] text-[11px] font-bold">
+                      <span className={isSelected ? 'text-[#ffc107]' : 'text-slate-400'}>
+                        {isSelected ? 'Control switch open' : 'Tap to open switch'}
+                      </span>
+                      <ChevronRight
+                        className={`w-4 h-4 transition-transform ${
+                          isSelected
+                            ? 'rotate-90 text-[#ffc107]'
+                            : 'text-slate-500 group-hover:translate-x-0.5'
+                        }`}
+                      />
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Selected Network Switch Panel */}
+            {selectedAvailNetwork ? (() => {
+              const infoMap: Record<
+                VerifiedNetworkName,
+                { name: string; fullName: string; emblemBg: string; emblemText: string }
+              > = {
+                MTN: {
+                  name: 'MTN',
+                  fullName: 'MTN Ghana Non-Expiry',
+                  emblemBg: 'bg-[#ffcc00] text-[#0c1424]',
+                  emblemText: 'MTN',
+                },
+                ATigo: {
+                  name: 'AirtelTigo (AT)',
+                  fullName: 'AirtelTigo iShare & BigTime',
+                  emblemBg: 'bg-[#0057b8] text-white',
+                  emblemText: 'AT',
+                },
+                Telecel: {
+                  name: 'Telecel',
+                  fullName: 'Telecel Ghana Data Bundles',
+                  emblemBg: 'bg-[#e60000] text-white',
+                  emblemText: 'T',
+                },
+              };
+              const net = infoMap[selectedAvailNetwork];
+              const isInStock = networkAvail[selectedAvailNetwork];
+              const isSaving = savingAvailNetwork === selectedAvailNetwork;
+              return (
+                <div className="rounded-[18px] bg-[#0c1526] border border-white/[0.1] p-5 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div className="flex items-center gap-3.5 min-w-0">
+                      <div
+                        className={`dm-keep-dark w-12 h-12 rounded-2xl ${net.emblemBg} font-black text-sm flex items-center justify-center shrink-0`}
+                      >
+                        {net.emblemText}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-base font-extrabold text-white">{net.name}</h3>
+                          <span
+                            className={`dm-keep-dark inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold ${
+                              isInStock
+                                ? 'bg-emerald-500/15 border border-emerald-500/35 text-emerald-300'
+                                : 'bg-red-500/20 border border-red-500/50 text-red-200'
+                            }`}
+                          >
+                            <span
+                              className={`w-2 h-2 rounded-full ${
+                                isInStock ? 'bg-[#22c55e]' : 'bg-red-500'
+                              }`}
+                              aria-hidden="true"
+                            />
+                            {isInStock ? 'In Stock' : 'Out of Stock'}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-400 mt-0.5">{net.fullName}</p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-3 shrink-0">
+                      {isSaving && (
+                        <Loader2 className="w-4 h-4 animate-spin text-[#ffc107]" />
+                      )}
+                      <span
+                        className={`text-xs font-extrabold ${
+                          isInStock ? 'text-emerald-400' : 'text-red-400'
+                        }`}
+                      >
+                        {isInStock ? 'ON · In Stock' : 'OFF · Out of Stock'}
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={isInStock}
+                        aria-label={`Toggle ${net.name} data availability`}
+                        disabled={isSaving}
+                        onClick={() =>
+                          void handleToggleNetworkAvailability(selectedAvailNetwork, !isInStock)
+                        }
+                        className={`relative inline-flex h-9 w-16 shrink-0 items-center rounded-full border-2 transition-colors duration-200 cursor-pointer disabled:opacity-60 ${
+                          isInStock
+                            ? 'bg-[#22c55e] border-[#22c55e]'
+                            : 'bg-red-600 border-red-500'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-7 w-7 transform rounded-full bg-white shadow-md transition-transform duration-200 ${
+                            isInStock ? 'translate-x-8' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div
+                    className={`rounded-xl px-4 py-3 border text-xs leading-relaxed ${
+                      isInStock
+                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-100'
+                        : 'bg-red-500/10 border-red-500/35 text-red-100'
+                    }`}
+                  >
+                    {isInStock ? (
+                      <p>
+                        <strong>Data is In Stock.</strong> The {net.name} storefront banner shows{' '}
+                        <strong className="text-emerald-300">In Stock</strong> with a green dot,
+                        and customers can purchase all available {net.name} bundles normally.
+                      </p>
+                    ) : (
+                      <p>
+                        <strong>Data is Out of Stock.</strong> Every {net.name} data package on
+                        the storefront is frozen so no one can purchase it, and the {net.name}{' '}
+                        banner shows <strong className="text-red-300">Out of Stock</strong> with a
+                        red dot until you turn this switch back ON.
+                      </p>
+                    )}
+                  </div>
+
+                  {networkAvail.updatedAtIso && (
+                    <p className="text-[11px] text-slate-500">
+                      Last updated: {formatDateTime(networkAvail.updatedAtIso)}
+                    </p>
+                  )}
+                </div>
+              );
+            })() : (
+              <div className="rounded-xl bg-[#0c1526] border border-dashed border-white/15 px-4 py-6 text-center">
+                <p className="text-xs font-semibold text-slate-400">
+                  Tap <strong className="text-white">MTN</strong>,{' '}
+                  <strong className="text-white">AirtelTigo (AT)</strong>, or{' '}
+                  <strong className="text-white">Telecel</strong> above to turn its data bundles
+                  In Stock or Out of Stock.
+                </p>
+              </div>
+            )}
           </section>
         </div>
       )}

@@ -216,13 +216,21 @@ export function TelecelBundlesView({
               <CreditCard className="w-3.5 h-3.5" />
               ₵{balance.toFixed(2)}
             </button>
-            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-black/15 text-white text-xs font-bold">
+            <span
+              className={`dm-keep-dark inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold ${
+                isOutOfStockNet
+                  ? 'bg-[#2a090e]/95 border border-white/60 text-white'
+                  : isMaintenance
+                  ? 'bg-[#2a1a10]/90 border border-amber-400/60 text-amber-100'
+                  : 'bg-black/15 text-white'
+              }`}
+            >
               <span
                 className={`w-2 h-2 rounded-full ${
                   isMaintenance
-                    ? 'bg-amber-300'
+                    ? 'bg-amber-400'
                     : isOutOfStockNet
-                    ? 'bg-rose-400'
+                    ? 'bg-red-500 ring-1 ring-white/80'
                     : 'bg-[#22c55e]'
                 }`}
                 aria-hidden="true"

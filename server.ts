@@ -157,6 +157,27 @@ const serviceAvailability: Record<ServiceNetworkKey, NetworkServiceStatus> = {
   ATigo: createInitialNetworkStatus('ATigo', 'AirtelTigo (AT)', 'AT_PREMIUM'),
 };
 
+const adminNetworkAvailability: Record<ServiceNetworkKey, boolean> = {
+  MTN: true,
+  Telecel: true,
+  ATigo: true,
+};
+
+function getEffectiveNetworkStatus(network: ServiceNetworkKey): NetworkServiceStatus {
+  const base = serviceAvailability[network];
+  if (adminNetworkAvailability[network] === false) {
+    return {
+      ...base,
+      status: 'out_of_stock',
+      purchasable: false,
+      message: `${base.label} is currently Out of Stock.`,
+      detail: 'Temporarily paused by GigaMart admin.',
+      inStockCount: 0,
+    };
+  }
+  return base;
+}
+
 let lastManualRefreshAt = 0;
 let activeRefreshPromise: Promise<void> | null = null;
 
@@ -712,7 +733,12 @@ async function checkAllNetworksAvailability(): Promise<void> {
 }
 
 function getServiceAvailabilitySnapshot() {
-  const list = Object.values(serviceAvailability);
+  const networks: Record<ServiceNetworkKey, NetworkServiceStatus> = {
+    MTN: getEffectiveNetworkStatus('MTN'),
+    Telecel: getEffectiveNetworkStatus('Telecel'),
+    ATigo: getEffectiveNetworkStatus('ATigo'),
+  };
+  const list = Object.values(networks);
   const maintenanceCount = list.filter((n) => n.status === 'maintenance').length;
   const unavailableCount = list.filter((n) => !n.purchasable).length;
   const degradedCount = list.filter((n) => n.status === 'degraded').length;
@@ -739,16 +765,12 @@ function getServiceAvailabilitySnapshot() {
     overall,
     apiConfigured: getApiKey() !== null,
     pollIntervalMs: SERVICE_POLL_INTERVAL_MS,
-    networks: {
-      MTN: serviceAvailability.MTN,
-      Telecel: serviceAvailability.Telecel,
-      ATigo: serviceAvailability.ATigo,
-    },
+    networks,
   };
 }
 
 function getNetworkMaintenanceBlockResponse(network: ServiceNetworkKey) {
-  const entry = serviceAvailability[network];
+  const entry = getEffectiveNetworkStatus(network);
   if (entry.status === 'maintenance') {
     return {
       status: 'error' as const,
@@ -3436,10 +3458,22 @@ interface AdminStoreData {
   adminSecurityQuestions: AdminSecurityQuestionHash[];
   retailPriceOverrides: Record<string, number>;
   checkerPriceOverrides: Record<string, number>;
+  networkAvailability: Record<ServiceNetworkKey, boolean>;
   accounts: Record<string, StoredAccountRecord>;
   messages: Record<string, StoredSupportMessage[]>;
   supportTickets: StoredSupportTicket[];
   emailSupportRequests: StoredEmailSupportRequest[];
+}
+
+function sanitizeNetworkAvailability(
+  raw: unknown
+): Record<ServiceNetworkKey, boolean> {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  return {
+    MTN: obj.MTN !== false,
+    ATigo: obj.ATigo !== false,
+    Telecel: obj.Telecel !== false,
+  };
 }
 
 function loadAdminStore(): AdminStoreData {
@@ -3463,6 +3497,7 @@ function loadAdminStore(): AdminStoreData {
           parsed.checkerPriceOverrides && typeof parsed.checkerPriceOverrides === 'object'
             ? parsed.checkerPriceOverrides
             : {},
+        networkAvailability: sanitizeNetworkAvailability(parsed.networkAvailability),
         accounts:
           parsed.accounts && typeof parsed.accounts === 'object' ? parsed.accounts : {},
         messages:
@@ -3481,6 +3516,7 @@ function loadAdminStore(): AdminStoreData {
     adminSecurityQuestions: [],
     retailPriceOverrides: {},
     checkerPriceOverrides: {},
+    networkAvailability: { MTN: true, ATigo: true, Telecel: true },
     accounts: {},
     messages: {},
     supportTickets: [],
@@ -3489,6 +3525,9 @@ function loadAdminStore(): AdminStoreData {
 }
 
 let adminStore: AdminStoreData = loadAdminStore();
+adminNetworkAvailability.MTN = adminStore.networkAvailability.MTN;
+adminNetworkAvailability.ATigo = adminStore.networkAvailability.ATigo;
+adminNetworkAvailability.Telecel = adminStore.networkAvailability.Telecel;
 
 function saveAdminStore() {
   try {
@@ -4689,6 +4728,44 @@ app.put('/api/admin/pricing/checker', requireAdmin, (req, res) => {
   adminStore.checkerPriceOverrides[name] = Number(price.toFixed(2));
   saveAdminStore();
   res.json({ status: 'success', data: { name, customOverride: adminStore.checkerPriceOverrides[name] } });
+});
+
+// Admin: network availability (In Stock / Out of Stock) overrides
+app.get('/api/admin/availability', requireAdmin, (_req, res) => {
+  res.json({
+    status: 'success',
+    data: {
+      MTN: adminNetworkAvailability.MTN,
+      ATigo: adminNetworkAvailability.ATigo,
+      Telecel: adminNetworkAvailability.Telecel,
+    },
+  });
+});
+
+app.put('/api/admin/availability/:network', requireAdmin, (req, res) => {
+  const rawNet = String(req.params.network ?? '').trim();
+  const network: ServiceNetworkKey | null =
+    rawNet === 'MTN' || rawNet === 'ATigo' || rawNet === 'Telecel' ? rawNet : null;
+  if (!network) {
+    res.status(400).json({ status: 'error', message: 'Invalid network.' });
+    return;
+  }
+  if (typeof req.body?.inStock !== 'boolean') {
+    res.status(400).json({ status: 'error', message: 'inStock must be true or false.' });
+    return;
+  }
+  const inStock = req.body.inStock;
+  adminNetworkAvailability[network] = inStock;
+  adminStore.networkAvailability[network] = inStock;
+  saveAdminStore();
+  res.json({
+    status: 'success',
+    data: {
+      MTN: adminNetworkAvailability.MTN,
+      ATigo: adminNetworkAvailability.ATigo,
+      Telecel: adminNetworkAvailability.Telecel,
+    },
+  });
 });
 
 // Admin: DataMart delivery tracker proxy

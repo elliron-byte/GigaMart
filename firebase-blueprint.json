@@ -89,6 +89,20 @@
       },
       "required": ["bundlePrices", "checkerPrices", "updatedBy", "updatedAt"]
     },
+    "GlobalNetworkAvailability": {
+      "title": "GlobalNetworkAvailability",
+      "description": "Admin-controlled In Stock / Out of Stock toggle for each mobile network synced live to the storefront",
+      "type": "object",
+      "properties": {
+        "MTN": { "type": "boolean" },
+        "ATigo": { "type": "boolean" },
+        "Telecel": { "type": "boolean" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAtIso": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["MTN", "ATigo", "Telecel", "updatedBy", "updatedAt"]
+    },
     "AdminAuthConfig": {
       "title": "AdminAuthConfig",
       "description": "Admin panel login credentials and security question hashes synced across devices (readable and writable only by admins)",
@@ -177,6 +191,10 @@
     "/appConfig/pricing": {
       "schema": { "$ref": "#/entities/GlobalPricingConfig" },
       "description": "Global admin-regulated bundle and result checker prices synced live to all visitors"
+    },
+    "/appConfig/availability": {
+      "schema": { "$ref": "#/entities/GlobalNetworkAvailability" },
+      "description": "Global admin-controlled network availability toggles (In Stock / Out of Stock) synced live to the storefront"
     },
     "/appConfig/adminAuth": {
       "schema": { "$ref": "#/entities/AdminAuthConfig" },

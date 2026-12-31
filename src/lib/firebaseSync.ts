@@ -656,6 +656,106 @@ export async function loadGlobalPricingFromFirebase(): Promise<FirebaseOpResult<
   }
 }
 
+export interface NetworkAvailabilitySnapshot {
+  MTN: boolean;
+  ATigo: boolean;
+  Telecel: boolean;
+  updatedBy?: string;
+  updatedAtIso?: string;
+}
+
+export const DEFAULT_NETWORK_AVAILABILITY: NetworkAvailabilitySnapshot = {
+  MTN: true,
+  ATigo: true,
+  Telecel: true,
+};
+
+function parseNetworkAvailabilityDoc(
+  data: Record<string, unknown> | undefined
+): NetworkAvailabilitySnapshot {
+  if (!data) return { ...DEFAULT_NETWORK_AVAILABILITY };
+  return {
+    MTN: data.MTN !== false,
+    ATigo: data.ATigo !== false,
+    Telecel: data.Telecel !== false,
+    updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : undefined,
+    updatedAtIso: typeof data.updatedAtIso === 'string' ? data.updatedAtIso : undefined,
+  };
+}
+
+export function subscribeNetworkAvailability(
+  onUpdate: (availability: NetworkAvailabilitySnapshot) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const docRef = doc(db, 'appConfig', 'availability');
+  return onSnapshot(
+    docRef,
+    (snap) => {
+      if (!snap.exists()) {
+        onUpdate({ ...DEFAULT_NETWORK_AVAILABILITY });
+        return;
+      }
+      onUpdate(parseNetworkAvailabilityDoc(snap.data() as Record<string, unknown>));
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export async function loadNetworkAvailabilityFromFirebase(): Promise<
+  FirebaseOpResult<NetworkAvailabilitySnapshot>
+> {
+  try {
+    const snap = await getDoc(doc(db, 'appConfig', 'availability'));
+    if (!snap.exists()) {
+      return { ok: true, data: { ...DEFAULT_NETWORK_AVAILABILITY } };
+    }
+    return {
+      ok: true,
+      data: parseNetworkAvailabilityDoc(snap.data() as Record<string, unknown>),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      permissionDenied: isPermissionDeniedError(err),
+      error: formatFsError(err, 'Could not read network availability from Firebase.'),
+    };
+  }
+}
+
+export async function saveNetworkAvailabilityToFirebase(params: {
+  MTN: boolean;
+  ATigo: boolean;
+  Telecel: boolean;
+}): Promise<FirebaseOpResult<NetworkAvailabilitySnapshot>> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) {
+    return { ok: false, error: 'Sign in with your Firebase admin account first.' };
+  }
+  const updatedAtIso = new Date().toISOString();
+  const payload = {
+    MTN: Boolean(params.MTN),
+    ATigo: Boolean(params.ATigo),
+    Telecel: Boolean(params.Telecel),
+    updatedBy: uid,
+    updatedAtIso,
+  };
+  try {
+    await setDoc(doc(db, 'appConfig', 'availability'), {
+      ...payload,
+      updatedAt: serverTimestamp(),
+    });
+    return { ok: true, data: payload };
+  } catch (err) {
+    return {
+      ok: false,
+      permissionDenied: isPermissionDeniedError(err),
+      error: formatFsError(err, 'Could not save network availability to Firebase.'),
+    };
+  }
+}
+
 export function subscribeOwnOrders(
   uid: string,
   onUpdate: (orders: OrderRecord[]) => void

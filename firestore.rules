@@ -95,6 +95,17 @@ service cloud.firestore {
         && data.updatedAt == request.time;
     }
 
+    function isValidAvailabilityConfig(data) {
+      return data.keys().hasAll(['MTN', 'ATigo', 'Telecel', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['MTN', 'ATigo', 'Telecel', 'updatedBy', 'updatedAtIso', 'updatedAt'])
+        && data.MTN is bool
+        && data.ATigo is bool
+        && data.Telecel is bool
+        && (!('updatedAtIso' in data) || (data.updatedAtIso is string && data.updatedAtIso.size() <= 40))
+        && data.updatedBy == request.auth.uid
+        && data.updatedAt == request.time;
+    }
+
     function isValidAdminAuthConfig(data) {
       return data.keys().hasAll(['username', 'salt', 'passwordHash', 'hashAlgo', 'securityQuestions', 'updatedBy', 'updatedAtIso', 'updatedAt'])
         && data.keys().hasOnly(['username', 'salt', 'passwordHash', 'hashAlgo', 'securityQuestions', 'updatedBy', 'updatedAtIso', 'updatedAt'])
@@ -178,11 +189,12 @@ service cloud.firestore {
       allow list, create, update, delete: if false;
     }
 
-    // Global regulated pricing (public read) & admin auth config (admin-only read/write)
+    // Global regulated pricing & network availability (public read) and admin auth config (admin-only read/write)
     match /appConfig/{docId} {
-      allow get: if docId == 'pricing' || (docId == 'adminAuth' && isAdmin());
+      allow get: if docId == 'pricing' || docId == 'availability' || (docId == 'adminAuth' && isAdmin());
       allow create, update: if isAdmin() && (
         (docId == 'pricing' && isValidPricingConfig(incoming()))
+        || (docId == 'availability' && isValidAvailabilityConfig(incoming()))
         || (docId == 'adminAuth' && isValidAdminAuthConfig(incoming()))
       );
     }
