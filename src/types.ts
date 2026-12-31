@@ -27,6 +27,7 @@ export type ActiveView =
   | 'deposit'
   | 'status'
   | 'notifications'
+  | 'profile'
   | 'chat'
   | 'about'
   | 'faqs'

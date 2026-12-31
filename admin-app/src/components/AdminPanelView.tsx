@@ -305,6 +305,24 @@ export function AdminPanelView({
   const serverThreadsRef = useRef<AdminMessageThread[]>([]);
   const fbThreadsRef = useRef<AdminMessageThread[]>([]);
   const [fbThreadsList, setFbThreadsList] = useState<AdminMessageThread[]>([]);
+  const detailChatScrollRef = useRef<HTMLDivElement>(null);
+  const threadChatScrollRef = useRef<HTMLDivElement>(null);
+  const detailTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const replyTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const lastDetailScrollStateRef = useRef<{ accountId: string | null; lastMsgId: string | null }>({
+    accountId: null,
+    lastMsgId: null,
+  });
+  const lastThreadScrollStateRef = useRef<{ threadId: string | null; lastMsgId: string | null }>({
+    threadId: null,
+    lastMsgId: null,
+  });
+
+  const resizeAdminTextarea = (el?: HTMLTextAreaElement | null) => {
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
+  };
 
   // Broadcast notifications state
   const [broadcastNotifications, setBroadcastNotifications] = useState<BroadcastNotification[]>([]);
@@ -585,9 +603,9 @@ export function AdminPanelView({
     );
   };
 
-  const loadAccountDetail = async (id: string) => {
+  const loadAccountDetail = async (id: string, silent = false) => {
     if (!tokenRef.current || !id) return;
-    setDetailLoading(true);
+    if (!silent) setDetailLoading(true);
     try {
       const [serverRes, fbRes] = await Promise.all([
         isServerSessionActive()
@@ -686,7 +704,7 @@ export function AdminPanelView({
         setAccountDetail(serverData);
       }
     } finally {
-      setDetailLoading(false);
+      if (!silent) setDetailLoading(false);
     }
   };
 
@@ -911,7 +929,7 @@ export function AdminPanelView({
         loadPricing(),
         loadTracker(),
         loadVerifiedNumbers(),
-        selectedAccountId ? loadAccountDetail(selectedAccountId) : Promise.resolve(),
+        selectedAccountId ? loadAccountDetail(selectedAccountId, true) : Promise.resolve(),
       ]);
     } finally {
       setRefreshing(false);
@@ -1326,7 +1344,7 @@ export function AdminPanelView({
             : `Order status updated to ${nextStatus}.`
         );
         await Promise.all([
-          loadAccountDetail(accountId),
+          loadAccountDetail(accountId, true),
           loadAccounts(),
           loadVerifiedNumbers(),
         ]);
@@ -1374,8 +1392,13 @@ export function AdminPanelView({
       }
 
       if ((res && res.ok) || fbRes.ok) {
-        if (fromDetail) setDetailReplyText('');
-        else setReplyText('');
+        if (fromDetail) {
+          setDetailReplyText('');
+          if (detailTextareaRef.current) detailTextareaRef.current.style.height = 'auto';
+        } else {
+          setReplyText('');
+          if (replyTextareaRef.current) replyTextareaRef.current.style.height = 'auto';
+        }
         flashNotice(
           'ok',
           fbRes.ok
@@ -1385,7 +1408,9 @@ export function AdminPanelView({
         await Promise.all([
           loadMessages(),
           loadAccounts(),
-          selectedAccountId === accountId ? loadAccountDetail(accountId) : Promise.resolve(),
+          selectedAccountId === accountId
+            ? loadAccountDetail(accountId, true)
+            : Promise.resolve(),
         ]);
       } else {
         flashNotice('err', 'Could not send reply.');
@@ -1589,6 +1614,52 @@ export function AdminPanelView({
     () => threads.find((t) => t.accountId === selectedThreadId) ?? null,
     [threads, selectedThreadId]
   );
+
+  useEffect(() => {
+    resizeAdminTextarea(detailTextareaRef.current);
+  }, [detailReplyText]);
+
+  useEffect(() => {
+    resizeAdminTextarea(replyTextareaRef.current);
+  }, [replyText]);
+
+  useEffect(() => {
+    const container = detailChatScrollRef.current;
+    if (!container || !accountDetail) return;
+    const msgs = accountDetail.messages;
+    const lastMsgId = msgs.length > 0 ? msgs[msgs.length - 1].id : null;
+    const prev = lastDetailScrollStateRef.current;
+    const switchedAccount = prev.accountId !== accountDetail.accountId;
+    const newLatestMsg = Boolean(lastMsgId && lastMsgId !== prev.lastMsgId);
+    lastDetailScrollStateRef.current = {
+      accountId: accountDetail.accountId,
+      lastMsgId,
+    };
+    if (switchedAccount) {
+      container.scrollTop = container.scrollHeight;
+    } else if (newLatestMsg) {
+      container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
+    }
+  }, [accountDetail]);
+
+  useEffect(() => {
+    const container = threadChatScrollRef.current;
+    if (!container || !activeThread) return;
+    const msgs = activeThread.messages;
+    const lastMsgId = msgs.length > 0 ? msgs[msgs.length - 1].id : null;
+    const prev = lastThreadScrollStateRef.current;
+    const switchedThread = prev.threadId !== activeThread.accountId;
+    const newLatestMsg = Boolean(lastMsgId && lastMsgId !== prev.lastMsgId);
+    lastThreadScrollStateRef.current = {
+      threadId: activeThread.accountId,
+      lastMsgId,
+    };
+    if (switchedThread) {
+      container.scrollTop = container.scrollHeight;
+    } else if (newLatestMsg) {
+      container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
+    }
+  }, [activeThread]);
 
   const verifiedPhoneSet = useMemo(() => {
     const set = new Set<string>();
@@ -2545,7 +2616,10 @@ export function AdminPanelView({
                     ))}
                 </div>
 
-                <div className="p-4 space-y-2.5 max-h-[320px] overflow-y-auto">
+                <div
+                  ref={detailChatScrollRef}
+                  className="p-4 space-y-2.5 max-h-[320px] overflow-y-auto overscroll-contain"
+                >
                   {accountDetail.messages.length === 0 ? (
                     <p className="text-xs text-slate-400 text-center py-6">
                       This user has not sent any messages yet.
@@ -2559,7 +2633,7 @@ export function AdminPanelView({
                         }`}
                       >
                         <div
-                          className={`max-w-[85%] px-3.5 py-2.5 rounded-2xl text-xs leading-relaxed ${
+                          className={`max-w-[85%] px-3.5 py-2.5 rounded-2xl text-xs leading-relaxed whitespace-pre-wrap break-words ${
                             m.from === 'admin'
                               ? 'bg-[#4f1bd8] text-white font-medium'
                               : 'bg-[#0c1526] text-slate-200 border border-white/[0.08]'
@@ -2581,19 +2655,33 @@ export function AdminPanelView({
                     e.preventDefault();
                     void handleSendReply(accountDetail.accountId, detailReplyText, true);
                   }}
-                  className="p-3 border-t border-white/[0.08] bg-[#0e1729] flex items-center gap-2"
+                  className="p-3 border-t border-white/[0.08] bg-[#0e1729] flex items-end gap-2"
                 >
-                  <input
-                    type="text"
+                  <textarea
+                    ref={detailTextareaRef}
+                    rows={1}
                     value={detailReplyText}
-                    onChange={(e) => setDetailReplyText(e.target.value)}
+                    onChange={(e) => {
+                      setDetailReplyText(e.target.value);
+                      resizeAdminTextarea(e.target);
+                    }}
+                    onKeyDown={(e) => {
+                      const isTouchDevice =
+                        typeof window !== 'undefined' &&
+                        typeof window.matchMedia === 'function' &&
+                        window.matchMedia('(pointer: coarse)').matches;
+                      if (e.key === 'Enter' && !e.shiftKey && !isTouchDevice) {
+                        e.preventDefault();
+                        void handleSendReply(accountDetail.accountId, detailReplyText, true);
+                      }
+                    }}
                     placeholder={`Reply to ${accountDetail.name}...`}
-                    className="flex-1 px-3.5 py-2 rounded-xl bg-[#09111f] border border-white/10 text-xs text-white focus:border-[#ffc107] focus:outline-none"
+                    className="flex-1 min-h-[38px] max-h-[140px] px-3.5 py-2 rounded-xl bg-[#09111f] border border-white/10 text-xs leading-snug text-white focus:border-[#ffc107] focus:outline-none resize-none overflow-y-auto break-words"
                   />
                   <button
                     type="submit"
                     disabled={detailReplySending}
-                    className="px-4 py-2 rounded-xl bg-[#4f1bd8] hover:bg-[#4314be] text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+                    className="px-4 py-2 rounded-xl bg-[#4f1bd8] hover:bg-[#4314be] text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60 cursor-pointer shrink-0 h-[38px]"
                   >
                     {detailReplySending ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -2720,7 +2808,10 @@ export function AdminPanelView({
                   </div>
                 </div>
 
-                <div className="flex-1 overflow-y-auto p-4 space-y-2.5 max-h-[380px]">
+                <div
+                  ref={threadChatScrollRef}
+                  className="flex-1 overflow-y-auto overscroll-contain p-4 space-y-2.5 max-h-[380px]"
+                >
                   {activeThread.messages.map((m) => (
                     <div
                       key={m.id}
@@ -2729,7 +2820,7 @@ export function AdminPanelView({
                       }`}
                     >
                       <div
-                        className={`max-w-[85%] px-4 py-2.5 rounded-2xl text-xs sm:text-sm leading-relaxed ${
+                        className={`max-w-[85%] px-4 py-2.5 rounded-2xl text-xs sm:text-sm leading-relaxed whitespace-pre-wrap break-words ${
                           m.from === 'admin'
                             ? 'bg-[#4f1bd8] text-white'
                             : 'bg-[#0c1526] text-slate-200 border border-white/[0.08]'
@@ -2750,19 +2841,33 @@ export function AdminPanelView({
                     e.preventDefault();
                     void handleSendReply(activeThread.accountId, replyText, false);
                   }}
-                  className="p-3 border-t border-white/[0.08] bg-[#0e1729] flex items-center gap-2"
+                  className="p-3 border-t border-white/[0.08] bg-[#0e1729] flex items-end gap-2"
                 >
-                  <input
-                    type="text"
+                  <textarea
+                    ref={replyTextareaRef}
+                    rows={1}
                     value={replyText}
-                    onChange={(e) => setReplyText(e.target.value)}
+                    onChange={(e) => {
+                      setReplyText(e.target.value);
+                      resizeAdminTextarea(e.target);
+                    }}
+                    onKeyDown={(e) => {
+                      const isTouchDevice =
+                        typeof window !== 'undefined' &&
+                        typeof window.matchMedia === 'function' &&
+                        window.matchMedia('(pointer: coarse)').matches;
+                      if (e.key === 'Enter' && !e.shiftKey && !isTouchDevice) {
+                        e.preventDefault();
+                        void handleSendReply(activeThread.accountId, replyText, false);
+                      }
+                    }}
                     placeholder="Type your reply to the customer..."
-                    className="flex-1 px-4 py-2.5 rounded-xl bg-[#09111f] border border-white/10 text-sm text-white focus:border-[#4f1bd8] focus:outline-none"
+                    className="flex-1 min-h-[42px] max-h-[140px] px-4 py-2.5 rounded-xl bg-[#09111f] border border-white/10 text-sm leading-snug text-white focus:border-[#4f1bd8] focus:outline-none resize-none overflow-y-auto break-words"
                   />
                   <button
                     type="submit"
                     disabled={replySending}
-                    className="px-4 py-2.5 rounded-xl bg-[#4f1bd8] hover:bg-[#4314be] text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+                    className="px-4 py-2.5 rounded-xl bg-[#4f1bd8] hover:bg-[#4314be] text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60 cursor-pointer shrink-0 h-[42px]"
                   >
                     {replySending ? (
                       <Loader2 className="w-4 h-4 animate-spin" />

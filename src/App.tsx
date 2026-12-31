@@ -82,8 +82,8 @@ import { PurchaseHistoryView } from './components/PurchaseHistoryView';
 import { InfoPagesView, InfoPageId } from './components/InfoPagesView';
 import { NotificationsView } from './components/NotificationsView';
 import { LiveChatView } from './components/LiveChatView';
+import { ProfileSettingsView } from './components/ProfileSettingsView';
 import {
-  ProfileModal,
   HelpModal,
   WhatsAppPopover,
 } from './components/SupportModals';
@@ -261,7 +261,7 @@ export default function App() {
   const [state, setState] = useState<AppState>(loadInitialState);
   const [colorMode, setColorMode] = useState<ColorMode>(loadInitialColorMode);
   const INFO_PAGES: InfoPageId[] = ['about', 'faqs', 'terms', 'privacy', 'refund-policy'];
-  const HASH_PAGES: ActiveView[] = [...INFO_PAGES, 'notifications', 'chat'];
+  const HASH_PAGES: ActiveView[] = [...INFO_PAGES, 'notifications', 'profile', 'chat'];
   const readPageFromHash = (): ActiveView | null => {
     const raw = window.location.hash.replace(/^#\/?/, '').trim().toLowerCase();
     return HASH_PAGES.includes(raw as ActiveView) ? (raw as ActiveView) : null;
@@ -317,7 +317,12 @@ export default function App() {
       setPaystackMode(status.paystackMode);
     });
   };
-  const [profileOpen, setProfileOpen] = useState(false);
+  const openProfilePage = () => {
+    setWhatsAppOpen(false);
+    setSelectedNetwork(null);
+    navigateToView('profile');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
   const [verifyNumberOpen, setVerifyNumberOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [whatsAppOpen, setWhatsAppOpen] = useState(false);
@@ -498,8 +503,7 @@ export default function App() {
     setFirebaseSyncError(null);
     try {
       await signOutFirebaseAccount();
-      setProfileOpen(false);
-      setActiveView('dashboard');
+      navigateToView('dashboard');
       localStorage.removeItem(STORAGE_KEY);
       setState((prev) => ({
         ...DEFAULT_STATE,
@@ -1946,8 +1950,7 @@ export default function App() {
   const handleResetDemoData = () => {
     setState(DEFAULT_STATE);
     localStorage.removeItem(STORAGE_KEY);
-    setProfileOpen(false);
-    setActiveView('dashboard');
+    navigateToView('dashboard');
   };
 
   if (!authReady) {
@@ -1987,7 +1990,7 @@ export default function App() {
           navigateToView(view);
         }}
         onOpenDeposit={() => openDepositPage()}
-        onOpenProfile={() => setProfileOpen(true)}
+        onOpenProfile={openProfilePage}
         onOpenVerifyNumber={() => setVerifyNumberOpen(true)}
         onOpenHelp={() => setHelpOpen(true)}
         onOpenWhatsApp={() => setWhatsAppOpen((prev) => !prev)}
@@ -2203,12 +2206,41 @@ export default function App() {
             onMarkOneRead={handleMarkOneRead}
           />
         )}
+        {activeView === 'profile' && (
+          <ProfileSettingsView
+            profile={state.profile}
+            colorMode={colorMode}
+            onChangeColorMode={setColorMode}
+            onBack={() => {
+              navigateToView('dashboard');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onSave={handleSaveProfile}
+            onResetDemoData={handleResetDemoData}
+            firebaseUser={
+              firebaseUser
+                ? {
+                    uid: firebaseUser.uid,
+                    email: firebaseUser.email,
+                    displayName: firebaseUser.displayName,
+                  }
+                : null
+            }
+            firebaseAuthBusy={firebaseAuthBusy}
+            firebaseSyncError={firebaseSyncError}
+            onFirebaseSignIn={handleFirebaseSignIn}
+            onFirebaseSignOut={handleFirebaseSignOut}
+          />
+        )}
         {activeView === 'chat' && (
           <LiveChatView
             accountId={supportAccountId}
             userName={state.profile.name}
             userEmail={state.profile.email}
             userPhone={state.profile.phone}
+            walletBalance={state.balance}
+            orders={state.orders}
+            transactions={state.transactions}
             onBack={() => {
               navigateToView('dashboard');
               window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -2246,7 +2278,7 @@ export default function App() {
       <Footer
         onNavigate={navigateToView}
         onSelectNetwork={handleSelectNetwork}
-        onOpenProfile={() => setProfileOpen(true)}
+        onOpenProfile={openProfilePage}
         onOpenWhatsApp={() => {
           setWhatsAppOpen(true);
         }}
@@ -2273,30 +2305,6 @@ export default function App() {
           onClose={() => setSelectedNetwork(null)}
           onOpenDeposit={() => openDepositPage()}
           onSubmitOrder={handleSubmitOrder}
-        />
-      )}
-
-      {profileOpen && (
-        <ProfileModal
-          profile={state.profile}
-          colorMode={colorMode}
-          onChangeColorMode={setColorMode}
-          onClose={() => setProfileOpen(false)}
-          onSave={handleSaveProfile}
-          onResetDemoData={handleResetDemoData}
-          firebaseUser={
-            firebaseUser
-              ? {
-                  uid: firebaseUser.uid,
-                  email: firebaseUser.email,
-                  displayName: firebaseUser.displayName,
-                }
-              : null
-          }
-          firebaseAuthBusy={firebaseAuthBusy}
-          firebaseSyncError={firebaseSyncError}
-          onFirebaseSignIn={handleFirebaseSignIn}
-          onFirebaseSignOut={handleFirebaseSignOut}
         />
       )}
 

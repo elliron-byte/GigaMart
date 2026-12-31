@@ -66,12 +66,15 @@ export function HeroBanner({
     return () => document.removeEventListener('mousedown', handleOutside);
   }, []);
 
-  const primaryGreeting = 'GigaMart Welcomes You';
+  const primaryGreeting =
+    profile.greetingStyle === 'english'
+      ? 'Gigamart Welcomes You'
+      : 'GigaMart Ma Wo Akwaaba';
 
   const secondaryGreeting =
-    profile.greetingStyle === 'twi'
-      ? 'Fast, reliable data bundles 24/7'
-      : 'Welcome back to GigaMart';
+    profile.greetingStyle === 'english'
+      ? 'Welcome back to GigaMart'
+      : 'Fast, reliable data bundles 24/7';
 
   return (
     <section className="dm-accent-banner dm-keep-dark rounded-[18px] px-4 py-4 sm:px-6 sm:py-5 shadow-xl shadow-black/25">

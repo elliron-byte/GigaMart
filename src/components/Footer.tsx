@@ -238,7 +238,7 @@ export function Footer({
                 </span>
                 <div>
                   <span className="block text-[11px] text-slate-400">Location</span>
-                  <span className="text-slate-200 font-medium">Accra, Ghana</span>
+                  <span className="text-slate-200 font-medium">Cape Coast, Ghana</span>
                 </div>
               </li>
               <li className="flex items-start gap-2.5">

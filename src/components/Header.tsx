@@ -430,7 +430,19 @@ export function Header({
                     setDrawerOpen(false);
                     onOpenProfile();
                   }}
-                  className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-slate-200 hover:bg-white/[0.06] cursor-pointer"
+                  className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold transition-colors cursor-pointer ${
+                    activeView === 'profile'
+                      ? ''
+                      : 'text-slate-200 hover:bg-white/[0.06]'
+                  }`}
+                  style={
+                    activeView === 'profile'
+                      ? {
+                          backgroundColor: 'var(--dm-accent-solid)',
+                          color: 'var(--dm-accent-ink)',
+                        }
+                      : undefined
+                  }
                 >
                   <User className="w-4 h-4 shrink-0" />
                   <span>Profile Settings</span>

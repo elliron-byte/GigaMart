@@ -686,7 +686,7 @@ export function InfoPagesView({
                   </a>
                   <span className="inline-flex items-center gap-1.5">
                     <MapPin className="w-3.5 h-3.5" style={{ color: 'var(--dm-accent-solid)' }} />
-                    Accra, Ghana
+                    Cape Coast, Ghana
                   </span>
                   <span className="inline-flex items-center gap-1.5">
                     <Clock className="w-3.5 h-3.5" style={{ color: 'var(--dm-accent-solid)' }} />

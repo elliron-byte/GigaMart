@@ -7,14 +7,24 @@ import {
   MessageSquare,
   Send,
   ShieldCheck,
+  Ticket,
 } from 'lucide-react';
+import type { OrderRecord, TransactionRecord } from '../types';
+import {
+  classifyCustomerMessage,
+  findRelevantOrderSummary,
+  getOrderStatusTroubleshootReply,
+  isWithinSupportHours,
+  LEVEL3_ESCALATION_TEXT,
+  SUPPORT_EMAIL,
+  WELCOME_MESSAGE_TEXT,
+  type OrderTroubleshootStatus,
+} from '../lib/supportKnowledgeBase';
 import { WhatsAppGlyph } from './BrandLogos';
 import {
   sendSupportMessageToFirebase,
   subscribeSupportMessages,
 } from '../lib/firebaseSync';
-
-const SUPPORT_EMAIL = 'ellironforson@icloud.com';
 
 interface LiveChatMessage {
   id: string;
@@ -25,8 +35,13 @@ interface LiveChatMessage {
   createdAtMs: number;
   isLocalOnly?: boolean;
   showSupportEmail?: boolean;
-  showEmailChoice?: boolean;
   showSolvedChoice?: boolean;
+  showOrderStatusChoice?: boolean;
+  showLevel2FollowupChoice?: boolean;
+  showEscalationChoice?: boolean;
+  showSkipRefChoice?: boolean;
+  showEmailForm?: boolean;
+  ticketNumber?: string;
 }
 
 interface StoredServerMsg {
@@ -41,18 +56,44 @@ interface LiveChatViewProps {
   userName: string;
   userEmail: string;
   userPhone: string;
+  walletBalance?: number;
+  orders?: OrderRecord[];
+  transactions?: TransactionRecord[];
   onBack: () => void;
   onOpenWhatsApp: () => void;
   onOpenInfoPages: () => void;
 }
 
-type RoutingStage = 'idle' | 'awaiting_issue' | 'ask_email' | 'routing' | 'connected';
+type RoutingStage =
+  | 'idle'
+  | 'awaiting_issue'
+  | 'level2_order_status'
+  | 'level2_followup'
+  | 'ask_escalation'
+  | 'collect_ticket_problem'
+  | 'collect_ticket_ref'
+  | 'collect_email_form'
+  | 'routing'
+  | 'connected';
 
 interface DailySessionState {
   date: string;
   stage: RoutingStage;
   pendingIssue?: string;
+  ticketNumber?: string;
 }
+
+const VALID_STAGES = new Set<RoutingStage>([
+  'idle',
+  'awaiting_issue',
+  'level2_order_status',
+  'level2_followup',
+  'ask_escalation',
+  'collect_ticket_problem',
+  'collect_ticket_ref',
+  'collect_email_form',
+  'connected',
+]);
 
 function getTodayKey(ms: number = Date.now()): string {
   const dt = new Date(ms);
@@ -154,19 +195,15 @@ function loadDailyState(accountId: string): DailySessionState {
     if (!raw) return { date: today, stage: 'idle' };
     const parsed = JSON.parse(raw) as Partial<DailySessionState>;
     if (parsed.date !== today) {
-      // New day: keep permanent message history intact, restart guided triage
       return { date: today, stage: 'idle' };
     }
     const validStage: RoutingStage =
-      parsed.stage === 'awaiting_issue' ||
-      parsed.stage === 'ask_email' ||
-      parsed.stage === 'connected'
-        ? parsed.stage
-        : 'idle';
+      parsed.stage && VALID_STAGES.has(parsed.stage) ? parsed.stage : 'idle';
     return {
       date: today,
       stage: validStage,
       pendingIssue: typeof parsed.pendingIssue === 'string' ? parsed.pendingIssue : undefined,
+      ticketNumber: typeof parsed.ticketNumber === 'string' ? parsed.ticketNumber : undefined,
     };
   } catch {
     return { date: today, stage: 'idle' };
@@ -188,7 +225,7 @@ function makeWelcomeMessage(): LiveChatMessage {
   return {
     id: 'welcome',
     from: 'agent',
-    text: 'Hello! Welcome to GigaMart Support. Send a message anytime and we will help you right away.',
+    text: WELCOME_MESSAGE_TEXT,
     time: formatIsoTime(iso),
     createdAtIso: iso,
     createdAtMs: nowMs,
@@ -200,7 +237,19 @@ function makeLocalMsg(
   prefix: string,
   from: 'agent' | 'user',
   text: string,
-  extras?: Partial<Pick<LiveChatMessage, 'showSupportEmail' | 'showEmailChoice' | 'showSolvedChoice'>>
+  extras?: Partial<
+    Pick<
+      LiveChatMessage,
+      | 'showSupportEmail'
+      | 'showSolvedChoice'
+      | 'showOrderStatusChoice'
+      | 'showLevel2FollowupChoice'
+      | 'showEscalationChoice'
+      | 'showSkipRefChoice'
+      | 'showEmailForm'
+      | 'ticketNumber'
+    >
+  >
 ): LiveChatMessage {
   const nowMs = Date.now();
   const iso = new Date(nowMs).toISOString();
@@ -216,147 +265,13 @@ function makeLocalMsg(
   };
 }
 
-type TriageResult =
-  | { kind: 'greeting'; reply: string }
-  | { kind: 'thanks'; reply: string }
-  | { kind: 'guide'; reply: string }
-  | { kind: 'complex'; reply: string };
-
-function classifyUserMessage(raw: string): TriageResult {
-  const text = raw.trim();
-  const lower = text.toLowerCase();
-
-  // 1. Check explicit complex issues / wrong delivery / payment issues / agent requests FIRST
-  const gbValues = Array.from(lower.matchAll(/(\d+(?:\.\d+)?)\s*gb\b/g)).map((m) => m[1]);
-  const hasGbMismatch = gbValues.length >= 2 && gbValues[0] !== gbValues[1];
-
-  const complexPatterns = [
-    /\b(not received|didn'?t receive|did not receive|haven'?t received|never received|no data|received less|less data|wrong gb|wrong bundle|wrong package|wrong amount|wrong number|incomplete|partial|short|missing|stuck|still pending|pending too long|delay|delayed|waiting too long|failed|error|crash|bug|glitch)\b/,
-    /\b(refund|reverse|reversal|deducted|debited|charged twice|double charge|double payment|not credited|not reflected|didn'?t reflect|did not reflect|payment issue|deposit failed|money gone|lost money|scam|dispute|complain|complaint|urgent)\b/,
-    /\b(agent|human|real person|representative|customer care|speak to|talk to|chat with|admin|manager|escalate|supervisor|call me)\b/,
-    /\bi\s+(bought|paid|sent|ordered|deposited|transferred)\b.*\b(but|however|yet|still|and didn'?t|and did not|wrong|less|nothing|never|not|didn'?t|no)\b/,
-  ];
-
-  if (hasGbMismatch || complexPatterns.some((re) => re.test(lower))) {
-    return {
-      kind: 'complex',
-      reply: `That sounds like an issue our team should review personally. Would you like to contact admin through email (${SUPPORT_EMAIL}) first, or should I route your chat to an agent here?`,
-    };
+function generateTicketNumber(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (let i = 0; i < 6; i += 1) {
+    code += chars[Math.floor(Math.random() * chars.length)];
   }
-
-  // 2. Simple greetings (start/restart daily guided flow)
-  const greetingOnly = /^(hi+|hello+|hey+|helo+|hullo+|hola|yo+|sup|good\s+(morning|afternoon|evening|day)|start|menu|help(\s+me)?|excuse\s+me|please|boss|sir|madam)[!.?\s]*$/i;
-  if (greetingOnly.test(lower)) {
-    return {
-      kind: 'greeting',
-      reply:
-        'Hello! How can we help you today? Tell us what you need (for example, how to deposit, how to buy data, prices, tracking an order, or an issue with a bundle).',
-    };
-  }
-
-  // 3. Thanks / solved
-  if (/^(thanks?|thank\s+you|thx|ok(ay)?|got\s+it|alright|cool|great|awesome|solved|sorted|all\s+good|bye|goodbye)[!.?\s]*$/i.test(lower)) {
-    return {
-      kind: 'thanks',
-      reply: "You're welcome! Let us know anytime if you need help with anything else.",
-    };
-  }
-
-  // 4. Simple self-service step-by-step guides
-  if (
-    lower.includes('deposit') ||
-    lower.includes('top up') ||
-    lower.includes('topup') ||
-    lower.includes('add money') ||
-    lower.includes('fund') ||
-    lower.includes('load wallet') ||
-    lower.includes('momo') ||
-    lower.includes('paystack') ||
-    lower.includes('wallet')
-  ) {
-    return {
-      kind: 'guide',
-      reply:
-        'Here is how to deposit money into your GigaMart wallet:\n1. Go to your Dashboard and tap the green Deposit Now button.\n2. Choose Mobile Money (MoMo) or Card via Paystack.\n3. Enter the amount in GHS plus your phone/email details.\n4. Confirm the payment prompt on your phone — your wallet balance updates right after.\n\nDid that solve it, or would you like to speak with an agent?',
-    };
-  }
-
-  if (
-    lower.includes('how to buy') ||
-    lower.includes('how do i buy') ||
-    lower.includes('buy data') ||
-    lower.includes('purchase') ||
-    lower.includes('order bundle') ||
-    lower.includes('how to order')
-  ) {
-    return {
-      kind: 'guide',
-      reply:
-        'Here is how to buy a data bundle:\n1. From your Dashboard (or the menu), tap MTN, ATigo, or Telecel.\n2. Pick the data bundle size you want.\n3. Enter the recipient phone number carefully.\n4. Pay using your Wallet Balance or Paystack, then check Orders to track delivery.\n\nDid that solve it, or would you like to speak with an agent?',
-    };
-  }
-
-  if (
-    lower.includes('price') ||
-    lower.includes('rate') ||
-    lower.includes('how much') ||
-    lower.includes('cost') ||
-    lower.includes('packages') ||
-    lower.includes('bundles')
-  ) {
-    return {
-      kind: 'guide',
-      reply:
-        'To check current live prices:\n1. Open your Dashboard or tap the top-right menu.\n2. Choose MTN, ATigo, or Telecel.\n3. Every available bundle and its latest price will be shown immediately.\n\nDid that solve it, or would you like to speak with an agent?',
-    };
-  }
-
-  if (
-    lower.includes('track') ||
-    lower.includes('status') ||
-    lower.includes('history') ||
-    lower.includes('where is my') ||
-    lower.includes('my order') ||
-    lower.includes('delivery time') ||
-    lower.includes('how long')
-  ) {
-    return {
-      kind: 'guide',
-      reply:
-        'To check the status of an order:\n1. Tap the top-right menu button and open Orders.\n2. Find your order to see its live status (Pending, Processing, Delivered, etc.).\n3. Normal delivery takes 2–15 minutes depending on network traffic.\n\nIf an order is taking longer or looks wrong, let us know and we can route you to an agent.',
-    };
-  }
-
-  if (lower.includes('bulk')) {
-    return {
-      kind: 'guide',
-      reply:
-        'Open the Bulk Orders tab from the menu or dashboard to view current bulk ordering availability.\n\nDid that solve it, or would you like to speak with an agent?',
-    };
-  }
-
-  if (
-    lower.includes('password') ||
-    lower.includes('sign in') ||
-    lower.includes('login') ||
-    lower.includes('profile') ||
-    lower.includes('theme') ||
-    lower.includes('dark mode') ||
-    lower.includes('light mode') ||
-    lower.includes('notification')
-  ) {
-    return {
-      kind: 'guide',
-      reply:
-        'Account & settings tips:\n• Profile / Sign Out: tap the top-right menu button.\n• Dark / Light Mode: tap the sun/moon icon in the top header.\n• Notifications: tap the bell icon in the top header.\n• Forgot Password: use "Forgot password?" on the sign-in screen.\n\nDid that solve it, or would you like to speak with an agent?',
-    };
-  }
-
-  // 5. Anything else complex or unclear → offer email or route to an agent
-  return {
-    kind: 'complex',
-    reply: `That sounds like something our support team should help you with directly. Would you like to contact admin through email (${SUPPORT_EMAIL}) first, or should I route your chat to an agent here?`,
-  };
+  return `GM-TKT-${code}`;
 }
 
 function mergeAndSortMessages(
@@ -380,11 +295,23 @@ function mergeAndSortMessages(
   return combined;
 }
 
+const PROBLEM_NATURES = [
+  'Deposit / Payment Issue',
+  'Data Bundle Delivery Issue',
+  'Phone Number Verification',
+  'Refund Review Request',
+  'Account & Login Help',
+  'Other Enquiry',
+] as const;
+
 export function LiveChatView({
   accountId,
   userName,
   userEmail,
   userPhone,
+  walletBalance,
+  orders = [],
+  transactions = [],
   onBack,
   onOpenWhatsApp,
   onOpenInfoPages,
@@ -398,19 +325,64 @@ export function LiveChatView({
   const [pendingIssue, setPendingIssue] = useState<string | null>(
     () => loadDailyState(accountId).pendingIssue ?? null
   );
+  const [activeTicketNumber, setActiveTicketNumber] = useState<string | null>(
+    () => loadDailyState(accountId).ticketNumber ?? null
+  );
   const [sending, setSending] = useState(false);
 
-  const endRef = useRef<HTMLDivElement>(null);
+  // Email support request form state (Level 3 Branch B)
+  const [emailFormAddress, setEmailFormAddress] = useState(userEmail || '');
+  const [emailFormNature, setEmailFormNature] = useState<string>(PROBLEM_NATURES[0]);
+  const [emailFormRef, setEmailFormRef] = useState('');
+  const [emailFormDescription, setEmailFormDescription] = useState('');
+  const [emailFormError, setEmailFormError] = useState('');
+  const [emailFormSubmitting, setEmailFormSubmitting] = useState(false);
+  const [emailFormSubmittedId, setEmailFormSubmittedId] = useState<string | null>(null);
+
+  const chatScrollRef = useRef<HTMLDivElement>(null);
+  const inputTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const userTriggeredScrollRef = useRef(false);
+  const hasInitialScrolledRef = useRef(false);
+  const lastMessageIdRef = useRef<string | null>(
+    messages.length > 0 ? messages[messages.length - 1].id : null
+  );
+  const lastSignatureRef = useRef('');
   const routingTimerRef = useRef<number | null>(null);
   const remoteMessagesRef = useRef<LiveChatMessage[]>([]);
   const localMessagesRef = useRef<LiveChatMessage[]>(loadLocalLog(accountId));
   const hadRemoteMessagesRef = useRef(false);
   const pendingIssueRef = useRef<string | null>(pendingIssue);
-  const pendingIssueLocalIdRef = useRef<string | null>(null);
+
+  const resizeInputTextarea = (el?: HTMLTextAreaElement | null) => {
+    const target = el ?? inputTextareaRef.current;
+    if (!target) return;
+    target.style.height = 'auto';
+    target.style.height = `${Math.min(target.scrollHeight, 140)}px`;
+  };
+
+  const applyMergedMessages = (nextList: LiveChatMessage[], autoScroll = false) => {
+    const signature = nextList.map((m) => `${m.id}:${m.createdAtMs}:${m.text}`).join('|');
+    if (signature === lastSignatureRef.current) return;
+    lastSignatureRef.current = signature;
+    if (autoScroll) {
+      userTriggeredScrollRef.current = true;
+    }
+    setMessages(nextList);
+  };
 
   useEffect(() => {
     pendingIssueRef.current = pendingIssue;
   }, [pendingIssue]);
+
+  useEffect(() => {
+    if (userEmail && !emailFormAddress) {
+      setEmailFormAddress(userEmail);
+    }
+  }, [userEmail, emailFormAddress]);
+
+  useEffect(() => {
+    resizeInputTextarea();
+  }, [input]);
 
   useEffect(() => {
     if (!accountId) return;
@@ -419,8 +391,9 @@ export function LiveChatView({
       date: getTodayKey(),
       stage,
       pendingIssue: pendingIssue ?? undefined,
+      ticketNumber: activeTicketNumber ?? undefined,
     });
-  }, [accountId, stage, pendingIssue]);
+  }, [accountId, stage, pendingIssue, activeTicketNumber]);
 
   // Reload state when accountId changes
   useEffect(() => {
@@ -428,14 +401,38 @@ export function LiveChatView({
     localMessagesRef.current = cached;
     remoteMessagesRef.current = [];
     hadRemoteMessagesRef.current = false;
-    setMessages(mergeAndSortMessages(cached, []));
+    hasInitialScrolledRef.current = false;
+    const initial = mergeAndSortMessages(cached, []);
+    lastMessageIdRef.current = initial.length > 0 ? initial[initial.length - 1].id : null;
+    lastSignatureRef.current = initial.map((m) => `${m.id}:${m.createdAtMs}:${m.text}`).join('|');
+    setMessages(initial);
     const day = loadDailyState(accountId);
     setStage(day.stage);
     setPendingIssue(day.pendingIssue ?? null);
+    setActiveTicketNumber(day.ticketNumber ?? null);
   }, [accountId]);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const container = chatScrollRef.current;
+    if (!container) return;
+
+    const latestId = messages.length > 0 ? messages[messages.length - 1].id : null;
+    const latestChanged = Boolean(latestId && latestId !== lastMessageIdRef.current);
+    const shouldScrollInitial = !hasInitialScrolledRef.current && messages.length > 0;
+    const shouldScrollNew = userTriggeredScrollRef.current || latestChanged || stage === 'routing';
+
+    lastMessageIdRef.current = latestId;
+    userTriggeredScrollRef.current = false;
+
+    if (shouldScrollInitial) {
+      hasInitialScrolledRef.current = true;
+      container.scrollTop = container.scrollHeight;
+      return;
+    }
+
+    if (shouldScrollNew) {
+      container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
+    }
   }, [messages, stage]);
 
   useEffect(() => {
@@ -449,7 +446,10 @@ export function LiveChatView({
   const commitLocalMessage = (msg: LiveChatMessage) => {
     localMessagesRef.current = [...localMessagesRef.current, msg];
     saveLocalLog(accountId, localMessagesRef.current);
-    setMessages(mergeAndSortMessages(localMessagesRef.current, remoteMessagesRef.current));
+    applyMergedMessages(
+      mergeAndSortMessages(localMessagesRef.current, remoteMessagesRef.current),
+      true
+    );
   };
 
   const replaceLocalMessageById = (oldId: string, replacement: LiveChatMessage) => {
@@ -459,7 +459,10 @@ export function LiveChatView({
     if (!alreadyRemote) {
       remoteMessagesRef.current = [...remoteMessagesRef.current, replacement];
     }
-    setMessages(mergeAndSortMessages(localMessagesRef.current, remoteMessagesRef.current));
+    applyMergedMessages(
+      mergeAndSortMessages(localMessagesRef.current, remoteMessagesRef.current),
+      false
+    );
   };
 
   const handleRemoteCleared = () => {
@@ -468,9 +471,9 @@ export function LiveChatView({
     remoteMessagesRef.current = [];
     hadRemoteMessagesRef.current = false;
     setPendingIssue(null);
-    pendingIssueLocalIdRef.current = null;
+    setActiveTicketNumber(null);
     setStage('idle');
-    setMessages([makeWelcomeMessage()]);
+    applyMergedMessages([makeWelcomeMessage()], false);
   };
 
   const loadServerThread = async () => {
@@ -517,9 +520,12 @@ export function LiveChatView({
         (m) => m.from === 'admin' && getTodayKey(m.createdAtMs) === getTodayKey()
       );
       if (lastAdminToday) {
-        setStage((prev) => (prev === 'routing' ? prev : 'connected'));
+        setStage((prev) => (prev === 'idle' ? 'connected' : prev));
       }
-      setMessages(mergeAndSortMessages(localMessagesRef.current, remoteMessagesRef.current));
+      applyMergedMessages(
+        mergeAndSortMessages(localMessagesRef.current, remoteMessagesRef.current),
+        false
+      );
     } catch {
       // Keep current chat state on transient network failure
     }
@@ -531,7 +537,6 @@ export function LiveChatView({
       accountId,
       (fbMsgs) => {
         if (fbMsgs.length === 0) {
-          // Only treat as admin-cleared if this thread previously had remote messages
           if (hadRemoteMessagesRef.current) {
             handleRemoteCleared();
           }
@@ -548,7 +553,6 @@ export function LiveChatView({
           isLocalOnly: false,
         }));
         remoteMessagesRef.current = mapped;
-        // Remove any local temp copy whose ID was promoted to Firestore
         const remoteIds = new Set(mapped.map((m) => m.id));
         const filteredLocal = localMessagesRef.current.filter((m) => !remoteIds.has(m.id));
         if (filteredLocal.length !== localMessagesRef.current.length) {
@@ -559,12 +563,14 @@ export function LiveChatView({
           (m) => m.from === 'admin' && getTodayKey(m.createdAtMs) === getTodayKey()
         );
         if (lastAdminToday) {
-          setStage((prev) => (prev === 'routing' ? prev : 'connected'));
+          setStage((prev) => (prev === 'idle' ? 'connected' : prev));
         }
-        setMessages(mergeAndSortMessages(localMessagesRef.current, remoteMessagesRef.current));
+        applyMergedMessages(
+          mergeAndSortMessages(localMessagesRef.current, remoteMessagesRef.current),
+          false
+        );
       },
       () => {
-        // Fallback to server polling if Firestore rules aren't published yet
         void loadServerThread();
       }
     );
@@ -633,7 +639,10 @@ export function LiveChatView({
           if (!remoteMessagesRef.current.some((m) => m.id === savedMsg.id)) {
             remoteMessagesRef.current = [...remoteMessagesRef.current, savedMsg];
           }
-          setMessages(mergeAndSortMessages(localMessagesRef.current, remoteMessagesRef.current));
+          applyMergedMessages(
+            mergeAndSortMessages(localMessagesRef.current, remoteMessagesRef.current),
+            true
+          );
         }
         return true;
       }
@@ -662,7 +671,10 @@ export function LiveChatView({
             if (!remoteMessagesRef.current.some((m) => m.id === savedMsg.id)) {
               remoteMessagesRef.current = [...remoteMessagesRef.current, savedMsg];
             }
-            setMessages(mergeAndSortMessages(localMessagesRef.current, remoteMessagesRef.current));
+            applyMergedMessages(
+              mergeAndSortMessages(localMessagesRef.current, remoteMessagesRef.current),
+              true
+            );
           }
           return true;
         }
@@ -673,7 +685,7 @@ export function LiveChatView({
           makeLocalMsg(
             'local-sys-err',
             'agent',
-            `We couldn't send that message right now. Please try again or email ${SUPPORT_EMAIL}.`,
+            `We couldn't send that message right now. Please try again or reach our support email (${SUPPORT_EMAIL}).`,
             { showSupportEmail: true }
           )
         );
@@ -685,7 +697,7 @@ export function LiveChatView({
           makeLocalMsg(
             'local-sys-err',
             'agent',
-            `Connection issue while sending your message. Please retry or email ${SUPPORT_EMAIL}.`,
+            `Connection issue while sending your message. Please retry or reach our support email (${SUPPORT_EMAIL}).`,
             { showSupportEmail: true }
           )
         );
@@ -698,80 +710,314 @@ export function LiveChatView({
     }
   };
 
-  const startAgentRouting = () => {
-    if (stage === 'routing' || stage === 'connected') return;
+  /**
+   * Creates support ticket, retrieves relevant real order info when available,
+   * notifies administrator via Firebase & server, and displays ticket number.
+   */
+  const createTicketAndRouteToAgent = async (
+    problemDescription: string,
+    transactionRef?: string
+  ) => {
+    if (stage === 'routing') return;
+    if (routingTimerRef.current !== null) {
+      window.clearTimeout(routingTimerRef.current);
+      routingTimerRef.current = null;
+    }
+
+    const ticketNo = activeTicketNumber || generateTicketNumber();
+    const cleanRef = (transactionRef || '').trim();
+    const orderSummary = findRelevantOrderSummary(orders, transactions, cleanRef);
+    const supportOnlineNow = isWithinSupportHours();
+
     setStage('routing');
+    setActiveTicketNumber(ticketNo);
     commitLocalMessage(
       makeLocalMsg(
         'local-sys-routing',
         'agent',
-        'No problem! I am routing your chat to a GigaMart agent right now...'
+        'Your chat is being routed to a support agent right now...'
       )
     );
 
-    routingTimerRef.current = window.setTimeout(() => {
-      const hadPendingIssue = Boolean(pendingIssueRef.current);
-      setPendingIssue(null);
-      pendingIssueLocalIdRef.current = null;
+    const ticketPayloadLines = [
+      `[SUPPORT TICKET ${ticketNo}]${supportOnlineNow ? '' : ' (Queued)'}`,
+      `Issue: ${problemDescription}`,
+      cleanRef && cleanRef.toLowerCase() !== 'none' ? `Transaction Ref: ${cleanRef}` : null,
+      orderSummary ? orderSummary : null,
+    ].filter(Boolean);
 
+    // Notify admin in Firebase & server (creates persistent ticket & inbox alert)
+    const notifyAdminPromise = Promise.all([
+      sendSupportMessageToFirebase({
+        accountId,
+        sender: 'user',
+        text: ticketPayloadLines.join('\n'),
+        name: userName,
+        email: userEmail,
+        phone: userPhone,
+      }).catch(() => null),
+      fetch('/api/support/tickets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ticketNumber: ticketNo,
+          accountId,
+          name: userName,
+          email: userEmail,
+          phone: userPhone,
+          problemSummary: problemDescription,
+          transactionReference: cleanRef,
+          orderSummary: orderSummary || '',
+          queued: !supportOnlineNow,
+        }),
+      }).catch(() => null),
+    ]);
+
+    routingTimerRef.current = window.setTimeout(async () => {
+      routingTimerRef.current = null;
+      await notifyAdminPromise;
+      setPendingIssue(null);
       setStage('connected');
+
+      const orderLine = orderSummary ? `\n\n${orderSummary}` : '';
+      const statusText = supportOnlineNow
+        ? `Your chat has been routed to an agent (Ticket #${ticketNo}). Our administrator has been notified.${orderLine}\n\nYou can send additional messages below and an agent will respond right here as soon as possible.`
+        : `Your support ticket #${ticketNo} has been created and our administrator has been notified. Because no agent is currently available outside support hours (Mon - Sun: 8AM - 9PM GMT), your request has been queued.${orderLine}\n\nYou can still send extra messages below and an agent will reply here as soon as available.`;
+
+      commitLocalMessage(
+        makeLocalMsg('local-sys-connected', 'agent', statusText, {
+          ticketNumber: ticketNo,
+        })
+      );
+    }, 1100);
+  };
+
+  /**
+   * Direct "Speak with an agent" trigger (chip, sidebar button, or post-guide button).
+   * Immediately shows routing status and then confirms it has been routed + ticket created
+   * so they can chat and an agent will get back to them.
+   */
+  const requestLiveAgent = (userPromptText = 'Speak with an agent') => {
+    if (stage === 'routing') return;
+    if (stage === 'connected') {
       commitLocalMessage(
         makeLocalMsg(
-          'local-sys-connected',
+          'local-sys-already-routed',
           'agent',
-          hadPendingIssue
-            ? "Your chat has been routed to an agent and your message above is already in their inbox. Send any extra details (like your phone number or order reference) below and I'll get back to you as soon as I can."
+          activeTicketNumber
+            ? `Your chat has already been routed to an agent (Ticket #${activeTicketNumber}). Please send your message below and I'll get back to you as soon as I can.`
             : "Your chat has been routed to an agent. Please send your message below and I'll get back to you as soon as I can."
         )
       );
-    }, 1200);
+      return;
+    }
+
+    const userMsg = makeLocalMsg('local-sys-agentreq', 'user', userPromptText);
+    commitLocalMessage(userMsg);
+    void postToAgent(userPromptText, userMsg.id, true);
+
+    const summary =
+      pendingIssueRef.current ||
+      'Customer requested to speak directly with a support agent.';
+    void createTicketAndRouteToAgent(summary);
   };
 
-  const handleEmailChoice = (useEmail: boolean) => {
-    if (stage !== 'ask_email') return;
-    if (useEmail) {
-      setStage('awaiting_issue');
-      setPendingIssue(null);
-      pendingIssueLocalIdRef.current = null;
-      commitLocalMessage(makeLocalMsg('local-sys-yes', 'user', 'Yes, email admin'));
+  const triggerLevel3Escalation = (issueText?: string) => {
+    if (issueText) {
+      setPendingIssue(issueText);
+    }
+    setStage('ask_escalation');
+    commitLocalMessage(
+      makeLocalMsg('local-sys-l3', 'agent', LEVEL3_ESCALATION_TEXT, {
+        showEscalationChoice: true,
+      })
+    );
+  };
+
+  const handleEscalationChoice = (choice: 'agent' | 'email') => {
+    if (stage === 'routing') return;
+    if (choice === 'agent') {
+      commitLocalMessage(
+        makeLocalMsg('local-sys-pick-agent', 'user', 'Connect to a support agent')
+      );
+      setStage('collect_ticket_problem');
       commitLocalMessage(
         makeLocalMsg(
-          'local-sys-email',
+          'local-sys-ask-problem',
           'agent',
-          'You can reach our admin directly by email below. Include your name, phone number, and order or payment details so we can help quickly:',
-          { showSupportEmail: true }
+          'Sure! Please briefly describe the problem you are experiencing so I can open a support ticket for you.'
         )
       );
-    } else {
-      commitLocalMessage(
-        makeLocalMsg('local-sys-no', 'user', 'No, chat with an agent here')
-      );
-      startAgentRouting();
+      return;
     }
+
+    commitLocalMessage(
+      makeLocalMsg('local-sys-pick-email', 'user', 'Send an email to support')
+    );
+    setEmailFormAddress(userEmail || '');
+    setEmailFormDescription(pendingIssueRef.current || '');
+    setEmailFormError('');
+    setEmailFormSubmittedId(null);
+    setStage('collect_email_form');
+    commitLocalMessage(
+      makeLocalMsg(
+        'local-sys-email-form',
+        'agent',
+        'Please fill in the email support details below and tap Submit Email Request:',
+        { showEmailForm: true }
+      )
+    );
+  };
+
+  const handleOrderStatusChoice = (statusChoice: OrderTroubleshootStatus) => {
+    if (stage === 'routing') return;
+    const userMsg = makeLocalMsg('local-sys-ostatus', 'user', statusChoice);
+    commitLocalMessage(userMsg);
+    void postToAgent(`Order status reported: ${statusChoice}`, userMsg.id, true);
+
+    const { reply } = getOrderStatusTroubleshootReply(statusChoice);
+    setStage('level2_followup');
+    commitLocalMessage(
+      makeLocalMsg('local-sys-l2-res', 'agent', reply, {
+        showLevel2FollowupChoice: true,
+      })
+    );
   };
 
   const handleSolvedChoice = (solved: boolean) => {
+    if (stage === 'routing') return;
     if (solved) {
       setStage('awaiting_issue');
+      setPendingIssue(null);
       commitLocalMessage(makeLocalMsg('local-sys-solved', 'user', 'That helped, thanks!'));
       commitLocalMessage(
         makeLocalMsg(
           'local-sys-done',
           'agent',
-          'Glad that helped! Let us know anytime if you need help with anything else.'
+          'You’re welcome! Is there anything else I can help you with today?'
         )
       );
     } else {
-      commitLocalMessage(makeLocalMsg('local-sys-more', 'user', 'I still need an agent'));
-      setStage('ask_email');
+      requestLiveAgent('Speak with an agent');
+    }
+  };
+
+  const handleLevel2FollowupChoice = (resolved: boolean) => {
+    if (stage === 'routing') return;
+    if (resolved) {
+      setStage('awaiting_issue');
+      setPendingIssue(null);
+      commitLocalMessage(makeLocalMsg('local-sys-l2-ok', 'user', 'That solved it, thanks'));
       commitLocalMessage(
         makeLocalMsg(
-          'local-sys-ask',
+          'local-sys-l2-done',
           'agent',
-          `Would you like to contact admin through email (${SUPPORT_EMAIL}) first, or should I route your chat to an agent here?`,
-          { showEmailChoice: true }
+          'Glad your issue is resolved! Is there anything else I can assist you with?'
         )
       );
+    } else {
+      commitLocalMessage(makeLocalMsg('local-sys-l2-no', 'user', 'Still unresolved'));
+      triggerLevel3Escalation();
+    }
+  };
+
+  const handleSkipTransactionRef = () => {
+    if (stage !== 'collect_ticket_ref') return;
+    commitLocalMessage(makeLocalMsg('local-sys-skipref', 'user', 'Not applicable / Skip'));
+    const issueDesc =
+      pendingIssueRef.current || 'Customer requested support ticket assistance.';
+    void createTicketAndRouteToAgent(issueDesc, '');
+  };
+
+  const handleSubmitEmailRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (emailFormSubmitting) return;
+    const cleanEmail = emailFormAddress.trim();
+    const cleanNature = emailFormNature.trim();
+    const cleanRef = emailFormRef.trim();
+    const cleanDesc = emailFormDescription.trim();
+
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setEmailFormError('Please enter a valid registered email address.');
+      return;
+    }
+    if (!cleanNature) {
+      setEmailFormError('Please select the nature of the problem.');
+      return;
+    }
+    if (!cleanDesc || cleanDesc.length < 5) {
+      setEmailFormError('Please enter a short description of what happened.');
+      return;
+    }
+
+    setEmailFormError('');
+    setEmailFormSubmitting(true);
+    try {
+      const serverRes = await fetch('/api/support/email-request', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accountId,
+          name: userName,
+          phone: userPhone,
+          email: cleanEmail,
+          nature: cleanNature,
+          transactionReference: cleanRef,
+          description: cleanDesc,
+        }),
+      }).catch(() => null);
+
+      const serverJson = serverRes
+        ? ((await serverRes.json().catch(() => null)) as {
+            status?: string;
+            message?: string;
+            data?: { requestId?: string };
+          } | null)
+        : null;
+
+      const fbLines = [
+        `[EMAIL SUPPORT REQUEST]`,
+        `Registered Email: ${cleanEmail}`,
+        `Nature: ${cleanNature}`,
+        cleanRef ? `Transaction Ref: ${cleanRef}` : null,
+        `Details: ${cleanDesc}`,
+      ].filter(Boolean);
+
+      const fbRes = await sendSupportMessageToFirebase({
+        accountId,
+        sender: 'user',
+        text: fbLines.join('\n'),
+        name: userName,
+        email: cleanEmail,
+        phone: userPhone,
+      }).catch(() => ({ ok: false as const }));
+
+      const serverOk = Boolean(serverRes?.ok && serverJson?.status === 'success');
+      if (!serverOk && !fbRes.ok) {
+        setEmailFormError(
+          serverJson?.message ||
+            `Could not submit your email request right now. Please try again or email ${SUPPORT_EMAIL} directly.`
+        );
+        return;
+      }
+
+      const confirmedId =
+        serverJson?.data?.requestId ||
+        `GM-EML-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+      setEmailFormSubmittedId(confirmedId);
+      setStage('awaiting_issue');
+      setPendingIssue(null);
+      setEmailFormDescription('');
+      setEmailFormRef('');
+      commitLocalMessage(
+        makeLocalMsg(
+          'local-sys-eml-ok',
+          'agent',
+          `Your email support request (${confirmedId}) has been submitted successfully for ${cleanEmail}.\n\nOur support team will review your ${cleanNature.toLowerCase()} details and get back to you. Is there anything else I can assist you with?`
+        )
+      );
+    } finally {
+      setEmailFormSubmitting(false);
     }
   };
 
@@ -780,7 +1026,6 @@ export function LiveChatView({
     if (!trimmed || sending || stage === 'routing') return;
     setInput('');
 
-    // Ensure if calendar date rolled over while page stayed open, daily triage restarts cleanly
     const day = loadDailyState(accountId);
     const effectiveStage: RoutingStage =
       day.date === getTodayKey() ? stage : 'idle';
@@ -788,77 +1033,160 @@ export function LiveChatView({
       setStage(effectiveStage);
     }
 
-    // Once connected to an agent TODAY, send every follow-up directly to Firebase & Admin Panel
+    // Connected to human agent: forward every message directly to Firebase & Admin Panel
     if (effectiveStage === 'connected') {
       void postToAgent(trimmed);
       return;
     }
 
-    // If waiting for email vs live agent answer
-    if (effectiveStage === 'ask_email') {
+    // Level 3 step 1: customer describes problem for support ticket
+    if (effectiveStage === 'collect_ticket_problem') {
+      const userMsg = makeLocalMsg('local-sys-prob', 'user', trimmed);
+      commitLocalMessage(userMsg);
+      void postToAgent(`Ticket issue description: ${trimmed}`, userMsg.id, true);
+      setPendingIssue(trimmed);
+      setStage('collect_ticket_ref');
+      commitLocalMessage(
+        makeLocalMsg(
+          'local-sys-ask-ref',
+          'agent',
+          'Thank you. Please enter your transaction reference if applicable, or tap "Not Applicable / Skip" below to create your support ticket.',
+          { showSkipRefChoice: true }
+        )
+      );
+      return;
+    }
+
+    // Level 3 step 2: customer enters transaction reference -> retrieve real order info & create ticket
+    if (effectiveStage === 'collect_ticket_ref') {
+      const userMsg = makeLocalMsg('local-sys-ref', 'user', trimmed);
+      commitLocalMessage(userMsg);
+      const cleanRef = /^(none|skip|n\/a|no|not applicable)$/i.test(trimmed)
+        ? ''
+        : trimmed;
+      const issueDesc =
+        pendingIssueRef.current || 'Customer requested support ticket assistance.';
+      void createTicketAndRouteToAgent(issueDesc, cleanRef);
+      return;
+    }
+
+    // Level 2 order status follow-up when user types Pending / Processing / Failed / Delivered
+    if (effectiveStage === 'level2_order_status') {
       const lower = trimmed.toLowerCase();
-      if (lower === 'yes' || lower === 'y' || lower.includes('email')) {
-        handleEmailChoice(true);
+      if (lower.includes('pending')) {
+        handleOrderStatusChoice('Pending');
         return;
       }
-      if (
-        lower === 'no' ||
-        lower === 'n' ||
-        lower.includes('nope') ||
-        lower.includes('chat') ||
-        lower.includes('here') ||
-        lower.includes('agent') ||
-        lower.includes('route')
-      ) {
-        const answerMsg = makeLocalMsg('local-sys-ans', 'user', trimmed);
-        commitLocalMessage(answerMsg);
-        void postToAgent(trimmed, answerMsg.id, true);
-        startAgentRouting();
+      if (lower.includes('process')) {
+        handleOrderStatusChoice('Processing');
+        return;
+      }
+      if (lower.includes('fail')) {
+        handleOrderStatusChoice('Failed');
+        return;
+      }
+      if (lower.includes('deliver')) {
+        handleOrderStatusChoice('Delivered');
         return;
       }
     }
 
-    // Immediately show AND persist every user message to Firebase + server
-    // so conversations appear in Admin Panel in real time and stay saved even if admin is logged out!
+    // Level 3 escalation reply via text
+    if (effectiveStage === 'ask_escalation') {
+      const lower = trimmed.toLowerCase();
+      if (lower.includes('email')) {
+        handleEscalationChoice('email');
+        return;
+      }
+      if (
+        lower.includes('agent') ||
+        lower.includes('connect') ||
+        lower.includes('chat') ||
+        lower.includes('support')
+      ) {
+        handleEscalationChoice('agent');
+        return;
+      }
+    }
+
+    // Direct "Speak with an agent" request
+    const classification = classifyCustomerMessage(trimmed, walletBalance);
+    if (classification.kind === 'direct_agent') {
+      requestLiveAgent(trimmed);
+      return;
+    }
+
+    // Persist customer message immediately
     const userMsg = makeLocalMsg('local-sys-u', 'user', trimmed);
     commitLocalMessage(userMsg);
     void postToAgent(trimmed, userMsg.id, true);
 
     window.setTimeout(() => {
-      const result = classifyUserMessage(trimmed);
-
-      if (result.kind === 'greeting') {
-        setStage('awaiting_issue');
-        commitLocalMessage(makeLocalMsg('local-sys-greet', 'agent', result.reply));
+      if (classification.kind === 'security_warning') {
+        commitLocalMessage(
+          makeLocalMsg('local-sys-sec', 'agent', classification.reply)
+        );
         return;
       }
 
-      if (result.kind === 'thanks') {
-        setStage('awaiting_issue');
-        commitLocalMessage(makeLocalMsg('local-sys-thanks', 'agent', result.reply));
-        return;
-      }
-
-      if (result.kind === 'guide') {
+      if (classification.kind === 'greeting') {
         setStage('awaiting_issue');
         commitLocalMessage(
-          makeLocalMsg('local-sys-guide', 'agent', result.reply, {
+          makeLocalMsg('local-sys-greet', 'agent', classification.reply)
+        );
+        return;
+      }
+
+      if (classification.kind === 'thanks') {
+        setStage('awaiting_issue');
+        commitLocalMessage(
+          makeLocalMsg('local-sys-thanks', 'agent', classification.reply)
+        );
+        return;
+      }
+
+      if (classification.kind === 'faq') {
+        setStage('awaiting_issue');
+        commitLocalMessage(
+          makeLocalMsg('local-sys-faq', 'agent', classification.reply, {
             showSolvedChoice: true,
           })
         );
         return;
       }
 
-      // Complex issue: already saved permanently to Firebase & Admin Panel above
-      setPendingIssue(trimmed);
-      pendingIssueLocalIdRef.current = userMsg.id;
-      setStage('ask_email');
-      commitLocalMessage(
-        makeLocalMsg('local-sys-ask', 'agent', result.reply, {
-          showEmailChoice: true,
-        })
-      );
-    }, 300);
+      if (classification.kind === 'troubleshoot') {
+        setPendingIssue(trimmed);
+        if (classification.flow === 'order_status') {
+          setStage('level2_order_status');
+          commitLocalMessage(
+            makeLocalMsg('local-sys-l2-status', 'agent', classification.reply, {
+              showOrderStatusChoice: true,
+            })
+          );
+          return;
+        }
+        if (classification.flow === 'wrong_number') {
+          setStage('level2_followup');
+          commitLocalMessage(
+            makeLocalMsg('local-sys-l2-wrong', 'agent', classification.reply, {
+              showLevel2FollowupChoice: true,
+            })
+          );
+          return;
+        }
+        setStage('level2_followup');
+        commitLocalMessage(
+          makeLocalMsg('local-sys-l2-gen', 'agent', classification.reply, {
+            showLevel2FollowupChoice: true,
+          })
+        );
+        return;
+      }
+
+      // Level 3 escalation when unresolved automatically
+      triggerLevel3Escalation(trimmed);
+    }, 280);
   };
 
   return (
@@ -884,14 +1212,16 @@ export function LiveChatView({
               </div>
               <div className="min-w-0">
                 <h1 className="text-[18px] sm:text-[20px] font-extrabold text-white leading-tight truncate">
-                  GigaMart Live Chat
+                  GigaMart Virtual Assistant
                 </h1>
                 <p className="text-xs text-white/85 mt-0.5">
                   {stage === 'connected'
-                    ? 'Connected to agent — replies appear here'
+                    ? activeTicketNumber
+                      ? `Ticket #${activeTicketNumber} — routed to an agent`
+                      : 'Routed to an agent — send your message below'
                     : stage === 'routing'
-                    ? 'Routing to an agent...'
-                    : 'Guided help & live support 24/7'}
+                    ? 'Routing your chat to an agent...'
+                    : 'Automated help & live agent escalation 24/7'}
                 </p>
               </div>
             </div>
@@ -907,7 +1237,10 @@ export function LiveChatView({
             </a>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-3 max-h-[380px] sm:max-h-[420px]">
+          <div
+            ref={chatScrollRef}
+            className="flex-1 overflow-y-auto overscroll-contain p-4 sm:p-5 space-y-3 max-h-[410px] sm:max-h-[450px]"
+          >
             {messages.map((m, idx) => {
               const prev = idx > 0 ? messages[idx - 1] : null;
               const showDate =
@@ -928,7 +1261,7 @@ export function LiveChatView({
                     }`}
                   >
                     <div
-                      className={`max-w-[85%] sm:max-w-[78%] px-4 py-3 rounded-2xl text-[13px] sm:text-sm leading-relaxed ${
+                      className={`max-w-[90%] sm:max-w-[82%] px-4 py-3 rounded-2xl text-[13px] sm:text-sm leading-relaxed ${
                         m.from === 'user'
                           ? 'bg-[#ffc107] text-[#0c1424] font-semibold'
                           : m.from === 'admin'
@@ -936,7 +1269,14 @@ export function LiveChatView({
                           : 'bg-[#0c1526] text-slate-200 border border-white/[0.08]'
                       }`}
                     >
-                      <p className="whitespace-pre-line">{m.text}</p>
+                      {m.ticketNumber && (
+                        <div className="mb-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#00c853]/15 border border-[#00c853]/35 text-[#00e676] text-[11px] font-extrabold">
+                          <Ticket className="w-3.5 h-3.5" />
+                          <span>Ticket #{m.ticketNumber}</span>
+                        </div>
+                      )}
+                      <p className="whitespace-pre-wrap break-words">{m.text}</p>
+
                       {m.showSupportEmail && (
                         <a
                           href={`mailto:${SUPPORT_EMAIL}`}
@@ -946,49 +1286,187 @@ export function LiveChatView({
                           {SUPPORT_EMAIL}
                         </a>
                       )}
-                      {m.showEmailChoice && stage === 'ask_email' && isLast && (
-                        <div className="mt-3 flex flex-wrap gap-2">
-                          <button
-                            type="button"
-                            onClick={() => handleEmailChoice(true)}
-                            className="px-3 py-1.5 rounded-xl bg-[#ffc107] text-[#0c1424] text-xs font-extrabold hover:brightness-105 cursor-pointer"
-                          >
-                            Yes, email admin
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleEmailChoice(false)}
-                            className="px-3 py-1.5 rounded-xl bg-white/[0.1] hover:bg-white/[0.16] border border-white/15 text-white text-xs font-bold cursor-pointer"
-                          >
-                            No, chat with an agent
-                          </button>
-                        </div>
-                      )}
+
                       {m.showSolvedChoice && stage === 'awaiting_issue' && isLast && (
                         <div className="mt-3 flex flex-wrap gap-2">
                           <button
                             type="button"
                             onClick={() => handleSolvedChoice(true)}
-                            className="px-3 py-1.5 rounded-xl bg-[#00c853]/20 hover:bg-[#00c853]/30 border border-[#00c853]/40 text-[#00e676] text-xs font-bold cursor-pointer"
+                            className="px-3.5 py-2 rounded-xl bg-[#00c853]/20 hover:bg-[#00c853]/30 border border-[#00c853]/40 text-[#00e676] text-xs font-bold cursor-pointer"
                           >
                             That helped, thanks
                           </button>
                           <button
                             type="button"
                             onClick={() => handleSolvedChoice(false)}
-                            className="px-3 py-1.5 rounded-xl bg-white/[0.1] hover:bg-white/[0.16] border border-white/15 text-white text-xs font-bold cursor-pointer"
+                            className="dm-keep-dark px-3.5 py-2 rounded-xl bg-[#4f1bd8] hover:bg-[#4314be] text-white text-xs font-extrabold cursor-pointer shadow-sm"
                           >
                             Speak with an agent
                           </button>
                         </div>
                       )}
+
+                      {m.showOrderStatusChoice &&
+                        stage === 'level2_order_status' &&
+                        isLast && (
+                          <div className="mt-3 flex flex-wrap gap-2">
+                            {(
+                              ['Pending', 'Processing', 'Failed', 'Delivered'] as const
+                            ).map((statusOption) => (
+                              <button
+                                key={statusOption}
+                                type="button"
+                                onClick={() => handleOrderStatusChoice(statusOption)}
+                                className="dm-chat-chip px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer"
+                              >
+                                {statusOption}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
+                      {m.showLevel2FollowupChoice &&
+                        stage === 'level2_followup' &&
+                        isLast && (
+                          <div className="mt-3 flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleLevel2FollowupChoice(true)}
+                              className="px-3.5 py-2 rounded-xl bg-[#00c853]/20 hover:bg-[#00c853]/30 border border-[#00c853]/40 text-[#00e676] text-xs font-bold cursor-pointer"
+                            >
+                              That solved it, thanks
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleLevel2FollowupChoice(false)}
+                              className="dm-keep-dark px-3.5 py-2 rounded-xl bg-[#4f1bd8] hover:bg-[#4314be] text-white text-xs font-extrabold cursor-pointer shadow-sm"
+                            >
+                              Still unresolved — escalate
+                            </button>
+                          </div>
+                        )}
+
+                      {m.showEscalationChoice && stage === 'ask_escalation' && isLast && (
+                        <div className="mt-3 flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleEscalationChoice('agent')}
+                            className="dm-keep-dark px-3.5 py-2 rounded-xl bg-[#4f1bd8] hover:bg-[#4314be] text-white text-xs font-extrabold cursor-pointer shadow-sm"
+                          >
+                            Connect to a support agent
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleEscalationChoice('email')}
+                            className="px-3.5 py-2 rounded-xl bg-[#ffc107] text-[#0c1424] text-xs font-extrabold hover:brightness-105 cursor-pointer"
+                          >
+                            Send an email to support
+                          </button>
+                        </div>
+                      )}
+
+                      {m.showSkipRefChoice && stage === 'collect_ticket_ref' && isLast && (
+                        <div className="mt-3">
+                          <button
+                            type="button"
+                            onClick={handleSkipTransactionRef}
+                            className="dm-chat-chip px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer"
+                          >
+                            Not Applicable / Skip
+                          </button>
+                        </div>
+                      )}
+
+                      {m.showEmailForm &&
+                        stage === 'collect_email_form' &&
+                        isLast &&
+                        !emailFormSubmittedId && (
+                          <form
+                            onSubmit={handleSubmitEmailRequest}
+                            className="mt-3 space-y-2.5 pt-3 border-t border-white/[0.1]"
+                          >
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                                Registered Email Address *
+                              </label>
+                              <input
+                                type="email"
+                                required
+                                value={emailFormAddress}
+                                onChange={(e) => setEmailFormAddress(e.target.value)}
+                                placeholder="you@example.com"
+                                className="w-full px-3 py-2 rounded-lg bg-[#09111f] border border-white/15 text-xs text-white focus:border-[#4f1bd8] focus:outline-none"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                                Nature of the Problem *
+                              </label>
+                              <select
+                                value={emailFormNature}
+                                onChange={(e) => setEmailFormNature(e.target.value)}
+                                className="w-full px-3 py-2 rounded-lg bg-[#09111f] border border-white/15 text-xs text-white focus:border-[#4f1bd8] focus:outline-none"
+                              >
+                                {PROBLEM_NATURES.map((natureOption) => (
+                                  <option key={natureOption} value={natureOption}>
+                                    {natureOption}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                                Transaction Reference (if applicable)
+                              </label>
+                              <input
+                                type="text"
+                                value={emailFormRef}
+                                onChange={(e) => setEmailFormRef(e.target.value)}
+                                placeholder="e.g. PSK-123456 or ORD-..."
+                                className="w-full px-3 py-2 rounded-lg bg-[#09111f] border border-white/15 text-xs text-white focus:border-[#4f1bd8] focus:outline-none"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                                Short Description of What Happened *
+                              </label>
+                              <textarea
+                                rows={3}
+                                required
+                                value={emailFormDescription}
+                                onChange={(e) => setEmailFormDescription(e.target.value)}
+                                placeholder="Briefly describe what happened..."
+                                className="w-full px-3 py-2 rounded-lg bg-[#09111f] border border-white/15 text-xs text-white focus:border-[#4f1bd8] focus:outline-none"
+                              />
+                            </div>
+                            {emailFormError && (
+                              <p className="text-[11px] font-semibold text-rose-400">
+                                {emailFormError}
+                              </p>
+                            )}
+                            <button
+                              type="submit"
+                              disabled={emailFormSubmitting}
+                              className="w-full px-3.5 py-2 rounded-xl bg-[#ffc107] text-[#0c1424] text-xs font-extrabold hover:brightness-105 disabled:opacity-60 flex items-center justify-center gap-1.5 cursor-pointer"
+                            >
+                              {emailFormSubmitting && (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              )}
+                              <span>
+                                {emailFormSubmitting
+                                  ? 'Submitting Request...'
+                                  : 'Submit Email Support Request'}
+                              </span>
+                            </button>
+                          </form>
+                        )}
                     </div>
                     <span className="text-[10.5px] text-slate-500 mt-1 px-1">
                       {m.from === 'user'
                         ? 'You'
                         : m.from === 'admin'
-                        ? 'GigaMart Admin'
-                        : 'GigaMart Support'}{' '}
+                        ? 'GigaMart Agent'
+                        : 'GigaMart Virtual Assistant'}{' '}
                       · {m.time}
                     </span>
                   </div>
@@ -999,31 +1477,41 @@ export function LiveChatView({
             {stage === 'routing' && (
               <div className="flex items-center gap-2 text-xs text-purple-200 px-3.5 py-2.5 rounded-xl bg-[#4f1bd8]/15 border border-[#4f1bd8]/35 w-fit">
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                <span>Connecting you to an agent...</span>
+                <span>Creating support ticket &amp; routing to an agent...</span>
               </div>
             )}
-            <div ref={endRef} />
           </div>
 
-          <div className="px-4 sm:px-5 pt-2 pb-3 border-t border-white/[0.06] bg-[#101829]">
+          <div className="px-4 sm:px-5 pt-2.5 pb-3 border-t border-white/[0.08] bg-[#0e1729]">
             {stage !== 'connected' && stage !== 'routing' && (
               <div className="flex flex-wrap gap-1.5 mb-2.5">
                 {[
-                  'Hello',
-                  'How to deposit?',
+                  'How do I deposit?',
                   'How to buy data?',
-                  'Track my order',
-                  'Speak to an agent',
-                ].map((q) => (
-                  <button
-                    key={q}
-                    type="button"
-                    onClick={() => sendMessage(q)}
-                    className="px-3 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.06] text-xs font-medium text-slate-200 transition-colors cursor-pointer"
-                  >
-                    {q}
-                  </button>
-                ))}
+                  'My data hasn’t arrived',
+                  'Verify phone number',
+                  'Speak with an agent',
+                ].map((q) => {
+                  const isAgentChip = q === 'Speak with an agent';
+                  return (
+                    <button
+                      key={q}
+                      type="button"
+                      onClick={() => {
+                        if (isAgentChip) {
+                          requestLiveAgent('Speak with an agent');
+                        } else {
+                          sendMessage(q);
+                        }
+                      }}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
+                        isAgentChip ? 'dm-chat-chip-agent' : 'dm-chat-chip'
+                      }`}
+                    >
+                      {q}
+                    </button>
+                  );
+                })}
               </div>
             )}
 
@@ -1032,21 +1520,39 @@ export function LiveChatView({
                 e.preventDefault();
                 sendMessage(input);
               }}
-              className="flex items-center gap-2"
+              className="flex items-end gap-2"
             >
-              <input
-                type="text"
+              <textarea
+                ref={inputTextareaRef}
+                rows={1}
                 value={input}
-                onChange={(e) => setInput(e.target.value)}
+                onChange={(e) => {
+                  setInput(e.target.value);
+                  resizeInputTextarea(e.target);
+                }}
+                onKeyDown={(e) => {
+                  const isTouchDevice =
+                    typeof window !== 'undefined' &&
+                    typeof window.matchMedia === 'function' &&
+                    window.matchMedia('(pointer: coarse)').matches;
+                  if (e.key === 'Enter' && !e.shiftKey && !isTouchDevice) {
+                    e.preventDefault();
+                    sendMessage(input);
+                  }
+                }}
                 disabled={stage === 'routing' || sending}
                 placeholder={
                   stage === 'connected'
                     ? 'Send a message to the agent...'
-                    : stage === 'ask_email'
-                    ? 'Reply Yes (email) or No (chat here)...'
-                    : 'Say hello or describe your issue...'
+                    : stage === 'collect_ticket_problem'
+                    ? 'Briefly describe your problem...'
+                    : stage === 'collect_ticket_ref'
+                    ? 'Enter transaction reference (or type Skip)...'
+                    : stage === 'level2_order_status'
+                    ? 'Reply Pending, Processing, Failed, or Delivered...'
+                    : 'Ask the GigaMart Virtual Assistant...'
                 }
-                className="flex-1 px-4 py-2.5 rounded-xl bg-[#09111f] border border-white/10 text-sm text-white placeholder:text-slate-500 focus:border-[#4f1bd8] focus:outline-none disabled:opacity-60"
+                className="flex-1 min-h-[44px] max-h-[140px] px-4 py-2.5 rounded-xl bg-[#09111f] border border-white/10 text-sm leading-snug text-white placeholder:text-slate-500 focus:border-[#4f1bd8] focus:outline-none disabled:opacity-60 resize-none overflow-y-auto break-words"
               />
               <button
                 type="submit"
@@ -1069,9 +1575,31 @@ export function LiveChatView({
           <div>
             <h2 className="text-base font-extrabold text-white">Speak to an Agent</h2>
             <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-              Your chat history stays saved here permanently. For order issues, payment verification, or refunds, email our customer care team or route your chat directly to an agent.
+              Our Virtual Assistant answers FAQs &amp; troubleshoots 24/7. Need personal review? Route your chat to an agent or send a support email below.
             </p>
           </div>
+
+          <button
+            type="button"
+            disabled={stage === 'routing'}
+            onClick={() => requestLiveAgent('Speak with an agent')}
+            className="dm-keep-dark w-full px-4 py-3 rounded-xl bg-[#4f1bd8] hover:bg-[#4314be] disabled:opacity-60 text-white text-xs font-extrabold flex items-center justify-center gap-2 transition-colors cursor-pointer shadow-sm"
+          >
+            {stage === 'routing' ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <MessageSquare className="w-4 h-4" />
+            )}
+            <span>
+              {stage === 'routing'
+                ? 'Routing to an Agent...'
+                : stage === 'connected'
+                ? activeTicketNumber
+                  ? `Ticket #${activeTicketNumber} Active`
+                  : 'Chat Routed to Agent'
+                : 'Speak with an Agent'}
+            </span>
+          </button>
 
           <a
             href={`mailto:${SUPPORT_EMAIL}`}
@@ -1108,7 +1636,7 @@ export function LiveChatView({
 
           <div className="pt-3 border-t border-white/[0.08] flex items-center gap-2 text-xs text-slate-400">
             <Clock className="w-4 h-4 text-[#ffc107] shrink-0" />
-            <span>Mon - Sun: 8AM - 9PM</span>
+            <span>Human Agents: Mon - Sun, 8AM - 9PM GMT</span>
           </div>
         </aside>
       </div>

@@ -172,7 +172,9 @@ export function ProfileModal({
                         : 'bg-[#0c1526] text-slate-300 border-white/[0.08]'
                     }`}
                   >
-                    {lang === 'twi' ? 'Twi (Mema wo akye)' : 'English (Good Morning)'}
+                    {lang === 'twi'
+                      ? 'Fante (GigaMart Ma Wo Akwaaba)'
+                      : 'English (Gigamart Welcomes You)'}
                   </button>
                 ))}
               </div>

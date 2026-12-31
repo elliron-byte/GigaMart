@@ -3408,6 +3408,29 @@ interface AdminSecurityQuestionHash {
   algo?: 'scrypt' | 'pbkdf2-sha256';
 }
 
+interface StoredSupportTicket {
+  ticketNumber: string;
+  accountId: string;
+  name: string;
+  email: string;
+  phone: string;
+  problemSummary: string;
+  transactionReference: string;
+  orderSummary: string;
+  queued: boolean;
+  createdAt: string;
+}
+
+interface StoredEmailSupportRequest {
+  requestId: string;
+  accountId: string;
+  email: string;
+  nature: string;
+  transactionReference: string;
+  description: string;
+  createdAt: string;
+}
+
 interface AdminStoreData {
   adminCredential: AdminCredentialHash | null;
   adminSecurityQuestions: AdminSecurityQuestionHash[];
@@ -3415,6 +3438,8 @@ interface AdminStoreData {
   checkerPriceOverrides: Record<string, number>;
   accounts: Record<string, StoredAccountRecord>;
   messages: Record<string, StoredSupportMessage[]>;
+  supportTickets: StoredSupportTicket[];
+  emailSupportRequests: StoredEmailSupportRequest[];
 }
 
 function loadAdminStore(): AdminStoreData {
@@ -3442,6 +3467,10 @@ function loadAdminStore(): AdminStoreData {
           parsed.accounts && typeof parsed.accounts === 'object' ? parsed.accounts : {},
         messages:
           parsed.messages && typeof parsed.messages === 'object' ? parsed.messages : {},
+        supportTickets: Array.isArray(parsed.supportTickets) ? parsed.supportTickets : [],
+        emailSupportRequests: Array.isArray(parsed.emailSupportRequests)
+          ? parsed.emailSupportRequests
+          : [],
       };
     }
   } catch {
@@ -3454,6 +3483,8 @@ function loadAdminStore(): AdminStoreData {
     checkerPriceOverrides: {},
     accounts: {},
     messages: {},
+    supportTickets: [],
+    emailSupportRequests: [],
   };
 }
 
@@ -3825,6 +3856,176 @@ app.post('/api/support/messages', (req, res) => {
   saveAdminStore();
 
   res.status(201).json({ status: 'success', data: message });
+});
+
+app.post('/api/support/tickets', (req, res) => {
+  const accountId = sanitizeAccountId(req.body?.accountId);
+  const problemSummary = String(req.body?.problemSummary ?? '').trim().slice(0, 1000);
+  if (!accountId || !problemSummary) {
+    res.status(400).json({
+      status: 'error',
+      message: 'Account ID and problem description are required to create a support ticket.',
+    });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  const existingAcc = adminStore.accounts[accountId];
+  const senderName =
+    String(req.body?.name ?? existingAcc?.name ?? 'Customer').trim().slice(0, 100) ||
+    'Customer';
+  const senderEmail = String(req.body?.email ?? existingAcc?.email ?? '').trim().slice(0, 160);
+  const senderPhone = String(req.body?.phone ?? existingAcc?.phone ?? '').trim().slice(0, 24);
+  const transactionReference = String(req.body?.transactionReference ?? '')
+    .trim()
+    .slice(0, 120);
+  const orderSummary = String(req.body?.orderSummary ?? '').trim().slice(0, 400);
+  const queued = Boolean(req.body?.queued);
+  const providedTicket = String(req.body?.ticketNumber ?? '')
+    .trim()
+    .replace(/[^a-zA-Z0-9-]/g, '')
+    .slice(0, 40);
+  const ticketNumber =
+    providedTicket || `GM-TKT-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+
+  adminStore.accounts[accountId] = {
+    accountId,
+    name: senderName,
+    email: senderEmail,
+    phone: senderPhone,
+    createdAt: existingAcc?.createdAt ?? nowIso,
+    lastSeenAt: nowIso,
+    orders: existingAcc?.orders ?? [],
+    transactions: existingAcc?.transactions ?? [],
+    orderStatusOverrides: existingAcc?.orderStatusOverrides ?? {},
+  };
+
+  const ticket: StoredSupportTicket = {
+    ticketNumber,
+    accountId,
+    name: senderName,
+    email: senderEmail,
+    phone: senderPhone,
+    problemSummary,
+    transactionReference,
+    orderSummary,
+    queued,
+    createdAt: nowIso,
+  };
+  adminStore.supportTickets.unshift(ticket);
+  if (adminStore.supportTickets.length > 500) {
+    adminStore.supportTickets = adminStore.supportTickets.slice(0, 500);
+  }
+
+  if (!adminStore.messages[accountId]) {
+    adminStore.messages[accountId] = [];
+  }
+  const summaryLines = [
+    `[SUPPORT TICKET ${ticketNumber}]${queued ? ' (Queued)' : ''}`,
+    `Issue: ${problemSummary}`,
+    transactionReference ? `Transaction Ref: ${transactionReference}` : null,
+    orderSummary ? `Order Info: ${orderSummary}` : null,
+  ].filter(Boolean);
+
+  adminStore.messages[accountId].push({
+    id: `tkt_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    from: 'user',
+    text: summaryLines.join('\n').slice(0, 2000),
+    createdAt: nowIso,
+    readByAdmin: false,
+  });
+  if (adminStore.messages[accountId].length > 500) {
+    adminStore.messages[accountId] = adminStore.messages[accountId].slice(-500);
+  }
+  saveAdminStore();
+
+  res.status(201).json({ status: 'success', data: ticket });
+});
+
+app.post('/api/support/email-request', (req, res) => {
+  const accountId = sanitizeAccountId(req.body?.accountId);
+  const email = String(req.body?.email ?? '').trim().slice(0, 160);
+  const nature = String(req.body?.nature ?? '').trim().slice(0, 160);
+  const transactionReference = String(req.body?.transactionReference ?? '')
+    .trim()
+    .slice(0, 120);
+  const description = String(req.body?.description ?? '').trim().slice(0, 1200);
+
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    res.status(400).json({
+      status: 'error',
+      message: 'Please enter a valid registered email address.',
+    });
+    return;
+  }
+  if (!nature) {
+    res.status(400).json({
+      status: 'error',
+      message: 'Please select or enter the nature of the problem.',
+    });
+    return;
+  }
+  if (!description || description.length < 5) {
+    res.status(400).json({
+      status: 'error',
+      message: 'Please provide a short description of what happened.',
+    });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  const requestId = `GM-EML-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  const entry: StoredEmailSupportRequest = {
+    requestId,
+    accountId: accountId || 'guest',
+    email,
+    nature,
+    transactionReference,
+    description,
+    createdAt: nowIso,
+  };
+  adminStore.emailSupportRequests.unshift(entry);
+  if (adminStore.emailSupportRequests.length > 500) {
+    adminStore.emailSupportRequests = adminStore.emailSupportRequests.slice(0, 500);
+  }
+
+  if (accountId) {
+    const existingAcc = adminStore.accounts[accountId];
+    adminStore.accounts[accountId] = {
+      accountId,
+      name: String(req.body?.name ?? existingAcc?.name ?? 'Customer').trim().slice(0, 100) || 'Customer',
+      email: email || existingAcc?.email || '',
+      phone: String(req.body?.phone ?? existingAcc?.phone ?? '').trim().slice(0, 24),
+      createdAt: existingAcc?.createdAt ?? nowIso,
+      lastSeenAt: nowIso,
+      orders: existingAcc?.orders ?? [],
+      transactions: existingAcc?.transactions ?? [],
+      orderStatusOverrides: existingAcc?.orderStatusOverrides ?? {},
+    };
+    if (!adminStore.messages[accountId]) {
+      adminStore.messages[accountId] = [];
+    }
+    const emailLines = [
+      `[EMAIL SUPPORT REQUEST ${requestId}]`,
+      `Registered Email: ${email}`,
+      `Nature: ${nature}`,
+      transactionReference ? `Transaction Ref: ${transactionReference}` : null,
+      `Details: ${description}`,
+    ].filter(Boolean);
+    adminStore.messages[accountId].push({
+      id: `eml_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      from: 'user',
+      text: emailLines.join('\n').slice(0, 2000),
+      createdAt: nowIso,
+      readByAdmin: false,
+    });
+    if (adminStore.messages[accountId].length > 500) {
+      adminStore.messages[accountId] = adminStore.messages[accountId].slice(-500);
+    }
+  }
+  saveAdminStore();
+
+  res.status(201).json({ status: 'success', data: entry });
 });
 
 // Admin auth status

@@ -286,6 +286,48 @@ html[data-color-mode="light"] .text-\[\#ffc107\]:not(.dm-keep-dark):not(.dm-keep
   color: #b45309 !important;
 }
 
+/* Live Chat suggestion chips — high contrast in both Dark and Light modes */
+.dm-chat-chip {
+  background-color: #1c2a44;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #f8fafc;
+}
+
+.dm-chat-chip:hover {
+  background-color: #263859;
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.dm-chat-chip-agent {
+  background-color: rgba(79, 27, 216, 0.35);
+  border: 1px solid rgba(167, 139, 250, 0.45);
+  color: #ede9fe;
+}
+
+.dm-chat-chip-agent:hover {
+  background-color: rgba(79, 27, 216, 0.5);
+}
+
+html[data-color-mode="light"] .dm-chat-chip {
+  background-color: #f1f5f9 !important;
+  border-color: #cbd5e1 !important;
+  color: #0f172a !important;
+}
+
+html[data-color-mode="light"] .dm-chat-chip:hover {
+  background-color: #e2e8f0 !important;
+}
+
+html[data-color-mode="light"] .dm-chat-chip-agent {
+  background-color: #4f1bd8 !important;
+  border-color: #4f1bd8 !important;
+  color: #ffffff !important;
+}
+
+html[data-color-mode="light"] .dm-chat-chip-agent:hover {
+  background-color: #4314be !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
