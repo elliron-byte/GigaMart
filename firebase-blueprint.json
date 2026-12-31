@@ -89,6 +89,22 @@
       },
       "required": ["bundlePrices", "checkerPrices", "updatedBy", "updatedAt"]
     },
+    "AdminAuthConfig": {
+      "title": "AdminAuthConfig",
+      "description": "Admin panel login credentials and security question hashes synced across devices (readable and writable only by admins)",
+      "type": "object",
+      "properties": {
+        "username": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "salt": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "passwordHash": { "type": "string", "minLength": 32, "maxLength": 256 },
+        "hashAlgo": { "type": "string", "enum": ["pbkdf2-sha256"] },
+        "securityQuestions": { "type": "array" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAtIso": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["username", "salt", "passwordHash", "hashAlgo", "securityQuestions", "updatedBy", "updatedAtIso", "updatedAt"]
+    },
     "SupportThread": {
       "title": "SupportThread",
       "description": "Customer live chat thread metadata linked to an account",
@@ -161,6 +177,10 @@
     "/appConfig/pricing": {
       "schema": { "$ref": "#/entities/GlobalPricingConfig" },
       "description": "Global admin-regulated bundle and result checker prices synced live to all visitors"
+    },
+    "/appConfig/adminAuth": {
+      "schema": { "$ref": "#/entities/AdminAuthConfig" },
+      "description": "Admin-only login credential and security question hashes synced across devices"
     },
     "/supportThreads/{accountId}": {
       "schema": { "$ref": "#/entities/SupportThread" },

@@ -87,6 +87,7 @@ export function Header({
 
   const unreadCount = notifications.filter((n) => !n.read).length;
   const isInfoActive = INFO_VIEW_IDS.includes(activeView);
+  const isAdminPage = activeView === 'admin';
 
   const navItems: { id: ActiveView; label: string; icon: typeof Home }[] = [
     { id: 'dashboard', label: 'Dashboard', icon: Home },
@@ -114,7 +115,8 @@ export function Header({
             <GigaMartLogo />
           </button>
 
-          <div className="flex items-center gap-0.5 sm:gap-1.5 shrink-0">
+          {!isAdminPage && (
+            <div className="flex items-center gap-0.5 sm:gap-1.5 shrink-0">
             {/* WhatsApp Support Shortcut */}
             <button
               type="button"
@@ -216,11 +218,12 @@ export function Header({
               <Menu className="w-5 h-5" strokeWidth={2.4} />
             </button>
           </div>
+          )}
         </div>
       </header>
 
       {/* Slide-over Navigation Drawer */}
-      {drawerOpen && (
+      {!isAdminPage && drawerOpen && (
         <div className="fixed inset-0 z-50 flex justify-end">
           <div
             className="absolute inset-0 bg-black/60 backdrop-blur-xs"

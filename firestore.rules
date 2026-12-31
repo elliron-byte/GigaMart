@@ -95,6 +95,19 @@ service cloud.firestore {
         && data.updatedAt == request.time;
     }
 
+    function isValidAdminAuthConfig(data) {
+      return data.keys().hasAll(['username', 'salt', 'passwordHash', 'hashAlgo', 'securityQuestions', 'updatedBy', 'updatedAtIso', 'updatedAt'])
+        && data.keys().hasOnly(['username', 'salt', 'passwordHash', 'hashAlgo', 'securityQuestions', 'updatedBy', 'updatedAtIso', 'updatedAt'])
+        && data.username is string && data.username.size() >= 2 && data.username.size() <= 64
+        && data.salt is string && data.salt.size() >= 16 && data.salt.size() <= 128
+        && data.passwordHash is string && data.passwordHash.size() >= 32 && data.passwordHash.size() <= 256
+        && data.hashAlgo == 'pbkdf2-sha256'
+        && data.securityQuestions is list && data.securityQuestions.size() <= 5
+        && data.updatedBy == request.auth.uid
+        && data.updatedAtIso is string && data.updatedAtIso.size() <= 40
+        && data.updatedAt == request.time;
+    }
+
     function isValidSupportThread(data, accountId) {
       return data.keys().hasAll(['accountId', 'ownerId', 'name', 'lastMessage', 'lastSender', 'unreadForAdmin', 'messageCount', 'updatedAt'])
         && data.keys().hasOnly([
@@ -146,12 +159,13 @@ service cloud.firestore {
       allow list, create, update, delete: if false;
     }
 
-    // Global regulated pricing: readable by every visitor for live updates, writable only by admins
+    // Global regulated pricing (public read) & admin auth config (admin-only read/write)
     match /appConfig/{docId} {
-      allow get: if docId == 'pricing';
-      allow create, update: if docId == 'pricing'
-        && isAdmin()
-        && isValidPricingConfig(incoming());
+      allow get: if docId == 'pricing' || (docId == 'adminAuth' && isAdmin());
+      allow create, update: if isAdmin() && (
+        (docId == 'pricing' && isValidPricingConfig(incoming()))
+        || (docId == 'adminAuth' && isValidAdminAuthConfig(incoming()))
+      );
     }
 
     // User accounts, orders & transactions
@@ -231,6 +245,7 @@ service cloud.firestore {
               'unreadForAdmin', 'messageCount', 'updatedAtIso', 'updatedAt'
             ]))
         );
+      allow delete: if isValidId(accountId) && isAdmin();
 
       match /messages/{messageId} {
         allow get: if isValidId(accountId) && isValidId(messageId)
@@ -243,6 +258,7 @@ service cloud.firestore {
             (isOwner(accountId) && incoming().sender == 'user')
             || (isAdmin() && incoming().sender == 'admin')
           );
+        allow delete: if isValidId(accountId) && isValidId(messageId) && isAdmin();
       }
     }
 

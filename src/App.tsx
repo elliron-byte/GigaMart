@@ -2261,6 +2261,7 @@ export default function App() {
       </main>
 
       <Footer
+        minimal={activeView === 'admin'}
         onNavigate={navigateToView}
         onSelectNetwork={handleSelectNetwork}
         onOpenProfile={() => setProfileOpen(true)}

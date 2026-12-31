@@ -881,6 +881,36 @@ export async function markSupportThreadReadInFirebase(accountId: string): Promis
   }
 }
 
+export async function clearSupportThreadInFirebase(
+  accountId: string
+): Promise<FirebaseOpResult> {
+  const safeId = sanitizeDocId(accountId);
+  if (!auth.currentUser || !safeId) {
+    return { ok: false, error: 'Invalid chat thread ID.' };
+  }
+  try {
+    const msgsCol = collection(db, 'supportThreads', safeId, 'messages');
+    while (true) {
+      const snap = await getDocs(query(msgsCol, limit(400)));
+      if (snap.empty) break;
+      const batch = writeBatch(db);
+      for (const msgDoc of snap.docs) {
+        batch.delete(msgDoc.ref);
+      }
+      await batch.commit();
+      if (snap.docs.length < 400) break;
+    }
+    await deleteDoc(doc(db, 'supportThreads', safeId));
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      permissionDenied: isPermissionDeniedError(err),
+      error: formatFsError(err, 'Could not clear chat thread from Firebase.'),
+    };
+  }
+}
+
 export async function loadAllFirebaseAccounts(): Promise<
   FirebaseOpResult<FirebaseAdminAccountSummary[]>
 > {
@@ -1263,4 +1293,132 @@ export async function deleteBroadcastNotificationInFirebase(
   }
 }
 
+export interface FirebaseSecurityQuestionHash {
+  id: string;
+  question: string;
+  salt: string;
+  answerHash: string;
+}
 
+export interface FirebaseAdminAuthConfig {
+  username: string;
+  salt: string;
+  passwordHash: string;
+  hashAlgo: 'pbkdf2-sha256';
+  securityQuestions: FirebaseSecurityQuestionHash[];
+  updatedBy: string;
+  updatedAtIso: string;
+}
+
+export async function loadAdminAuthConfigFromFirebase(): Promise<
+  FirebaseOpResult<FirebaseAdminAuthConfig | null>
+> {
+  if (!auth.currentUser) {
+    return { ok: false, error: 'Sign in with your Firebase admin account first.' };
+  }
+  try {
+    const snap = await getDoc(doc(db, 'appConfig', 'adminAuth'));
+    if (!snap.exists()) {
+      return { ok: true, data: null };
+    }
+    const data = snap.data() as Record<string, unknown>;
+    const username = String(data.username ?? '').trim();
+    const salt = String(data.salt ?? '').trim();
+    const passwordHash = String(data.passwordHash ?? '').trim();
+    const hashAlgo = data.hashAlgo === 'pbkdf2-sha256' ? 'pbkdf2-sha256' : null;
+    if (!username || !salt || !passwordHash || !hashAlgo) {
+      return { ok: true, data: null };
+    }
+    const rawQuestions = Array.isArray(data.securityQuestions)
+      ? data.securityQuestions
+      : [];
+    const securityQuestions: FirebaseSecurityQuestionHash[] = rawQuestions
+      .map((item) => {
+        if (!item || typeof item !== 'object') return null;
+        const rec = item as Record<string, unknown>;
+        const id = String(rec.id ?? '').trim();
+        const question = String(rec.question ?? '').trim();
+        const qSalt = String(rec.salt ?? '').trim();
+        const answerHash = String(rec.answerHash ?? '').trim();
+        if (!id || !question || !qSalt || !answerHash) return null;
+        return { id, question, salt: qSalt, answerHash };
+      })
+      .filter((q): q is FirebaseSecurityQuestionHash => Boolean(q))
+      .slice(0, 5);
+
+    return {
+      ok: true,
+      data: {
+        username,
+        salt,
+        passwordHash,
+        hashAlgo: 'pbkdf2-sha256',
+        securityQuestions,
+        updatedBy: String(data.updatedBy ?? ''),
+        updatedAtIso: String(data.updatedAtIso ?? ''),
+      },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      permissionDenied: isPermissionDeniedError(err),
+      error: formatFsError(err, 'Could not load admin credentials from Firebase.'),
+    };
+  }
+}
+
+export async function saveAdminAuthConfigToFirebase(params: {
+  username: string;
+  salt: string;
+  passwordHash: string;
+  securityQuestions: FirebaseSecurityQuestionHash[];
+}): Promise<FirebaseOpResult<FirebaseAdminAuthConfig>> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) {
+    return { ok: false, error: 'Sign in with your Firebase admin account first.' };
+  }
+  const username = params.username.trim().slice(0, 64);
+  const salt = params.salt.trim().slice(0, 128);
+  const passwordHash = params.passwordHash.trim().slice(0, 256);
+  if (username.length < 2 || salt.length < 16 || passwordHash.length < 32) {
+    return { ok: false, error: 'Invalid admin credential format.' };
+  }
+  const securityQuestions = params.securityQuestions.slice(0, 5).map((q) => ({
+    id: String(q.id).trim().slice(0, 48),
+    question: String(q.question).trim().slice(0, 160),
+    salt: String(q.salt).trim().slice(0, 128),
+    answerHash: String(q.answerHash).trim().slice(0, 256),
+  }));
+  const updatedAtIso = new Date().toISOString().slice(0, 40);
+
+  try {
+    await setDoc(doc(db, 'appConfig', 'adminAuth'), {
+      username,
+      salt,
+      passwordHash,
+      hashAlgo: 'pbkdf2-sha256',
+      securityQuestions,
+      updatedBy: uid,
+      updatedAtIso,
+      updatedAt: serverTimestamp(),
+    });
+    return {
+      ok: true,
+      data: {
+        username,
+        salt,
+        passwordHash,
+        hashAlgo: 'pbkdf2-sha256',
+        securityQuestions,
+        updatedBy: uid,
+        updatedAtIso,
+      },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      permissionDenied: isPermissionDeniedError(err),
+      error: formatFsError(err, 'Could not save admin credentials to Firebase.'),
+    };
+  }
+}

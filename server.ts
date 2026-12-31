@@ -3270,11 +3270,22 @@ interface AdminCredentialHash {
   username: string;
   salt: string;
   passwordHash: string;
+  algo?: 'scrypt' | 'pbkdf2-sha256';
   createdAt: string;
+  updatedAt?: string;
+}
+
+interface AdminSecurityQuestionHash {
+  id: string;
+  question: string;
+  salt: string;
+  answerHash: string;
+  algo?: 'scrypt' | 'pbkdf2-sha256';
 }
 
 interface AdminStoreData {
   adminCredential: AdminCredentialHash | null;
+  adminSecurityQuestions: AdminSecurityQuestionHash[];
   retailPriceOverrides: Record<string, number>;
   checkerPriceOverrides: Record<string, number>;
   accounts: Record<string, StoredAccountRecord>;
@@ -3288,6 +3299,12 @@ function loadAdminStore(): AdminStoreData {
       const parsed = JSON.parse(raw) as Partial<AdminStoreData>;
       return {
         adminCredential: parsed.adminCredential ?? null,
+        adminSecurityQuestions: Array.isArray(parsed.adminSecurityQuestions)
+          ? parsed.adminSecurityQuestions.filter(
+              (q): q is AdminSecurityQuestionHash =>
+                Boolean(q && q.id && q.question && q.salt && q.answerHash)
+            )
+          : [],
         retailPriceOverrides:
           parsed.retailPriceOverrides && typeof parsed.retailPriceOverrides === 'object'
             ? parsed.retailPriceOverrides
@@ -3307,6 +3324,7 @@ function loadAdminStore(): AdminStoreData {
   }
   return {
     adminCredential: null,
+    adminSecurityQuestions: [],
     retailPriceOverrides: {},
     checkerPriceOverrides: {},
     accounts: {},
@@ -3335,8 +3353,70 @@ function sanitizeAccountId(raw: unknown): string {
   return cleaned;
 }
 
-function hashPassword(password: string, saltHex: string): string {
+const PBKDF2_ITERATIONS = 120_000;
+
+function hashPassword(
+  password: string,
+  saltHex: string,
+  algo: 'scrypt' | 'pbkdf2-sha256' = 'scrypt'
+): string {
+  if (algo === 'pbkdf2-sha256') {
+    return crypto
+      .pbkdf2Sync(password, Buffer.from(saltHex, 'hex'), PBKDF2_ITERATIONS, 64, 'sha256')
+      .toString('hex');
+  }
   return crypto.scryptSync(password, Buffer.from(saltHex, 'hex'), 64).toString('hex');
+}
+
+function normalizeSecurityAnswer(answer: string): string {
+  return answer.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function verifyCurrentAdminPassword(candidate: string): boolean {
+  const envCreds = getEnvAdminCreds();
+  if (envCreds) {
+    return timingSafeEqualStr(candidate, envCreds.password);
+  }
+  const cred = adminStore.adminCredential;
+  if (!cred) return false;
+  const candidateHash = hashPassword(candidate, cred.salt, cred.algo ?? 'scrypt');
+  return timingSafeEqualStr(candidateHash, cred.passwordHash);
+}
+
+function verifySecurityAnswers(
+  submitted: unknown
+): { ok: boolean; error?: string } {
+  const configured = adminStore.adminSecurityQuestions;
+  if (configured.length === 0) {
+    return { ok: false, error: 'Security questions have not been set yet.' };
+  }
+  if (!Array.isArray(submitted)) {
+    return { ok: false, error: 'Please answer all security questions.' };
+  }
+  const answerMap = new Map<string, string>();
+  for (const item of submitted) {
+    if (item && typeof item === 'object') {
+      const id = String((item as { id?: unknown }).id ?? '').trim();
+      const answer = String((item as { answer?: unknown }).answer ?? '');
+      if (id) answerMap.set(id, answer);
+    }
+  }
+  let allMatch = true;
+  for (const q of configured) {
+    const raw = answerMap.get(q.id) ?? '';
+    const norm = normalizeSecurityAnswer(raw);
+    if (!norm) {
+      return { ok: false, error: 'Please answer all security questions.' };
+    }
+    const hash = hashPassword(norm, q.salt, q.algo ?? 'scrypt');
+    if (!timingSafeEqualStr(hash, q.answerHash)) {
+      allMatch = false;
+    }
+  }
+  if (!allMatch) {
+    return { ok: false, error: 'One or more security question answers are incorrect.' };
+  }
+  return { ok: true };
 }
 
 function timingSafeEqualStr(a: string, b: string): boolean {
@@ -3596,16 +3676,26 @@ app.post('/api/support/messages', (req, res) => {
   if (!adminStore.messages[accountId]) {
     adminStore.messages[accountId] = [];
   }
+  const rawId = typeof req.body?.id === 'string' ? req.body.id.trim() : '';
+  const validClientId = /^[a-zA-Z0-9_-]{1,120}$/.test(rawId) ? rawId : '';
+  const existingMsg = validClientId
+    ? adminStore.messages[accountId].find((m) => m.id === validClientId)
+    : undefined;
+  if (existingMsg) {
+    res.status(200).json({ status: 'success', data: existingMsg });
+    return;
+  }
+
   const message: StoredSupportMessage = {
-    id: `msg_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    id: validClientId || `msg_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
     from: 'user',
     text,
     createdAt: nowIso,
     readByAdmin: false,
   };
   adminStore.messages[accountId].push(message);
-  if (adminStore.messages[accountId].length > 200) {
-    adminStore.messages[accountId] = adminStore.messages[accountId].slice(-200);
+  if (adminStore.messages[accountId].length > 500) {
+    adminStore.messages[accountId] = adminStore.messages[accountId].slice(-500);
   }
   saveAdminStore();
 
@@ -3663,11 +3753,12 @@ app.post('/api/admin/setup', (req, res) => {
   }
 
   const salt = crypto.randomBytes(16).toString('hex');
-  const passwordHash = hashPassword(password, salt);
+  const passwordHash = hashPassword(password, salt, 'pbkdf2-sha256');
   adminStore.adminCredential = {
     username,
     salt,
     passwordHash,
+    algo: 'pbkdf2-sha256',
     createdAt: new Date().toISOString(),
   };
   saveAdminStore();
@@ -3710,7 +3801,7 @@ app.post('/api/admin/login', (req, res) => {
     activeUsername = envCreds.username;
   } else if (adminStore.adminCredential) {
     const cred = adminStore.adminCredential;
-    const candidateHash = hashPassword(password, cred.salt);
+    const candidateHash = hashPassword(password, cred.salt, cred.algo ?? 'scrypt');
     const userOk = timingSafeEqualStr(username, cred.username);
     const passOk = timingSafeEqualStr(candidateHash, cred.passwordHash);
     valid = userOk && passOk;
@@ -3747,6 +3838,299 @@ app.post('/api/admin/logout', (req, res) => {
     adminSessions.delete(header.slice(7).trim());
   }
   res.json({ status: 'success' });
+});
+
+// Admin security settings: fetch status & question prompts (never answer hashes)
+app.get('/api/admin/security', requireAdmin, (req, res) => {
+  const envCreds = getEnvAdminCreds();
+  const session = extractAdminSession(req);
+  const source: 'env' | 'setup' = envCreds ? 'env' : 'setup';
+  const username = envCreds
+    ? envCreds.username
+    : adminStore.adminCredential?.username ?? session?.username ?? 'admin';
+
+  res.json({
+    status: 'success',
+    data: {
+      username,
+      source,
+      canEditCredentials: source !== 'env',
+      hasSecurityQuestions: adminStore.adminSecurityQuestions.length > 0,
+      questions: adminStore.adminSecurityQuestions.map((q) => ({
+        id: q.id,
+        question: q.question,
+      })),
+      updatedAt: adminStore.adminCredential?.updatedAt ?? adminStore.adminCredential?.createdAt ?? null,
+    },
+  });
+});
+
+// Admin security settings: set or update security questions
+app.post('/api/admin/security/questions', requireAdmin, (req, res) => {
+  const ip = `secq:${String(req.ip || req.socket.remoteAddress || 'unknown')}`;
+  if (!checkLoginRateLimit(ip)) {
+    res.status(429).json({
+      status: 'error',
+      message: 'Too many attempts. Please wait a minute and try again.',
+    });
+    return;
+  }
+
+  if (getEnvAdminCreds()) {
+    res.status(409).json({
+      status: 'error',
+      message: 'Admin credentials are managed by server environment variables.',
+    });
+    return;
+  }
+
+  const currentPassword = String(req.body?.currentPassword ?? '');
+  if (!currentPassword || !verifyCurrentAdminPassword(currentPassword)) {
+    res.status(403).json({
+      status: 'error',
+      code: 'INVALID_CREDENTIALS',
+      message: 'Current password is incorrect.',
+    });
+    return;
+  }
+
+  // If questions are already configured, verify existing answers before replacing them
+  if (adminStore.adminSecurityQuestions.length > 0) {
+    const check = verifySecurityAnswers(req.body?.existingAnswers);
+    if (!check.ok) {
+      res.status(403).json({
+        status: 'error',
+        code: 'INVALID_SECURITY_ANSWERS',
+        message: check.error || 'Existing security question answers are incorrect.',
+      });
+      return;
+    }
+  }
+
+  const rawQuestions = req.body?.questions;
+  if (!Array.isArray(rawQuestions) || rawQuestions.length < 2 || rawQuestions.length > 5) {
+    res.status(400).json({
+      status: 'error',
+      message: 'Please set between 2 and 5 security questions.',
+    });
+    return;
+  }
+
+  const normalizedPrompts = new Set<string>();
+  const savedQuestions: AdminSecurityQuestionHash[] = [];
+
+  for (let i = 0; i < rawQuestions.length; i += 1) {
+    const item = rawQuestions[i] as { question?: unknown; answer?: unknown };
+    const question = String(item?.question ?? '').trim().slice(0, 160);
+    const answerNorm = normalizeSecurityAnswer(String(item?.answer ?? ''));
+
+    if (question.length < 5) {
+      res.status(400).json({
+        status: 'error',
+        message: `Security question ${i + 1} must be at least 5 characters.`,
+      });
+      return;
+    }
+    if (answerNorm.length < 2 || answerNorm.length > 120) {
+      res.status(400).json({
+        status: 'error',
+        message: `Answer for question ${i + 1} must be between 2 and 120 characters.`,
+      });
+      return;
+    }
+    const promptKey = question.toLowerCase();
+    if (normalizedPrompts.has(promptKey)) {
+      res.status(400).json({
+        status: 'error',
+        message: 'Each security question must be different.',
+      });
+      return;
+    }
+    normalizedPrompts.add(promptKey);
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    savedQuestions.push({
+      id: `sq_${i + 1}_${crypto.randomBytes(3).toString('hex')}`,
+      question,
+      salt,
+      answerHash: hashPassword(answerNorm, salt, 'pbkdf2-sha256'),
+      algo: 'pbkdf2-sha256',
+    });
+  }
+
+  adminStore.adminSecurityQuestions = savedQuestions;
+  saveAdminStore();
+
+  res.json({
+    status: 'success',
+    data: {
+      hasSecurityQuestions: true,
+      questions: savedQuestions.map((q) => ({ id: q.id, question: q.question })),
+    },
+  });
+});
+
+// Admin security settings: change username (requires current password)
+app.patch('/api/admin/security/username', requireAdmin, (req, res) => {
+  const ip = `secu:${String(req.ip || req.socket.remoteAddress || 'unknown')}`;
+  if (!checkLoginRateLimit(ip)) {
+    res.status(429).json({
+      status: 'error',
+      message: 'Too many attempts. Please wait a minute and try again.',
+    });
+    return;
+  }
+
+  if (getEnvAdminCreds() || !adminStore.adminCredential) {
+    res.status(409).json({
+      status: 'error',
+      message: 'Admin credentials are managed by server environment variables.',
+    });
+    return;
+  }
+
+  const newUsername = String(req.body?.newUsername ?? '').trim();
+  const currentPassword = String(req.body?.currentPassword ?? '');
+
+  if (newUsername.length < 2 || newUsername.length > 64) {
+    res.status(400).json({
+      status: 'error',
+      message: 'New username must be between 2 and 64 characters.',
+    });
+    return;
+  }
+  if (!currentPassword || !verifyCurrentAdminPassword(currentPassword)) {
+    res.status(403).json({
+      status: 'error',
+      code: 'INVALID_CREDENTIALS',
+      message: 'Current password is incorrect.',
+    });
+    return;
+  }
+
+  adminStore.adminCredential = {
+    ...adminStore.adminCredential,
+    username: newUsername,
+    updatedAt: new Date().toISOString(),
+  };
+  saveAdminStore();
+
+  // Keep active admin sessions in sync with the new username
+  for (const [tok, sess] of adminSessions.entries()) {
+    adminSessions.set(tok, { ...sess, username: newUsername });
+  }
+
+  res.json({
+    status: 'success',
+    data: { username: newUsername },
+  });
+});
+
+// Admin security settings: change password (requires old password + ALL security questions)
+app.patch('/api/admin/security/password', requireAdmin, (req, res) => {
+  const ip = `secp:${String(req.ip || req.socket.remoteAddress || 'unknown')}`;
+  if (!checkLoginRateLimit(ip)) {
+    res.status(429).json({
+      status: 'error',
+      message: 'Too many attempts. Please wait a minute and try again.',
+    });
+    return;
+  }
+
+  if (getEnvAdminCreds() || !adminStore.adminCredential) {
+    res.status(409).json({
+      status: 'error',
+      message: 'Admin credentials are managed by server environment variables.',
+    });
+    return;
+  }
+
+  if (adminStore.adminSecurityQuestions.length === 0) {
+    res.status(400).json({
+      status: 'error',
+      code: 'SECURITY_QUESTIONS_REQUIRED',
+      message: 'Please set your security questions before changing your password.',
+    });
+    return;
+  }
+
+  const currentPassword = String(req.body?.currentPassword ?? '');
+  const newPassword = String(req.body?.newPassword ?? '');
+
+  if (!currentPassword || !verifyCurrentAdminPassword(currentPassword)) {
+    res.status(403).json({
+      status: 'error',
+      code: 'INVALID_CREDENTIALS',
+      message: 'Old password is incorrect.',
+    });
+    return;
+  }
+
+  const qCheck = verifySecurityAnswers(req.body?.answers);
+  if (!qCheck.ok) {
+    res.status(403).json({
+      status: 'error',
+      code: 'INVALID_SECURITY_ANSWERS',
+      message: qCheck.error || 'One or more security question answers are incorrect.',
+    });
+    return;
+  }
+
+  if (newPassword.length < 6 || newPassword.length > 128) {
+    res.status(400).json({
+      status: 'error',
+      message: 'New password must be between 6 and 128 characters.',
+    });
+    return;
+  }
+  if (timingSafeEqualStr(newPassword, currentPassword)) {
+    res.status(400).json({
+      status: 'error',
+      message: 'New password must be different from your old password.',
+    });
+    return;
+  }
+
+  const salt = crypto.randomBytes(16).toString('hex');
+  const passwordHash = hashPassword(newPassword, salt, 'pbkdf2-sha256');
+  const username = adminStore.adminCredential.username;
+
+  adminStore.adminCredential = {
+    ...adminStore.adminCredential,
+    salt,
+    passwordHash,
+    algo: 'pbkdf2-sha256',
+    updatedAt: new Date().toISOString(),
+  };
+  saveAdminStore();
+
+  // Revoke all other active sessions, while giving caller token a brief 15s grace window so
+  // in-flight dashboard polls don't trigger a false logout before client switches to nextToken.
+  const authHeader = String(req.headers.authorization ?? '').trim();
+  const callerToken = authHeader.toLowerCase().startsWith('bearer ')
+    ? authHeader.slice(7).trim()
+    : '';
+  for (const [tok, sess] of adminSessions.entries()) {
+    if (tok === callerToken) {
+      adminSessions.set(tok, {
+        ...sess,
+        expiresAt: Math.min(sess.expiresAt, Date.now() + 15_000),
+      });
+    } else {
+      adminSessions.delete(tok);
+    }
+  }
+
+  const nextToken = crypto.randomBytes(32).toString('hex');
+  adminSessions.set(nextToken, {
+    username,
+    expiresAt: Date.now() + ADMIN_SESSION_TTL_MS,
+  });
+
+  res.json({
+    status: 'success',
+    data: { token: nextToken, username },
+  });
 });
 
 // Admin: list every account with totals
@@ -4032,14 +4416,27 @@ app.post('/api/admin/messages/:accountId/reply', requireAdmin, (req, res) => {
   for (const m of adminStore.messages[accountId]) {
     if (m.from === 'user') m.readByAdmin = true;
   }
+  const rawId = typeof req.body?.id === 'string' ? req.body.id.trim() : '';
+  const validClientId = /^[a-zA-Z0-9_-]{1,120}$/.test(rawId) ? rawId : '';
+  const existingReply = validClientId
+    ? adminStore.messages[accountId].find((m) => m.id === validClientId)
+    : undefined;
+  if (existingReply) {
+    res.status(200).json({ status: 'success', data: existingReply });
+    return;
+  }
+
   const reply: StoredSupportMessage = {
-    id: `adm_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    id: validClientId || `adm_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
     from: 'admin',
     text,
     createdAt: new Date().toISOString(),
     readByAdmin: true,
   };
   adminStore.messages[accountId].push(reply);
+  if (adminStore.messages[accountId].length > 500) {
+    adminStore.messages[accountId] = adminStore.messages[accountId].slice(-500);
+  }
   saveAdminStore();
 
   res.status(201).json({ status: 'success', data: reply });
@@ -4051,6 +4448,13 @@ app.post('/api/admin/messages/:accountId/read', requireAdmin, (req, res) => {
   for (const m of msgs) {
     if (m.from === 'user') m.readByAdmin = true;
   }
+  saveAdminStore();
+  res.json({ status: 'success' });
+});
+
+app.delete('/api/admin/messages/:accountId', requireAdmin, (req, res) => {
+  const accountId = sanitizeAccountId(req.params.accountId);
+  delete adminStore.messages[accountId];
   saveAdminStore();
   res.json({ status: 'success' });
 });

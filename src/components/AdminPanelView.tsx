@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Coins,
   Database,
+  KeyRound,
   Loader2,
   Lock,
   LogOut,
@@ -26,18 +27,29 @@ import {
   Users,
   Wallet,
 } from 'lucide-react';
+import { AdminSecurityTab } from './AdminSecurityTab';
+import { BUNDLE_PLANS } from '../data/catalog';
 import { DeliveryTrackerData, formatNetworkCode } from '../lib/datamartApi';
+import {
+  constantTimeEqualHex,
+  generateSaltHex,
+  hashPbkdf2Sha256,
+} from '../lib/cryptoHash';
 import { formatRelativeTime } from '../lib/timeAgo';
 import {
   BroadcastNotification,
   checkIsFirebaseAdmin,
+  clearSupportThreadInFirebase,
   createBroadcastNotificationInFirebase,
   deleteBroadcastNotificationInFirebase,
+  FirebaseAdminAuthConfig,
   getCurrentFirebaseUid,
+  loadAdminAuthConfigFromFirebase,
   loadAllFirebaseAccounts,
   loadFirebaseAccountDetail,
   loadGlobalPricingFromFirebase,
   markSupportThreadReadInFirebase,
+  saveAdminAuthConfigToFirebase,
   saveGlobalPricingToFirebase,
   sendSupportMessageToFirebase,
   subscribeAllSupportThreads,
@@ -45,6 +57,8 @@ import {
   subscribeSupportMessages,
   updateOrderStatusInFirebase,
 } from '../lib/firebaseSync';
+
+const FIREBASE_SESSION_TOKEN = '__FIREBASE_ADMIN_SESSION__';
 
 const ORDER_STATUS_OPTIONS = [
   'Pending',
@@ -148,7 +162,7 @@ interface AdminPanelViewProps {
   onOrderStatusChanged?: () => void;
 }
 
-type AdminTab = 'accounts' | 'messages' | 'notifications' | 'pricing' | 'tracker';
+type AdminTab = 'accounts' | 'messages' | 'notifications' | 'pricing' | 'tracker' | 'security';
 
 function formatDateTime(iso: string) {
   const dt = new Date(iso);
@@ -173,10 +187,13 @@ export function AdminPanelView({
 }: AdminPanelViewProps) {
   // Token kept strictly in React memory (never persisted in browser storage)
   const [token, setToken] = useState<string | null>(null);
+  const tokenRef = useRef<string | null>(null);
   const [adminUser, setAdminUser] = useState<string>('');
   const [authLoading, setAuthLoading] = useState(true);
   const [requiresSetup, setRequiresSetup] = useState(false);
   const [authSource, setAuthSource] = useState<'env' | 'setup' | 'unconfigured'>('unconfigured');
+  const [backendMode, setBackendMode] = useState<'server' | 'firebase'>('server');
+  const [fbAuthConfig, setFbAuthConfig] = useState<FirebaseAdminAuthConfig | null>(null);
 
   // Login / First-run setup form
   const [usernameInput, setUsernameInput] = useState('');
@@ -220,6 +237,7 @@ export function AdminPanelView({
   const [fbBundleOverrides, setFbBundleOverrides] = useState<Record<string, number>>({});
   const [fbCheckerOverrides, setFbCheckerOverrides] = useState<Record<string, number>>({});
   const serverThreadsRef = useRef<AdminMessageThread[]>([]);
+  const fbThreadsRef = useRef<AdminMessageThread[]>([]);
   const [fbThreadsList, setFbThreadsList] = useState<AdminMessageThread[]>([]);
 
   // Broadcast notifications state
@@ -230,6 +248,16 @@ export function AdminPanelView({
   const [notifDeletingId, setNotifDeletingId] = useState<string | null>(null);
   const [notifError, setNotifError] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [confirmClearChatId, setConfirmClearChatId] = useState<string | null>(null);
+  const [clearingChatId, setClearingChatId] = useState<string | null>(null);
+
+  const applySession = (nextToken: string | null, nextUsername?: string) => {
+    tokenRef.current = nextToken;
+    setToken(nextToken);
+    if (nextUsername !== undefined) {
+      setAdminUser(nextUsername);
+    }
+  };
 
   const flashNotice = (kind: 'ok' | 'err', text: string) => {
     setBannerNotice({ kind, text });
@@ -238,38 +266,183 @@ export function AdminPanelView({
     }, 3500);
   };
 
+  const verifyAgainstFirebaseConfig = async (
+    username: string,
+    password: string,
+    cfg: FirebaseAdminAuthConfig
+  ): Promise<boolean> => {
+    const candidateHash = await hashPbkdf2Sha256(password, cfg.salt);
+    return (
+      username.trim() === cfg.username &&
+      constantTimeEqualHex(candidateHash, cfg.passwordHash)
+    );
+  };
+
+  const syncCredentialsToFirebase = async (
+    username: string,
+    password: string,
+    existingCfg: FirebaseAdminAuthConfig | null
+  ) => {
+    const isAdm = await checkIsFirebaseAdmin().catch(() => false);
+    if (!isAdm) return;
+    const salt = generateSaltHex(16);
+    const passwordHash = await hashPbkdf2Sha256(password, salt);
+    const saved = await saveAdminAuthConfigToFirebase({
+      username,
+      salt,
+      passwordHash,
+      securityQuestions: existingCfg?.securityQuestions ?? [],
+    });
+    if (saved.ok && saved.data) {
+      setFbAuthConfig(saved.data);
+      setFbAdminStatus('connected');
+    }
+  };
+
+  const isServerSessionActive = () =>
+    backendMode === 'server' &&
+    Boolean(tokenRef.current) &&
+    tokenRef.current !== FIREBASE_SESSION_TOKEN;
+
   const adminFetch = async (url: string, options: RequestInit = {}) => {
+    const sentToken = tokenRef.current;
+    if (backendMode === 'firebase' || sentToken === FIREBASE_SESSION_TOKEN) {
+      return new Response(
+        JSON.stringify({ status: 'error', message: 'Running in Firebase Admin mode.' }),
+        { status: 503, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
     const headers: Record<string, string> = {
       ...(options.body ? { 'Content-Type': 'application/json' } : {}),
       ...(options.headers as Record<string, string> | undefined),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(sentToken ? { Authorization: `Bearer ${sentToken}` } : {}),
     };
     const res = await fetch(url, { ...options, headers });
     if (res.status === 401) {
-      setToken(null);
-      setAdminUser('');
-      setAuthError('Your admin session expired. Please sign in again.');
+      const errBody = (await res
+        .clone()
+        .json()
+        .catch(() => null)) as { code?: string } | null;
+      if (
+        sentToken &&
+        sentToken === tokenRef.current &&
+        errBody?.code === 'ADMIN_UNAUTHORIZED'
+      ) {
+        applySession(null, '');
+        setAuthError('Your admin session expired. Please sign in again.');
+      }
     }
     return res;
   };
 
+  const fetchAuthStatusWithRetry = async () => {
+    const attemptFetch = async () => {
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 5500);
+      try {
+        const res = await fetch('/api/admin/auth-status', {
+          signal: controller.signal,
+          cache: 'no-store',
+        });
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok || !ct.includes('application/json')) {
+          return null;
+        }
+        const json = (await res.json()) as {
+          status?: 'success' | 'error';
+          data?: {
+            requiresSetup: boolean;
+            source: 'env' | 'setup' | 'unconfigured';
+          };
+        };
+        if (json.status === 'success' && json.data) {
+          return json.data;
+        }
+        return null;
+      } catch {
+        return null;
+      } finally {
+        window.clearTimeout(timeoutId);
+      }
+    };
+
+    const first = await attemptFetch();
+    if (first) return first;
+    await new Promise((resolve) => window.setTimeout(resolve, 700));
+    return attemptFetch();
+  };
+
   const checkAuthStatus = async () => {
     setAuthLoading(true);
+    setAuthError('');
     try {
-      const res = await fetch('/api/admin/auth-status');
-      const json = (await res.json()) as {
-        status: 'success' | 'error';
-        data?: {
-          requiresSetup: boolean;
-          source: 'env' | 'setup' | 'unconfigured';
-        };
-      };
-      if (json.status === 'success' && json.data) {
-        setRequiresSetup(json.data.requiresSetup);
-        setAuthSource(json.data.source);
+      const [serverData, isAdm] = await Promise.all([
+        fetchAuthStatusWithRetry(),
+        checkIsFirebaseAdmin().catch(() => false),
+      ]);
+
+      const fbRes = isAdm
+        ? await loadAdminAuthConfigFromFirebase().catch(() => ({
+            ok: false as const,
+            data: null,
+            permissionDenied: true,
+            error: 'Could not read Firebase admin config.',
+          }))
+        : null;
+
+      if (fbRes?.ok && fbRes.data) {
+        setFbAuthConfig(fbRes.data);
+        setFbAdminStatus('connected');
+      } else if (fbRes?.permissionDenied) {
+        setFbAdminStatus('needs_setup');
+      } else if (isAdm) {
+        setFbAdminStatus('connected');
       }
-    } catch {
-      setAuthError('Could not reach admin server.');
+
+      if (serverData) {
+        setBackendMode('server');
+        if (serverData.requiresSetup && fbRes?.ok && fbRes.data) {
+          setRequiresSetup(false);
+          setAuthSource('setup');
+        } else {
+          setRequiresSetup(serverData.requiresSetup);
+          setAuthSource(serverData.source);
+        }
+        return;
+      }
+
+      // Server unreachable (mobile deployment, cold start timeout, or static hosting)
+      if (isAdm) {
+        if (fbRes?.ok && fbRes.data) {
+          setBackendMode('firebase');
+          setFbAuthConfig(fbRes.data);
+          setRequiresSetup(false);
+          setAuthSource('setup');
+          setAuthError('');
+          return;
+        }
+        if (fbRes?.ok && !fbRes.data) {
+          setBackendMode('firebase');
+          setFbAuthConfig(null);
+          setRequiresSetup(true);
+          setAuthSource('unconfigured');
+          setAuthError('');
+          return;
+        }
+        setAuthError(
+          fbRes?.permissionDenied
+            ? 'Could not reach admin server, and Firebase Admin Auth needs the updated firestore.rules published (including /appConfig/adminAuth).'
+            : fbRes?.error || 'Could not reach admin server or Firebase Admin Auth.'
+        );
+        return;
+      }
+
+      const signedInUid = getCurrentFirebaseUid();
+      setAuthError(
+        signedInUid
+          ? 'Could not reach admin server, and this Firebase account is not linked as an Admin (or firestore.rules needs publishing). Check your connection or tap Retry Connection.'
+          : 'Could not reach admin server. Sign in on the storefront with your GigaMart admin Google/email account first for mobile access, or tap Retry Connection.'
+      );
     } finally {
       setAuthLoading(false);
     }
@@ -277,12 +450,15 @@ export function AdminPanelView({
 
   useEffect(() => {
     void checkAuthStatus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const loadAccounts = async () => {
-    if (!token) return;
+    if (!tokenRef.current) return;
     const [serverRes, fbRes] = await Promise.all([
-      adminFetch('/api/admin/accounts').catch(() => null),
+      isServerSessionActive()
+        ? adminFetch('/api/admin/accounts').catch(() => null)
+        : Promise.resolve(null),
       loadAllFirebaseAccounts().catch(() => ({ ok: false as const, permissionDenied: true })),
     ]);
 
@@ -323,11 +499,13 @@ export function AdminPanelView({
   };
 
   const loadAccountDetail = async (id: string) => {
-    if (!token || !id) return;
+    if (!tokenRef.current || !id) return;
     setDetailLoading(true);
     try {
       const [serverRes, fbRes] = await Promise.all([
-        adminFetch(`/api/admin/accounts/${encodeURIComponent(id)}`).catch(() => null),
+        isServerSessionActive()
+          ? adminFetch(`/api/admin/accounts/${encodeURIComponent(id)}`).catch(() => null)
+          : Promise.resolve(null),
         loadFirebaseAccountDetail(id).catch(() => ({ ok: false as const, permissionDenied: true })),
       ]);
 
@@ -426,55 +604,130 @@ export function AdminPanelView({
   };
 
   const mergeThreadLists = (srv: AdminMessageThread[], fb: AdminMessageThread[]) => {
-    const map = new Map<string, AdminMessageThread>();
-    for (const t of srv) map.set(t.accountId, t);
-    for (const ft of fb) {
-      const prev = map.get(ft.accountId);
-      if (!prev) {
-        map.set(ft.accountId, ft);
-      } else {
-        const msgMap = new Map<string, AdminMessage>();
-        for (const m of prev.messages) msgMap.set(m.id, m);
-        for (const m of ft.messages) msgMap.set(m.id, m);
-        const combined = Array.from(msgMap.values()).sort(
-          (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)
-        );
-        const lastMessage = combined[combined.length - 1] ?? ft.lastMessage;
-        map.set(ft.accountId, {
-          ...prev,
-          name: ft.name || prev.name,
-          email: ft.email || prev.email,
-          phone: ft.phone || prev.phone,
-          unreadCount: Math.max(ft.unreadCount, prev.unreadCount),
-          totalCount: Math.max(combined.length, ft.totalCount, prev.totalCount),
-          lastMessage,
-          messages: combined,
-        });
+    setThreads((prevThreads) => {
+      const prevById = new Map<string, AdminMessageThread>();
+      for (const p of prevThreads) prevById.set(p.accountId, p);
+
+      const map = new Map<string, AdminMessageThread>();
+      for (const t of srv) {
+        const existingPrev = prevById.get(t.accountId);
+        if (!existingPrev) {
+          map.set(t.accountId, t);
+        } else {
+          const msgMap = new Map<string, AdminMessage>();
+          for (const m of existingPrev.messages) msgMap.set(m.id, m);
+          for (const m of t.messages) msgMap.set(m.id, m);
+          const combined = Array.from(msgMap.values()).sort(
+            (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)
+          );
+          const prevLastMs = Date.parse(existingPrev.lastMessage?.createdAt || '') || 0;
+          const srvLastMs = Date.parse(t.lastMessage?.createdAt || '') || 0;
+          const latestMsg =
+            combined[combined.length - 1] ??
+            (prevLastMs > srvLastMs ? existingPrev.lastMessage : t.lastMessage);
+          map.set(t.accountId, {
+            ...existingPrev,
+            ...t,
+            unreadCount: Math.max(t.unreadCount, existingPrev.unreadCount),
+            totalCount: Math.max(combined.length, t.totalCount, existingPrev.totalCount),
+            lastMessage: latestMsg,
+            messages: combined,
+          });
+        }
       }
-    }
-    const list = Array.from(map.values()).sort(
-      (a, b) =>
-        Date.parse(b.lastMessage?.createdAt || '') -
-        Date.parse(a.lastMessage?.createdAt || '')
-    );
-    setThreads(list);
+
+      for (const ft of fb) {
+        const base = map.get(ft.accountId) ?? prevById.get(ft.accountId);
+        if (!base) {
+          map.set(ft.accountId, ft);
+        } else {
+          const msgMap = new Map<string, AdminMessage>();
+          for (const m of base.messages) msgMap.set(m.id, m);
+          for (const m of ft.messages) msgMap.set(m.id, m);
+          const combined = Array.from(msgMap.values()).sort(
+            (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)
+          );
+          const baseLastMs = Date.parse(base.lastMessage?.createdAt || '') || 0;
+          const fbLastMs = Date.parse(ft.lastMessage?.createdAt || '') || 0;
+          const latestCombined = combined[combined.length - 1];
+          const latestCombinedMs = Date.parse(latestCombined?.createdAt || '') || 0;
+          const lastMessage =
+            fbLastMs >= baseLastMs && fbLastMs >= latestCombinedMs
+              ? ft.lastMessage
+              : latestCombined ?? (fbLastMs >= baseLastMs ? ft.lastMessage : base.lastMessage);
+
+          map.set(ft.accountId, {
+            ...base,
+            name: ft.name || base.name,
+            email: ft.email || base.email,
+            phone: ft.phone || base.phone,
+            unreadCount: ft.unreadCount,
+            totalCount: Math.max(combined.length, ft.totalCount, base.totalCount),
+            lastMessage,
+            messages: combined,
+          });
+        }
+      }
+
+      return Array.from(map.values()).sort(
+        (a, b) =>
+          (Date.parse(b.lastMessage?.createdAt || '') || 0) -
+          (Date.parse(a.lastMessage?.createdAt || '') || 0)
+      );
+    });
   };
 
   const loadMessages = async () => {
-    if (!token) return;
+    if (!isServerSessionActive()) return;
     const res = await adminFetch('/api/admin/messages').catch(() => null);
     if (!res || !res.ok) return;
     const json = (await res.json()) as { status: string; data?: AdminMessageThread[] };
     if (json.status === 'success' && Array.isArray(json.data)) {
       serverThreadsRef.current = json.data;
-      mergeThreadLists(json.data, fbThreadsList);
+      mergeThreadLists(json.data, fbThreadsRef.current);
     }
   };
 
+  const applyCatalogPricing = (
+    rawBundles: AdminBundlePriceRow[],
+    rawCheckers: AdminCheckerPriceRow[],
+    fbBundles: Record<string, number>,
+    fbCheckers: Record<string, number>
+  ) => {
+    const nextBundles = rawBundles.map((b) => {
+      const fbPrice = fbBundles[b.key];
+      if (typeof fbPrice === 'number' && Number.isFinite(fbPrice) && fbPrice > 0) {
+        return { ...b, effectivePrice: fbPrice, customOverride: fbPrice };
+      }
+      return b;
+    });
+    const nextCheckers = rawCheckers.map((c) => {
+      const fbPrice = fbCheckers[c.name.toUpperCase()] ?? fbCheckers[c.name];
+      if (typeof fbPrice === 'number' && Number.isFinite(fbPrice) && fbPrice > 0) {
+        return { ...c, effectivePrice: fbPrice, customOverride: fbPrice };
+      }
+      return c;
+    });
+    setBundles(nextBundles);
+    setCheckers(nextCheckers);
+    const bDrafts: Record<string, string> = {};
+    for (const b of nextBundles) {
+      bDrafts[b.key] = String(b.effectivePrice);
+    }
+    setBundleDrafts(bDrafts);
+    const cDrafts: Record<string, string> = {};
+    for (const c of nextCheckers) {
+      cDrafts[c.name] = String(c.effectivePrice);
+    }
+    setCheckerDrafts(cDrafts);
+  };
+
   const loadPricing = async () => {
-    if (!token) return;
+    if (!tokenRef.current) return;
     const [res, fbPricingRes] = await Promise.all([
-      adminFetch('/api/admin/pricing').catch(() => null),
+      isServerSessionActive()
+        ? adminFetch('/api/admin/pricing').catch(() => null)
+        : Promise.resolve(null),
       loadGlobalPricingFromFirebase().catch(() => ({ ok: false as const })),
     ]);
 
@@ -483,43 +736,52 @@ export function AdminPanelView({
     setFbBundleOverrides(fbBundles);
     setFbCheckerOverrides(fbCheckers);
 
-    if (!res || !res.ok) return;
-    const json = (await res.json()) as {
-      status: string;
-      data?: { bundles: AdminBundlePriceRow[]; checkers: AdminCheckerPriceRow[] };
-    };
-    if (json.status === 'success' && json.data) {
-      const nextBundles = json.data.bundles.map((b) => {
-        const fbPrice = fbBundles[b.key];
-        if (typeof fbPrice === 'number' && Number.isFinite(fbPrice) && fbPrice > 0) {
-          return { ...b, effectivePrice: fbPrice, customOverride: fbPrice };
-        }
-        return b;
-      });
-      const nextCheckers = json.data.checkers.map((c) => {
-        const fbPrice = fbCheckers[c.name.toUpperCase()] ?? fbCheckers[c.name];
-        if (typeof fbPrice === 'number' && Number.isFinite(fbPrice) && fbPrice > 0) {
-          return { ...c, effectivePrice: fbPrice, customOverride: fbPrice };
-        }
-        return c;
-      });
-      setBundles(nextBundles);
-      setCheckers(nextCheckers);
-      const bDrafts: Record<string, string> = {};
-      for (const b of nextBundles) {
-        bDrafts[b.key] = String(b.effectivePrice);
+    if (res && res.ok) {
+      const json = (await res.json().catch(() => null)) as {
+        status?: string;
+        data?: { bundles: AdminBundlePriceRow[]; checkers: AdminCheckerPriceRow[] };
+      } | null;
+      if (json?.status === 'success' && json.data) {
+        applyCatalogPricing(json.data.bundles, json.data.checkers, fbBundles, fbCheckers);
+        return;
       }
-      setBundleDrafts(bDrafts);
-      const cDrafts: Record<string, string> = {};
-      for (const c of nextCheckers) {
-        cDrafts[c.name] = String(c.effectivePrice);
-      }
-      setCheckerDrafts(cDrafts);
     }
+
+    // Fallback catalog pricing when running in Firebase mode
+    const fallbackBundles: AdminBundlePriceRow[] = BUNDLE_PLANS.filter(
+      (p): p is typeof p & { network: 'MTN' | 'ATigo' | 'Telecel' } =>
+        p.network === 'MTN' || p.network === 'ATigo' || p.network === 'Telecel'
+    ).map((p) => {
+      const key = `${p.network.toUpperCase()}:${p.gb}`;
+      return {
+        key,
+        network: p.network,
+        gb: p.gb,
+        wholesalePrice: Number((p.price / 1.07).toFixed(2)),
+        effectivePrice: p.price,
+        customOverride: null,
+      };
+    });
+    const fallbackCheckers: AdminCheckerPriceRow[] = ['BECE', 'WAEC'].map((name) => ({
+      name,
+      description: `${name} result checker`,
+      basePrice: 15.7,
+      effectivePrice: 15.7,
+      customOverride: null,
+      inStock: true,
+      stockCount: 1,
+    }));
+    applyCatalogPricing(fallbackBundles, fallbackCheckers, fbBundles, fbCheckers);
   };
 
   const loadTracker = async () => {
-    if (!token) return;
+    if (!tokenRef.current) return;
+    if (!isServerSessionActive()) {
+      setTrackerError(
+        'Delivery Tracker requires direct server connection. Accounts, Messages, Notifications, Pricing, and Security are all live via Firebase.'
+      );
+      return;
+    }
     setTrackerError('');
     try {
       const res = await adminFetch('/api/admin/delivery-tracker');
@@ -571,7 +833,7 @@ export function AdminPanelView({
           unreadCount: ft.unreadForAdmin,
           totalCount: ft.messageCount,
           lastMessage: {
-            id: `last-${ft.accountId}`,
+            id: `last-${ft.accountId}-${Date.parse(ft.updatedAtIso) || 0}`,
             from: ft.lastSender,
             text: ft.lastMessage,
             createdAt: ft.updatedAtIso,
@@ -579,6 +841,7 @@ export function AdminPanelView({
           },
           messages: [],
         }));
+        fbThreadsRef.current = mapped;
         setFbThreadsList(mapped);
         mergeThreadLists(serverThreadsRef.current, mapped);
       },
@@ -606,17 +869,25 @@ export function AdminPanelView({
       }
     );
 
-    const interval = window.setInterval(() => {
-      if (!document.hidden) {
-        setNowMs(Date.now());
-        void loadAccounts();
-        void loadMessages();
-        if (activeTab === 'tracker') void loadTracker();
-      }
-    }, 20_000);
     return () => {
       unsubThreads();
       unsubNotifs();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token]);
+
+  useEffect(() => {
+    if (!token) return;
+    const pollMs = activeTab === 'messages' ? 4_000 : 12_000;
+    const interval = window.setInterval(() => {
+      if (!document.hidden) {
+        setNowMs(Date.now());
+        void loadMessages();
+        if (activeTab === 'accounts') void loadAccounts();
+        if (activeTab === 'tracker') void loadTracker();
+      }
+    }, pollMs);
+    return () => {
       window.clearInterval(interval);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -743,34 +1014,149 @@ export function AdminPanelView({
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError('');
+    const trimmedUsername = usernameInput.trim();
+    if (!trimmedUsername || trimmedUsername.length < 2) {
+      setAuthError('Enter a valid admin username (at least 2 characters).');
+      return;
+    }
     if (requiresSetup && passwordInput !== confirmPasswordInput) {
       setAuthError('Passwords do not match.');
       return;
     }
     setAuthBusy(true);
     try {
+      if (backendMode === 'firebase') {
+        if (requiresSetup) {
+          if (passwordInput.length < 4) {
+            setAuthError('Password must be at least 4 characters.');
+            return;
+          }
+          const salt = generateSaltHex(16);
+          const passwordHash = await hashPbkdf2Sha256(passwordInput, salt);
+          const saved = await saveAdminAuthConfigToFirebase({
+            username: trimmedUsername,
+            salt,
+            passwordHash,
+            securityQuestions: [],
+          });
+          if (!saved.ok || !saved.data) {
+            setAuthError(saved.error || 'Could not save admin login to Firebase.');
+            return;
+          }
+          setFbAuthConfig(saved.data);
+          applySession(FIREBASE_SESSION_TOKEN, saved.data.username);
+          setRequiresSetup(false);
+          setAuthSource('setup');
+          setPasswordInput('');
+          setConfirmPasswordInput('');
+          return;
+        }
+
+        const latestRes = await loadAdminAuthConfigFromFirebase().catch(() => null);
+        const cfg = latestRes?.ok && latestRes.data ? latestRes.data : fbAuthConfig;
+        if (!cfg) {
+          setAuthError('No Firebase admin credentials found. Tap Retry Connection.');
+          return;
+        }
+        const ok = await verifyAgainstFirebaseConfig(trimmedUsername, passwordInput, cfg);
+        if (!ok) {
+          setAuthError('Invalid admin username or password.');
+          return;
+        }
+        setFbAuthConfig(cfg);
+        applySession(FIREBASE_SESSION_TOKEN, cfg.username);
+        setPasswordInput('');
+        setConfirmPasswordInput('');
+        return;
+      }
+
+      // Server mode
       const endpoint = requiresSetup ? '/api/admin/setup' : '/api/admin/login';
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          username: usernameInput.trim(),
+          username: trimmedUsername,
           password: passwordInput,
         }),
-      });
+      }).catch(() => null);
+
+      const ct = res?.headers.get('content-type') || '';
+      if (!res || !ct.includes('application/json')) {
+        // Server unavailable mid-request -> try Firebase Admin Auth fallback
+        const latestRes = await loadAdminAuthConfigFromFirebase().catch(() => null);
+        const cfg = latestRes?.ok && latestRes.data ? latestRes.data : fbAuthConfig;
+        if (cfg && !requiresSetup) {
+          const ok = await verifyAgainstFirebaseConfig(trimmedUsername, passwordInput, cfg);
+          if (!ok) {
+            setAuthError('Invalid admin username or password.');
+            return;
+          }
+          setBackendMode('firebase');
+          setFbAuthConfig(cfg);
+          applySession(FIREBASE_SESSION_TOKEN, cfg.username);
+          setPasswordInput('');
+          setConfirmPasswordInput('');
+          return;
+        }
+        setAuthError('Could not connect to admin server. Tap Retry Connection.');
+        return;
+      }
+
       const json = (await res.json()) as {
         status: 'success' | 'error';
+        code?: string;
         message?: string;
         data?: { token: string; username: string };
       };
+
+      // Fresh container has empty local store while Firebase Admin Auth already exists
+      if (res.status === 409 && json.code === 'ADMIN_SETUP_REQUIRED' && fbAuthConfig) {
+        const ok = await verifyAgainstFirebaseConfig(
+          trimmedUsername,
+          passwordInput,
+          fbAuthConfig
+        );
+        if (!ok) {
+          setAuthError('Invalid admin username or password.');
+          return;
+        }
+        const setupRes = await fetch('/api/admin/setup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: fbAuthConfig.username,
+            password: passwordInput,
+          }),
+        }).catch(() => null);
+        const setupJson = setupRes
+          ? ((await setupRes.json().catch(() => null)) as {
+              status?: string;
+              data?: { token: string; username: string };
+            } | null)
+          : null;
+        if (setupRes?.ok && setupJson?.status === 'success' && setupJson.data) {
+          applySession(setupJson.data.token, setupJson.data.username);
+        } else {
+          setBackendMode('firebase');
+          applySession(FIREBASE_SESSION_TOKEN, fbAuthConfig.username);
+        }
+        setRequiresSetup(false);
+        setAuthSource('setup');
+        setPasswordInput('');
+        setConfirmPasswordInput('');
+        return;
+      }
+
       if (!res.ok || json.status !== 'success' || !json.data) {
         setAuthError(json.message || 'Authentication failed.');
         return;
       }
-      setToken(json.data.token);
-      setAdminUser(json.data.username);
+
+      applySession(json.data.token, json.data.username);
       setRequiresSetup(false);
       setAuthSource(requiresSetup ? 'setup' : authSource);
+      void syncCredentialsToFirebase(json.data.username, passwordInput, fbAuthConfig);
       setPasswordInput('');
       setConfirmPasswordInput('');
     } catch {
@@ -781,14 +1167,14 @@ export function AdminPanelView({
   };
 
   const handleLogout = async () => {
-    if (token) {
+    const activeToken = tokenRef.current;
+    if (isServerSessionActive() && activeToken) {
       await fetch('/api/admin/logout', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
+        headers: { Authorization: `Bearer ${activeToken}` },
       }).catch(() => undefined);
     }
-    setToken(null);
-    setAdminUser('');
+    applySession(null, '');
     setSelectedAccountId(null);
     setSelectedThreadId(null);
   };
@@ -848,20 +1234,22 @@ export function AdminPanelView({
         threads.find((t) => t.accountId === accountId) ??
         accounts.find((a) => a.accountId === accountId);
 
-      const [fbRes, res] = await Promise.all([
-        sendSupportMessageToFirebase({
-          accountId,
-          sender: 'admin',
+      const fbRes = await sendSupportMessageToFirebase({
+        accountId,
+        sender: 'admin',
+        text: trimmed,
+        name: targetMeta?.name,
+        email: targetMeta?.email,
+        phone: targetMeta?.phone,
+      }).catch(() => ({ ok: false as const, permissionDenied: true, data: undefined }));
+
+      const res = await adminFetch(`/api/admin/messages/${encodeURIComponent(accountId)}/reply`, {
+        method: 'POST',
+        body: JSON.stringify({
+          id: fbRes.ok && fbRes.data ? fbRes.data.id : undefined,
           text: trimmed,
-          name: targetMeta?.name,
-          email: targetMeta?.email,
-          phone: targetMeta?.phone,
-        }).catch(() => ({ ok: false as const, permissionDenied: true })),
-        adminFetch(`/api/admin/messages/${encodeURIComponent(accountId)}/reply`, {
-          method: 'POST',
-          body: JSON.stringify({ text: trimmed }),
         }),
-      ]);
+      }).catch(() => null);
 
       if (fbRes.ok) {
         setFbAdminStatus('connected');
@@ -869,7 +1257,7 @@ export function AdminPanelView({
         setFbAdminStatus('needs_setup');
       }
 
-      if (res.ok || fbRes.ok) {
+      if ((res && res.ok) || fbRes.ok) {
         if (fromDetail) setDetailReplyText('');
         else setReplyText('');
         flashNotice(
@@ -894,6 +1282,7 @@ export function AdminPanelView({
 
   const handleOpenThread = async (threadId: string) => {
     setSelectedThreadId(threadId);
+    setConfirmClearChatId(null);
     const thread = threads.find((t) => t.accountId === threadId);
     if (thread && thread.unreadCount > 0) {
       await Promise.all([
@@ -903,6 +1292,54 @@ export function AdminPanelView({
         }).catch(() => null),
       ]);
       await Promise.all([loadMessages(), loadAccounts()]);
+    }
+  };
+
+  const handleClearChat = async (accountId: string) => {
+    setClearingChatId(accountId);
+    try {
+      const [fbRes, srvRes] = await Promise.all([
+        clearSupportThreadInFirebase(accountId),
+        adminFetch(`/api/admin/messages/${encodeURIComponent(accountId)}`, {
+          method: 'DELETE',
+        }).catch(() => null),
+      ]);
+
+      if (!fbRes.ok && fbRes.permissionDenied) {
+        setFbAdminStatus('needs_setup');
+        flashNotice(
+          'err',
+          'Publish the updated firestore.rules (with delete permission on supportThreads) to clear chats from Firebase.'
+        );
+        return;
+      }
+
+      if (!fbRes.ok && !(srvRes && srvRes.ok)) {
+        flashNotice('err', fbRes.error || 'Could not clear chat right now.');
+        return;
+      }
+
+      serverThreadsRef.current = serverThreadsRef.current.filter(
+        (t) => t.accountId !== accountId
+      );
+      fbThreadsRef.current = fbThreadsRef.current.filter(
+        (t) => t.accountId !== accountId
+      );
+      setFbThreadsList((prev) => prev.filter((t) => t.accountId !== accountId));
+      setThreads((prev) => prev.filter((t) => t.accountId !== accountId));
+      setAccountDetail((prev) =>
+        prev && prev.accountId === accountId
+          ? { ...prev, messages: [], messagesCount: 0, unreadMessagesCount: 0 }
+          : prev
+      );
+      if (selectedThreadId === accountId) {
+        setSelectedThreadId(null);
+      }
+      setConfirmClearChatId(null);
+      flashNotice('ok', 'Whole chat cleared permanently.');
+      await loadAccounts();
+    } finally {
+      setClearingChatId(null);
     }
   };
 
@@ -1135,9 +1572,19 @@ export function AdminPanelView({
               )}
 
               {authError && (
-                <div className="flex items-start gap-2 px-3.5 py-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-200">
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
-                  <span>{authError}</span>
+                <div className="rounded-xl bg-rose-500/15 border border-rose-500/30 px-3.5 py-2.5 text-xs text-rose-200 space-y-2">
+                  <div className="flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+                    <span>{authError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void checkAuthStatus()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-[11px] font-bold text-white cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Retry Connection
+                  </button>
                 </div>
               )}
 
@@ -1257,6 +1704,7 @@ export function AdminPanelView({
             { id: 'notifications', label: 'Notifications', icon: Bell, badge: broadcastNotifications.length },
             { id: 'pricing', label: 'Pricing', icon: Coins, badge: 0 },
             { id: 'tracker', label: 'Delivery Tracker', icon: Activity, badge: 0 },
+            { id: 'security', label: 'Security', icon: KeyRound, badge: 0 },
           ] as const
         ).map((tab) => {
           const Icon = tab.icon;
@@ -1605,10 +2053,45 @@ export function AdminPanelView({
 
               {/* Customer Messages inside User Detail Page */}
               <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] overflow-hidden">
-                <div className="px-5 py-4 border-b border-white/[0.08]">
+                <div className="px-5 py-4 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-sm sm:text-base font-extrabold text-white">
                     Support Messages ({accountDetail.messages.length})
                   </h3>
+                  {accountDetail.messages.length > 0 &&
+                    (confirmClearChatId === accountDetail.accountId ? (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={clearingChatId === accountDetail.accountId}
+                          onClick={() => void handleClearChat(accountDetail.accountId)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-500 text-white text-xs font-extrabold hover:bg-rose-600 disabled:opacity-60 cursor-pointer"
+                        >
+                          {clearingChatId === accountDetail.accountId ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="w-3.5 h-3.5" />
+                          )}
+                          Confirm Clear
+                        </button>
+                        <button
+                          type="button"
+                          disabled={clearingChatId === accountDetail.accountId}
+                          onClick={() => setConfirmClearChatId(null)}
+                          className="px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-slate-200 text-xs font-bold cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmClearChatId(accountDetail.accountId)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-200 text-xs font-bold cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Clear Chat
+                      </button>
+                    ))}
                 </div>
 
                 <div className="p-4 space-y-2.5 max-h-[320px] overflow-y-auto">
@@ -1738,16 +2221,52 @@ export function AdminPanelView({
                       {activeThread.phone ? `· ${activeThread.phone}` : ''}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveTab('accounts');
-                      setSelectedAccountId(activeThread.accountId);
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-[#ffc107]/15 border border-[#ffc107]/30 text-[#ffc107] text-xs font-bold hover:bg-[#ffc107]/25 cursor-pointer"
-                  >
-                    View Full Account
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTab('accounts');
+                        setSelectedAccountId(activeThread.accountId);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-[#ffc107]/15 border border-[#ffc107]/30 text-[#ffc107] text-xs font-bold hover:bg-[#ffc107]/25 cursor-pointer"
+                    >
+                      View Full Account
+                    </button>
+                    {confirmClearChatId === activeThread.accountId ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={clearingChatId === activeThread.accountId}
+                          onClick={() => void handleClearChat(activeThread.accountId)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-500 text-white text-xs font-extrabold hover:bg-rose-600 disabled:opacity-60 cursor-pointer"
+                        >
+                          {clearingChatId === activeThread.accountId ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="w-3.5 h-3.5" />
+                          )}
+                          Confirm Clear
+                        </button>
+                        <button
+                          type="button"
+                          disabled={clearingChatId === activeThread.accountId}
+                          onClick={() => setConfirmClearChatId(null)}
+                          className="px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-slate-200 text-xs font-bold cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmClearChatId(activeThread.accountId)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-200 text-xs font-bold cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Clear Chat
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <div className="flex-1 overflow-y-auto p-4 space-y-2.5 max-h-[380px]">
@@ -2258,6 +2777,24 @@ export function AdminPanelView({
             )}
           </section>
         </div>
+      )}
+
+      {/* ============================== SECURITY TAB ============================== */}
+      {activeTab === 'security' && (
+        <AdminSecurityTab
+          adminFetch={adminFetch}
+          backendMode={backendMode}
+          activeUsername={adminUser}
+          onCredentialsChanged={({ username, token: nextToken, fbConfig }) => {
+            if (fbConfig) setFbAuthConfig(fbConfig);
+            if (nextToken) {
+              applySession(nextToken, username ?? adminUser);
+            } else if (username) {
+              setAdminUser(username);
+            }
+          }}
+          onNotice={flashNotice}
+        />
       )}
     </div>
   );
