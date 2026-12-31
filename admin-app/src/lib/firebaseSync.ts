@@ -1422,3 +1422,260 @@ export async function saveAdminAuthConfigToFirebase(params: {
     };
   }
 }
+
+export type VerifiedNetworkName = 'MTN' | 'ATigo' | 'Telecel';
+
+export interface VerifiedNumberRecord {
+  id: string;
+  phone: string;
+  network: VerifiedNetworkName;
+  source: 'admin' | 'delivered';
+  verifiedAtIso: string;
+  verifiedAtMs: number;
+  note?: string;
+  customerName?: string;
+  lastPlan?: string;
+  deliveredCount?: number;
+}
+
+const VERIFIED_NUMBERS_LOCAL_KEY = 'gigamart_admin_verified_numbers_v1';
+
+function normalizeVerifiedPhone(raw: unknown): string {
+  const digits = String(raw ?? '').replace(/\D/g, '');
+  if (digits.startsWith('233') && digits.length === 12) return `0${digits.slice(3)}`;
+  if (digits.length === 9) return `0${digits}`;
+  return digits;
+}
+
+function normalizeVerifiedNetwork(raw: unknown): VerifiedNetworkName | null {
+  const upper = String(raw ?? '').trim().toUpperCase();
+  if (upper === 'MTN' || upper === 'YELLO') return 'MTN';
+  if (upper === 'ATIGO' || upper === 'AT_PREMIUM' || upper === 'AT') return 'ATigo';
+  if (upper === 'TELECEL' || upper === 'VOD' || upper === 'VODAFONE') return 'Telecel';
+  return null;
+}
+
+function makeVerifiedId(network: VerifiedNetworkName, phone: string): string {
+  return `${network}_${phone}`;
+}
+
+function loadLocalVerifiedNumbers(): VerifiedNumberRecord[] {
+  try {
+    const raw = localStorage.getItem(VERIFIED_NUMBERS_LOCAL_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is VerifiedNumberRecord =>
+        Boolean(item) &&
+        typeof item.id === 'string' &&
+        typeof item.phone === 'string' &&
+        /^0\d{9}$/.test(item.phone) &&
+        (item.network === 'MTN' || item.network === 'ATigo' || item.network === 'Telecel')
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalVerifiedNumbers(items: VerifiedNumberRecord[]): void {
+  try {
+    localStorage.setItem(VERIFIED_NUMBERS_LOCAL_KEY, JSON.stringify(items.slice(0, 500)));
+  } catch {
+    // Ignore localStorage quota errors
+  }
+}
+
+export async function loadVerifiedNumbersFromFirebase(): Promise<{
+  items: VerifiedNumberRecord[];
+  permissionDenied: boolean;
+}> {
+  const localManual = loadLocalVerifiedNumbers();
+  const merged = new Map<string, VerifiedNumberRecord>();
+
+  for (const item of localManual) {
+    merged.set(item.id, item);
+  }
+
+  let permissionDenied = false;
+
+  if (!auth.currentUser) {
+    return {
+      items: Array.from(merged.values()).sort((a, b) => b.verifiedAtMs - a.verifiedAtMs),
+      permissionDenied: false,
+    };
+  }
+
+  // 1. Load admin-verified entries stored in Firestore (graceful if rules not yet published)
+  try {
+    const snap = await getDocs(query(collection(db, 'verifiedNumbers'), limit(300)));
+    for (const d of snap.docs) {
+      const data = d.data() as Record<string, unknown>;
+      const phone = normalizeVerifiedPhone(data.phone);
+      const network = normalizeVerifiedNetwork(data.network);
+      if (!network || !/^0\d{9}$/.test(phone)) continue;
+      const id = makeVerifiedId(network, phone);
+      const verifiedAtMs = Number(data.verifiedAtMs ?? 0) || Date.now();
+      const verifiedAtIso = String(
+        data.verifiedAtIso || new Date(verifiedAtMs).toISOString()
+      );
+      merged.set(id, {
+        id,
+        phone,
+        network,
+        source: data.source === 'delivered' ? 'delivered' : 'admin',
+        note: data.note ? String(data.note) : undefined,
+        customerName: data.customerName ? String(data.customerName) : undefined,
+        lastPlan: data.lastPlan ? String(data.lastPlan) : undefined,
+        verifiedAtIso,
+        verifiedAtMs,
+      });
+    }
+  } catch (err) {
+    if (isPermissionDeniedError(err)) {
+      permissionDenied = true;
+    }
+  }
+
+  // 2. Auto-discover delivered customer order numbers from users/{uid}/orders
+  try {
+    const usersSnap = await getDocs(query(collection(db, 'users'), limit(150)));
+    await Promise.all(
+      usersSnap.docs.map(async (userDoc) => {
+        const uData = userDoc.data() as Record<string, unknown>;
+        const customerName = String(uData.name ?? '').trim() || undefined;
+        const ordersSnap = await getDocs(
+          query(collection(db, 'users', userDoc.id, 'orders'), limit(200))
+        ).catch(() => null);
+        if (!ordersSnap) return;
+
+        for (const od of ordersSnap.docs) {
+          const o = od.data() as Record<string, unknown>;
+          const st = String(o.status ?? '').trim().toLowerCase();
+          if (st !== 'delivered' && st !== 'completed') continue;
+          const phone = normalizeVerifiedPhone(o.recipient);
+          const network = normalizeVerifiedNetwork(o.network);
+          if (!network || !/^0\d{9}$/.test(phone)) continue;
+
+          const id = makeVerifiedId(network, phone);
+          const tsIso = String(
+            o.updatedAtIso || o.createdAtIso || new Date().toISOString()
+          );
+          const tsMs = Date.parse(tsIso) || Number(o.createdAtMs ?? 0) || Date.now();
+          const lastPlan = String(o.planLabel || (o.gb ? `${o.gb}GB` : '') || '').trim() || undefined;
+
+          const existing = merged.get(id);
+          if (!existing) {
+            merged.set(id, {
+              id,
+              phone,
+              network,
+              source: 'delivered',
+              verifiedAtIso: tsIso,
+              verifiedAtMs: tsMs,
+              customerName,
+              lastPlan,
+              deliveredCount: 1,
+            });
+          } else {
+            const nextCount = (existing.deliveredCount ?? (existing.source === 'delivered' ? 1 : 0)) + 1;
+            const newer = tsMs >= existing.verifiedAtMs;
+            merged.set(id, {
+              ...existing,
+              source: existing.source === 'admin' ? 'admin' : 'delivered',
+              deliveredCount: nextCount,
+              customerName: existing.customerName || customerName,
+              lastPlan: newer && lastPlan ? lastPlan : existing.lastPlan || lastPlan,
+              verifiedAtIso: newer ? tsIso : existing.verifiedAtIso,
+              verifiedAtMs: newer ? tsMs : existing.verifiedAtMs,
+            });
+          }
+        }
+      })
+    );
+  } catch {
+    // Non-fatal if accounts list unavailable
+  }
+
+  return {
+    items: Array.from(merged.values()).sort((a, b) => b.verifiedAtMs - a.verifiedAtMs),
+    permissionDenied,
+  };
+}
+
+export async function saveVerifiedNumberInFirebase(params: {
+  phone: string;
+  network: VerifiedNetworkName;
+  note?: string;
+}): Promise<FirebaseOpResult<VerifiedNumberRecord>> {
+  const phone = normalizeVerifiedPhone(params.phone);
+  if (!/^0\d{9}$/.test(phone)) {
+    return { ok: false, error: 'Enter a valid 10-digit Ghanaian phone number.' };
+  }
+  const id = makeVerifiedId(params.network, phone);
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const cleanNote = params.note?.trim().slice(0, 240);
+
+  const record: VerifiedNumberRecord = {
+    id,
+    phone,
+    network: params.network,
+    source: 'admin',
+    verifiedAtIso: nowIso,
+    verifiedAtMs: nowMs,
+    ...(cleanNote ? { note: cleanNote } : {}),
+  };
+
+  // Always cache locally so admin sees it right away
+  const existingLocal = loadLocalVerifiedNumbers().filter((item) => item.id !== id);
+  saveLocalVerifiedNumbers([record, ...existingLocal]);
+
+  const uid = auth.currentUser?.uid;
+  if (!uid) {
+    return { ok: true, data: record };
+  }
+
+  try {
+    await setDoc(doc(db, 'verifiedNumbers', id), {
+      id,
+      phone,
+      network: params.network,
+      verifiedBy: uid,
+      source: 'admin',
+      ...(cleanNote ? { note: cleanNote } : {}),
+      verifiedAtIso: nowIso,
+      verifiedAtMs: nowMs,
+      updatedAt: serverTimestamp(),
+    });
+    return { ok: true, data: record };
+  } catch (err) {
+    return {
+      ok: true,
+      data: record,
+      permissionDenied: isPermissionDeniedError(err),
+      error: formatFsError(err, 'Saved locally; publish firestore.rules to sync across devices.'),
+    };
+  }
+}
+
+export async function deleteVerifiedNumberFromFirebase(id: string): Promise<FirebaseOpResult> {
+  const nextLocal = loadLocalVerifiedNumbers().filter((item) => item.id !== id);
+  saveLocalVerifiedNumbers(nextLocal);
+
+  if (!auth.currentUser || !isSafeDocId(id)) {
+    return { ok: true };
+  }
+
+  try {
+    await deleteDoc(doc(db, 'verifiedNumbers', id));
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: true,
+      permissionDenied: isPermissionDeniedError(err),
+      error: formatFsError(err, 'Removed locally.'),
+    };
+  }
+}
+

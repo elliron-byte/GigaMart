@@ -1,17 +1,25 @@
 import { FormEvent, useCallback, useEffect, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
+  Activity,
   AlertCircle,
+  BadgeCheck,
+  Bell,
   Check,
+  Coins,
   Copy,
   Database,
   KeyRound,
   Loader2,
   LogOut,
+  Menu,
+  MessageSquare,
   RefreshCw,
   ShieldAlert,
+  Users,
+  X,
 } from 'lucide-react';
-import { AdminPanelView } from './components/AdminPanelView';
+import { AdminPanelMeta, AdminPanelView, AdminTab } from './components/AdminPanelView';
 import { GigaMartLogo } from './components/BrandLogos';
 import {
   checkIsFirebaseAdmin,
@@ -34,6 +42,15 @@ export function App() {
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState('');
   const [copiedUid, setCopiedUid] = useState(false);
+
+  const [activeTab, setActiveTab] = useState<AdminTab>('accounts');
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [panelMeta, setPanelMeta] = useState<AdminPanelMeta>({
+    accountsCount: 0,
+    unreadMessages: 0,
+    notificationsCount: 0,
+    verifiedCount: 0,
+  });
 
   const verifyAdminRole = useCallback(async (user: User | null) => {
     if (!user) {
@@ -90,6 +107,7 @@ export function App() {
   const handleSignOut = async () => {
     setAuthBusy(true);
     setAuthError('');
+    setDrawerOpen(false);
     try {
       await signOutFirebaseAccount();
       setIsAdmin(false);
@@ -98,11 +116,31 @@ export function App() {
     }
   };
 
+  const drawerItems: Array<{
+    id: AdminTab;
+    label: string;
+    icon: typeof Users;
+    badge: number;
+  }> = [
+    { id: 'accounts', label: 'Accounts', icon: Users, badge: panelMeta.accountsCount },
+    { id: 'messages', label: 'Messages', icon: MessageSquare, badge: panelMeta.unreadMessages },
+    {
+      id: 'notifications',
+      label: 'Notifications',
+      icon: Bell,
+      badge: panelMeta.notificationsCount,
+    },
+    { id: 'pricing', label: 'Pricing', icon: Coins, badge: 0 },
+    { id: 'tracker', label: 'Delivery Tracker', icon: Activity, badge: 0 },
+    { id: 'verify', label: 'Verify Numbers', icon: BadgeCheck, badge: panelMeta.verifiedCount },
+    { id: 'security', label: 'Security', icon: KeyRound, badge: 0 },
+  ];
+
   return (
     <div className="min-h-screen flex flex-col bg-[#09111f] text-slate-100">
       <div className="h-1 dm-rainbow-strip shrink-0" aria-hidden="true" />
 
-      <header className="border-b border-white/[0.08] bg-[#0c1424]/95 backdrop-blur-md">
+      <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#0c1424]/95 backdrop-blur-md">
         <div className="max-w-[1320px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <GigaMartLogo size="sm" />
@@ -117,8 +155,8 @@ export function App() {
           </div>
 
           {authUser && (
-            <div className="flex items-center gap-2.5 min-w-0">
-              <span className="hidden sm:inline-block text-xs text-slate-400 truncate max-w-[220px]">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="hidden md:inline-block text-xs text-slate-400 truncate max-w-[220px]">
                 {authUser.email || authUser.uid}
               </span>
               <button
@@ -128,12 +166,116 @@ export function App() {
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.1] border border-white/10 text-xs font-bold text-slate-200 disabled:opacity-50 cursor-pointer"
               >
                 <LogOut className="w-3.5 h-3.5" />
-                <span>Sign Out</span>
+                <span className="hidden sm:inline">Sign Out</span>
               </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setDrawerOpen(true)}
+                  aria-label="Open admin menu"
+                  className="relative p-2 rounded-xl bg-white/[0.07] hover:bg-white/[0.13] border border-white/12 text-white cursor-pointer"
+                >
+                  <Menu className="w-5 h-5" />
+                  {panelMeta.unreadMessages > 0 && (
+                    <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-rose-500 ring-2 ring-[#0c1424]" />
+                  )}
+                </button>
+              )}
             </div>
           )}
         </div>
       </header>
+
+      {/* Top-corner Three-Bar Menu Drawer */}
+      {drawerOpen && authUser && isAdmin && (
+        <div className="fixed inset-0 z-50 flex justify-end">
+          <div
+            className="fixed inset-0 bg-black/65 backdrop-blur-xs"
+            onClick={() => setDrawerOpen(false)}
+            aria-hidden="true"
+          />
+          <aside
+            aria-label="Admin navigation menu"
+            className="relative z-10 w-[85vw] max-w-[320px] h-full bg-[#0e1729] border-l border-white/10 shadow-2xl flex flex-col"
+          >
+            <div className="h-1 dm-rainbow-strip shrink-0" aria-hidden="true" />
+            <div className="px-4 py-4 border-b border-white/[0.08] flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-sm font-extrabold text-white truncate">Admin Menu</p>
+                <p className="text-[11px] text-slate-400 truncate">
+                  {authUser.email || authUser.uid}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDrawerOpen(false)}
+                aria-label="Close admin menu"
+                className="p-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <nav className="flex-1 overflow-y-auto p-3 space-y-1.5">
+              {drawerItems.map((item) => {
+                const Icon = item.icon;
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveTab(item.id);
+                      setDrawerOpen(false);
+                    }}
+                    className={`w-full px-3.5 py-3 rounded-xl border flex items-center justify-between gap-3 text-left transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-[#ffc107] text-[#0c1424] border-[#ffc107] font-extrabold'
+                        : 'bg-[#141d2e] text-slate-200 border-white/[0.07] hover:bg-white/[0.07] font-bold'
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-2.5 text-sm">
+                      <Icon className="w-4 h-4 shrink-0" />
+                      <span>{item.label}</span>
+                    </span>
+                    {item.badge > 0 && (
+                      <span
+                        className={`px-2 py-0.5 rounded-md text-[11px] font-extrabold tabular-nums ${
+                          item.id === 'messages'
+                            ? active
+                              ? 'bg-[#0c1424] text-[#ffc107]'
+                              : 'bg-rose-500 text-white'
+                            : item.id === 'verify'
+                            ? active
+                              ? 'bg-[#0c1424] text-emerald-300'
+                              : 'bg-emerald-500/20 text-emerald-300'
+                            : active
+                            ? 'bg-[#0c1424]/15 text-[#0c1424]'
+                            : 'bg-white/10 text-slate-300'
+                        }`}
+                      >
+                        {item.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+
+            <div className="p-3 border-t border-white/[0.08]">
+              <button
+                type="button"
+                onClick={() => void handleSignOut()}
+                disabled={authBusy}
+                className="w-full py-2.5 px-3.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs font-extrabold text-rose-200 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+              >
+                <LogOut className="w-4 h-4" />
+                <span>Sign Out of Admin Portal</span>
+              </button>
+            </div>
+          </aside>
+        </div>
+      )}
 
       <main className="flex-1 w-full max-w-[1320px] mx-auto px-4 sm:px-6 py-6">
         {!authReady || checkingAdmin ? (
@@ -345,7 +487,12 @@ export function App() {
             </section>
           </div>
         ) : (
-          <AdminPanelView hideBackButton />
+          <AdminPanelView
+            hideBackButton
+            activeTab={activeTab}
+            onTabChange={setActiveTab}
+            onMetaChange={setPanelMeta}
+          />
         )}
       </main>
 

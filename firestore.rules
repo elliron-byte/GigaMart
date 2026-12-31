@@ -153,6 +153,25 @@ service cloud.firestore {
         && data.updatedAt == request.time;
     }
 
+    function isValidVerifiedNumber(data, entryId) {
+      return data.keys().hasAll(['id', 'phone', 'network', 'verifiedBy', 'source', 'verifiedAtIso', 'verifiedAtMs', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'phone', 'network', 'verifiedBy', 'source', 'note',
+          'customerName', 'lastPlan', 'verifiedAtIso', 'verifiedAtMs', 'updatedAt'
+        ])
+        && data.id == entryId
+        && data.phone is string && data.phone.matches('^0\\d{9}$')
+        && data.network in ['MTN', 'ATigo', 'Telecel']
+        && data.verifiedBy == request.auth.uid
+        && data.source in ['admin', 'delivered']
+        && (!('note' in data) || (data.note is string && data.note.size() <= 240))
+        && (!('customerName' in data) || (data.customerName is string && data.customerName.size() <= 100))
+        && (!('lastPlan' in data) || (data.lastPlan is string && data.lastPlan.size() <= 60))
+        && data.verifiedAtIso is string && data.verifiedAtIso.size() <= 40
+        && data.verifiedAtMs is number && data.verifiedAtMs > 0
+        && data.updatedAt == request.time;
+    }
+
     // Admin roster: managed exclusively in Firebase Console (never writable from clients)
     match /admins/{uid} {
       allow get: if isValidId(uid) && isOwner(uid);
@@ -269,6 +288,13 @@ service cloud.firestore {
         && isAdmin()
         && isValidBroadcastNotification(incoming(), notificationId);
       allow delete: if isValidId(notificationId) && isAdmin();
+    }
+
+    // Admin verified phone numbers directory (admin-only read/write)
+    match /verifiedNumbers/{entryId} {
+      allow get, list: if isValidId(entryId) && isAdmin();
+      allow create, update: if isValidId(entryId) && isAdmin() && isValidVerifiedNumber(incoming(), entryId);
+      allow delete: if isValidId(entryId) && isAdmin();
     }
   }
 }

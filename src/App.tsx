@@ -87,6 +87,7 @@ import {
   HelpModal,
   WhatsAppPopover,
 } from './components/SupportModals';
+import { VerifyNumberModal } from './components/VerifyNumberModal';
 import {
   SecurityModal,
   InfoDocModal,
@@ -317,6 +318,7 @@ export default function App() {
     });
   };
   const [profileOpen, setProfileOpen] = useState(false);
+  const [verifyNumberOpen, setVerifyNumberOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [whatsAppOpen, setWhatsAppOpen] = useState(false);
 
@@ -1986,6 +1988,7 @@ export default function App() {
         }}
         onOpenDeposit={() => openDepositPage()}
         onOpenProfile={() => setProfileOpen(true)}
+        onOpenVerifyNumber={() => setVerifyNumberOpen(true)}
         onOpenHelp={() => setHelpOpen(true)}
         onOpenWhatsApp={() => setWhatsAppOpen((prev) => !prev)}
         notifications={combinedNotifications}
@@ -2037,6 +2040,7 @@ export default function App() {
               onChangeTheme={handleChangeTheme}
               onOpenDeposit={() => openDepositPage()}
               onNavigate={setActiveView}
+              onOpenVerifyNumber={() => setVerifyNumberOpen(true)}
               onOpenHelp={() => setHelpOpen(true)}
             />
 
@@ -2293,6 +2297,16 @@ export default function App() {
           firebaseSyncError={firebaseSyncError}
           onFirebaseSignIn={handleFirebaseSignIn}
           onFirebaseSignOut={handleFirebaseSignOut}
+        />
+      )}
+
+      {verifyNumberOpen && (
+        <VerifyNumberModal
+          onClose={() => setVerifyNumberOpen(false)}
+          onGoToNetwork={(netView) => {
+            navigateToView(netView);
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
         />
       )}
 

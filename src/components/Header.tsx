@@ -16,6 +16,7 @@ import {
   Sun,
   Moon,
   ShieldCheck,
+  SearchCheck,
 } from 'lucide-react';
 import { GigaMartLogo, WhatsAppGlyph } from './BrandLogos';
 import { ActiveView, ColorMode, NotificationItem } from '../types';
@@ -27,6 +28,7 @@ interface HeaderProps {
   onNavigate: (view: ActiveView) => void;
   onOpenDeposit: () => void;
   onOpenProfile: () => void;
+  onOpenVerifyNumber: () => void;
   onOpenHelp: () => void;
   onOpenWhatsApp: () => void;
   notifications: NotificationItem[];
@@ -76,6 +78,7 @@ export function Header({
   onNavigate,
   onOpenDeposit,
   onOpenProfile,
+  onOpenVerifyNumber,
   onOpenHelp,
   onOpenWhatsApp,
   notifications,
@@ -431,6 +434,17 @@ export function Header({
                 >
                   <User className="w-4 h-4 shrink-0" />
                   <span>Profile Settings</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDrawerOpen(false);
+                    onOpenVerifyNumber();
+                  }}
+                  className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-slate-200 hover:bg-white/[0.06] cursor-pointer"
+                >
+                  <SearchCheck className="w-4 h-4 shrink-0" />
+                  <span>Verify Number</span>
                 </button>
                 <button
                   type="button"

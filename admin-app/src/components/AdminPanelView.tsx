@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { TouchEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
   ArrowLeft,
+  BadgeCheck,
   Bell,
   Check,
+  CheckCircle2,
   ChevronRight,
   Coins,
   Database,
@@ -28,7 +30,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { AdminSecurityTab } from './AdminSecurityTab';
-import { BUNDLE_PLANS } from '../data/catalog';
+import { BUNDLE_PLANS, NETWORK_META } from '../data/catalog';
 import { DeliveryTrackerData, formatNetworkCode } from '../lib/datamartApi';
 import {
   constantTimeEqualHex,
@@ -42,20 +44,25 @@ import {
   clearSupportThreadInFirebase,
   createBroadcastNotificationInFirebase,
   deleteBroadcastNotificationInFirebase,
+  deleteVerifiedNumberFromFirebase,
   FirebaseAdminAuthConfig,
   getCurrentFirebaseUid,
   loadAdminAuthConfigFromFirebase,
   loadAllFirebaseAccounts,
   loadFirebaseAccountDetail,
   loadGlobalPricingFromFirebase,
+  loadVerifiedNumbersFromFirebase,
   markSupportThreadReadInFirebase,
   saveAdminAuthConfigToFirebase,
   saveGlobalPricingToFirebase,
+  saveVerifiedNumberInFirebase,
   sendSupportMessageToFirebase,
   subscribeAllSupportThreads,
   subscribeBroadcastNotifications,
   subscribeSupportMessages,
   updateOrderStatusInFirebase,
+  VerifiedNetworkName,
+  VerifiedNumberRecord,
 } from '../lib/firebaseSync';
 
 const FIREBASE_SESSION_TOKEN = '__FIREBASE_ADMIN_SESSION__';
@@ -160,14 +167,52 @@ const API_BASE = String(import.meta.env.VITE_STOREFRONT_API_URL || '')
   .trim()
   .replace(/\/+$/, '');
 
+export type AdminTab =
+  | 'accounts'
+  | 'messages'
+  | 'notifications'
+  | 'pricing'
+  | 'tracker'
+  | 'verify'
+  | 'security';
+
+export const ADMIN_TAB_ORDER: AdminTab[] = [
+  'accounts',
+  'messages',
+  'notifications',
+  'pricing',
+  'tracker',
+  'verify',
+  'security',
+];
+
+export interface AdminPanelMeta {
+  accountsCount: number;
+  unreadMessages: number;
+  notificationsCount: number;
+  verifiedCount: number;
+}
+
 interface AdminPanelViewProps {
   onBack?: () => void;
   onPricingChanged?: () => void;
   onOrderStatusChanged?: () => void;
   hideBackButton?: boolean;
+  activeTab?: AdminTab;
+  onTabChange?: (tab: AdminTab) => void;
+  onMetaChange?: (meta: AdminPanelMeta) => void;
 }
 
-type AdminTab = 'accounts' | 'messages' | 'notifications' | 'pricing' | 'tracker' | 'security';
+function normalizeGhanaPhoneInput(raw: string): string {
+  const digits = raw.replace(/\D/g, '');
+  if (digits.startsWith('233') && digits.length >= 12) {
+    return `0${digits.slice(3, 12)}`;
+  }
+  if (digits.length === 9 && /^[235]/.test(digits)) {
+    return `0${digits}`;
+  }
+  return digits.slice(0, 10);
+}
 
 function formatDateTime(iso: string) {
   const dt = new Date(iso);
@@ -190,6 +235,9 @@ export function AdminPanelView({
   onPricingChanged,
   onOrderStatusChanged,
   hideBackButton = false,
+  activeTab: controlledTab,
+  onTabChange,
+  onMetaChange,
 }: AdminPanelViewProps) {
   // Token kept strictly in React memory (never persisted in browser storage)
   const [token, setToken] = useState<string | null>(null);
@@ -209,7 +257,19 @@ export function AdminPanelView({
   const [authError, setAuthError] = useState('');
 
   // Active tab & selection
-  const [activeTab, setActiveTab] = useState<AdminTab>('accounts');
+  const [internalTab, setInternalTab] = useState<AdminTab>('accounts');
+  const activeTab = controlledTab ?? internalTab;
+  const tabNavRef = useRef<HTMLElement | null>(null);
+  const swipeStartRef = useRef<{ x: number; y: number; at: number; skip: boolean } | null>(null);
+
+  const selectTab = (nextTab: AdminTab) => {
+    if (controlledTab === undefined) {
+      setInternalTab(nextTab);
+    }
+    onTabChange?.(nextTab);
+    if (nextTab !== 'accounts') setSelectedAccountId(null);
+  };
+
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
 
@@ -256,6 +316,26 @@ export function AdminPanelView({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [confirmClearChatId, setConfirmClearChatId] = useState<string | null>(null);
   const [clearingChatId, setClearingChatId] = useState<string | null>(null);
+
+  // Verified numbers directory & verification form state
+  const [verifiedNumbers, setVerifiedNumbers] = useState<VerifiedNumberRecord[]>([]);
+  const [verifiedLoading, setVerifiedLoading] = useState(false);
+  const [verifyNetwork, setVerifyNetwork] = useState<VerifiedNetworkName>('MTN');
+  const [verifyPhoneInput, setVerifyPhoneInput] = useState('');
+  const [verifyNoteInput, setVerifyNoteInput] = useState('');
+  const [verifyingBusy, setVerifyingBusy] = useState(false);
+  const [verifyResult, setVerifyResult] = useState<{
+    status: 'verified' | 'warning' | 'error';
+    phone: string;
+    network: VerifiedNetworkName;
+    title: string;
+    detail: string;
+    canForceSave?: boolean;
+  } | null>(null);
+  const [verifiedSearch, setVerifiedSearch] = useState('');
+  const [verifiedNetworkFilter, setVerifiedNetworkFilter] = useState<'ALL' | VerifiedNetworkName>('ALL');
+  const [verifiedSourceFilter, setVerifiedSourceFilter] = useState<'ALL' | 'delivered' | 'admin'>('ALL');
+  const [removingVerifiedId, setRemovingVerifiedId] = useState<string | null>(null);
 
   const applySession = (nextToken: string | null, nextUsername?: string) => {
     tokenRef.current = nextToken;
@@ -810,6 +890,17 @@ export function AdminPanelView({
     }
   };
 
+  const loadVerifiedNumbers = async () => {
+    if (!tokenRef.current) return;
+    setVerifiedLoading(true);
+    try {
+      const res = await loadVerifiedNumbersFromFirebase();
+      setVerifiedNumbers(res.items);
+    } finally {
+      setVerifiedLoading(false);
+    }
+  };
+
   const refreshAll = async () => {
     if (!token) return;
     setRefreshing(true);
@@ -819,6 +910,7 @@ export function AdminPanelView({
         loadMessages(),
         loadPricing(),
         loadTracker(),
+        loadVerifiedNumbers(),
         selectedAccountId ? loadAccountDetail(selectedAccountId) : Promise.resolve(),
       ]);
     } finally {
@@ -895,6 +987,7 @@ export function AdminPanelView({
         void loadMessages();
         if (activeTab === 'accounts') void loadAccounts();
         if (activeTab === 'tracker') void loadTracker();
+        if (activeTab === 'verify') void loadVerifiedNumbers();
       }
     }, pollMs);
     return () => {
@@ -902,6 +995,15 @@ export function AdminPanelView({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, activeTab]);
+
+  useEffect(() => {
+    const navEl = tabNavRef.current;
+    if (!navEl) return;
+    const activeBtn = navEl.querySelector(`[data-tab="${activeTab}"]`) as HTMLElement | null;
+    if (activeBtn && typeof activeBtn.scrollIntoView === 'function') {
+      activeBtn.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+    }
+  }, [activeTab]);
 
   const handlePostNotification = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1223,7 +1325,11 @@ export function AdminPanelView({
             ? `Order status updated to ${nextStatus} (synced live in Firebase).`
             : `Order status updated to ${nextStatus}.`
         );
-        await Promise.all([loadAccountDetail(accountId), loadAccounts()]);
+        await Promise.all([
+          loadAccountDetail(accountId),
+          loadAccounts(),
+          loadVerifiedNumbers(),
+        ]);
         onOrderStatusChanged?.();
       } else {
         const json = (await res.json().catch(() => null)) as { message?: string } | null;
@@ -1484,6 +1590,296 @@ export function AdminPanelView({
     [threads, selectedThreadId]
   );
 
+  const verifiedPhoneSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const v of verifiedNumbers) {
+      set.add(v.phone);
+    }
+    return set;
+  }, [verifiedNumbers]);
+
+  const filteredVerifiedNumbers = useMemo(() => {
+    const q = verifiedSearch.trim().toLowerCase();
+    return verifiedNumbers.filter((item) => {
+      if (verifiedNetworkFilter !== 'ALL' && item.network !== verifiedNetworkFilter) {
+        return false;
+      }
+      if (verifiedSourceFilter === 'delivered' && (vIsOnlyAdmin(item))) {
+        return false;
+      }
+      if (verifiedSourceFilter === 'admin' && item.source !== 'admin') {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        item.phone.includes(q) ||
+        item.network.toLowerCase().includes(q) ||
+        (item.customerName || '').toLowerCase().includes(q) ||
+        (item.note || '').toLowerCase().includes(q) ||
+        (item.lastPlan || '').toLowerCase().includes(q)
+      );
+    });
+  }, [verifiedNumbers, verifiedSearch, verifiedNetworkFilter, verifiedSourceFilter]);
+
+  function vIsOnlyAdmin(item: VerifiedNumberRecord) {
+    return item.source === 'admin' && (item.deliveredCount ?? 0) === 0;
+  }
+
+  const verifiedCounts = useMemo(() => {
+    let delivered = 0;
+    let admin = 0;
+    for (const v of verifiedNumbers) {
+      if (v.source === 'delivered' || (v.deliveredCount ?? 0) > 0) delivered += 1;
+      if (v.source === 'admin') admin += 1;
+    }
+    return { total: verifiedNumbers.length, delivered, admin };
+  }, [verifiedNumbers]);
+
+  useEffect(() => {
+    if (!token) return;
+    onMetaChange?.({
+      accountsCount: accounts.length,
+      unreadMessages: totalUnreadMessages,
+      notificationsCount: broadcastNotifications.length,
+      verifiedCount: verifiedNumbers.length,
+    });
+  }, [
+    token,
+    accounts.length,
+    totalUnreadMessages,
+    broadcastNotifications.length,
+    verifiedNumbers.length,
+    onMetaChange,
+  ]);
+
+  const saveVerifiedRecordAndNotify = async (
+    phone: string,
+    network: VerifiedNetworkName,
+    note?: string,
+    detailMsg?: string
+  ) => {
+    const saved = await saveVerifiedNumberInFirebase({ phone, network, note });
+    if (saved.ok) {
+      await loadVerifiedNumbers();
+      setVerifyResult({
+        status: 'verified',
+        phone,
+        network,
+        title: `${network} number verified`,
+        detail:
+          detailMsg ||
+          `${phone} is now listed as Verified on ${network}.`,
+      });
+      setVerifyPhoneInput('');
+      setVerifyNoteInput('');
+      flashNotice('ok', `${phone} (${network}) saved with green Verified status.`);
+    } else {
+      setVerifyResult({
+        status: 'error',
+        phone,
+        network,
+        title: 'Could not save verification',
+        detail: saved.error || 'Please try again.',
+      });
+    }
+  };
+
+  const handleVerifyNumberSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const normalized = normalizeGhanaPhoneInput(verifyPhoneInput);
+    if (!/^0[235]\d{8}$/.test(normalized)) {
+      setVerifyResult({
+        status: 'error',
+        phone: verifyPhoneInput.trim(),
+        network: verifyNetwork,
+        title: 'Enter a valid 10-digit Ghana number',
+        detail: 'Example: 0241234567, 0551234567, 0261234567, or 0201234567.',
+      });
+      return;
+    }
+
+    setVerifyingBusy(true);
+    setVerifyResult(null);
+    try {
+      const cleanNote = verifyNoteInput.trim();
+      if (verifyNetwork === 'MTN') {
+        const verifyEndpoint = API_BASE ? `${API_BASE}/api/verify-number` : '/api/verify-number';
+        const res = await fetch(verifyEndpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ phoneNumber: normalized, phone: normalized }),
+        }).catch(() => null);
+
+        const ct = res?.headers.get('content-type') || '';
+        if (res && ct.includes('application/json')) {
+          const json = (await res.json()) as {
+            status?: string;
+            message?: string;
+            data?: {
+              recommendation?: 'sell_any' | 'activate_first';
+              isActive?: boolean;
+              message?: string;
+            };
+          };
+
+          if (res.ok && json.status === 'success' && json.data) {
+            if (json.data.recommendation === 'activate_first') {
+              setVerifyResult({
+                status: 'warning',
+                phone: normalized,
+                network: 'MTN',
+                title: 'MTN activation warning',
+                detail:
+                  json.data.message ||
+                  'DataMart says this MTN number should be activated first before normal bundles.',
+                canForceSave: true,
+              });
+              return;
+            }
+            await saveVerifiedRecordAndNotify(
+              normalized,
+              'MTN',
+              cleanNote,
+              json.data.message || `${normalized} passed live MTN verification and is ready for orders.`
+            );
+            return;
+          }
+
+          setVerifyResult({
+            status: 'warning',
+            phone: normalized,
+            network: 'MTN',
+            title: 'Live MTN check returned a notice',
+            detail:
+              json.message ||
+              'DataMart could not verify this number right now. You can still save it manually as Verified below.',
+            canForceSave: true,
+          });
+          return;
+        }
+
+        // Endpoint unreachable (or missing DATAMART_API_KEY) — check prefix & offer override or direct save
+        const mtnPrefixes = NETWORK_META.MTN.prefixes;
+        if (mtnPrefixes.includes(normalized.slice(0, 3))) {
+          await saveVerifiedRecordAndNotify(
+            normalized,
+            'MTN',
+            cleanNote,
+            `${normalized} matches MTN Ghana prefix (${normalized.slice(0, 3)}) and was saved as Verified.`
+          );
+          return;
+        }
+        setVerifyResult({
+          status: 'warning',
+          phone: normalized,
+          network: 'MTN',
+          title: 'Prefix does not match standard MTN codes',
+          detail: `MTN prefixes are ${mtnPrefixes.join(', ')}. If this number was ported to MTN, save it anyway below.`,
+          canForceSave: true,
+        });
+        return;
+      }
+
+      // ATigo or Telecel verification
+      const expectedPrefixes = NETWORK_META[verifyNetwork].prefixes;
+      const prefix = normalized.slice(0, 3);
+      if (expectedPrefixes.includes(prefix)) {
+        await saveVerifiedRecordAndNotify(
+          normalized,
+          verifyNetwork,
+          cleanNote,
+          `${normalized} matches ${verifyNetwork} (${prefix}) and is now marked Verified.`
+        );
+      } else {
+        setVerifyResult({
+          status: 'warning',
+          phone: normalized,
+          network: verifyNetwork,
+          title: `Number prefix (${prefix}) differs from standard ${verifyNetwork}`,
+          detail: `${verifyNetwork} prefixes are ${expectedPrefixes.join(', ')}. If this number was ported to ${verifyNetwork}, tap Save as Verified Anyway.`,
+          canForceSave: true,
+        });
+      }
+    } finally {
+      setVerifyingBusy(false);
+    }
+  };
+
+  const handleForceSaveVerified = async () => {
+    if (!verifyResult) return;
+    setVerifyingBusy(true);
+    try {
+      await saveVerifiedRecordAndNotify(
+        verifyResult.phone,
+        verifyResult.network,
+        verifyNoteInput.trim(),
+        `${verifyResult.phone} was manually verified by Admin for ${verifyResult.network}.`
+      );
+    } finally {
+      setVerifyingBusy(false);
+    }
+  };
+
+  const handleRemoveVerifiedEntry = async (id: string, phone: string) => {
+    setRemovingVerifiedId(id);
+    try {
+      const res = await deleteVerifiedNumberFromFirebase(id);
+      if (res.ok) {
+        await loadVerifiedNumbers();
+        flashNotice('ok', `Removed manual verification for ${phone}.`);
+      } else {
+        flashNotice('err', res.error || 'Could not remove verified entry.');
+      }
+    } finally {
+      setRemovingVerifiedId(null);
+    }
+  };
+
+  const handleSwipeStart = (e: TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) return;
+    const target = e.target as HTMLElement | null;
+    let skip = false;
+    if (target) {
+      if (target.closest('input, textarea, select, [data-no-swipe="true"]')) {
+        skip = true;
+      } else {
+        let el: HTMLElement | null = target;
+        while (el && el !== e.currentTarget) {
+          const style = window.getComputedStyle(el);
+          const ox = style.overflowX;
+          if ((ox === 'auto' || ox === 'scroll') && el.scrollWidth > el.clientWidth + 6) {
+            skip = true;
+            break;
+          }
+          el = el.parentElement;
+        }
+      }
+    }
+    const t = e.touches[0];
+    swipeStartRef.current = { x: t.clientX, y: t.clientY, at: Date.now(), skip };
+  };
+
+  const handleSwipeEnd = (e: TouchEvent<HTMLDivElement>) => {
+    const start = swipeStartRef.current;
+    swipeStartRef.current = null;
+    if (!start || start.skip || e.changedTouches.length !== 1) return;
+    // When viewing an individual account detail or active thread on narrow screens, keep swipe natural or allow tab swipe when deliberate
+    const t = e.changedTouches[0];
+    const dx = t.clientX - start.x;
+    const dy = t.clientY - start.y;
+    const elapsed = Date.now() - start.at;
+    if (elapsed > 750) return;
+    if (Math.abs(dx) < 58 || Math.abs(dx) < Math.abs(dy) * 1.35) return;
+
+    const currentIdx = ADMIN_TAB_ORDER.indexOf(activeTab);
+    if (currentIdx === -1) return;
+    if (dx < 0 && currentIdx < ADMIN_TAB_ORDER.length - 1) {
+      selectTab(ADMIN_TAB_ORDER[currentIdx + 1]);
+    } else if (dx > 0 && currentIdx > 0) {
+      selectTab(ADMIN_TAB_ORDER[currentIdx - 1]);
+    }
+  };
+
   /* ----------------------------- Auth / Login UI ---------------------------- */
   if (authLoading) {
     return (
@@ -1709,55 +2105,74 @@ export function AdminPanelView({
         </div>
       )}
 
-      {/* Navigation Tabs */}
-      <nav className="flex items-center gap-2 overflow-x-auto pb-1">
-        {(
-          [
-            { id: 'accounts', label: 'Accounts', icon: Users, badge: accounts.length },
-            { id: 'messages', label: 'Messages', icon: MessageSquare, badge: totalUnreadMessages },
-            { id: 'notifications', label: 'Notifications', icon: Bell, badge: broadcastNotifications.length },
-            { id: 'pricing', label: 'Pricing', icon: Coins, badge: 0 },
-            { id: 'tracker', label: 'Delivery Tracker', icon: Activity, badge: 0 },
-            { id: 'security', label: 'Security', icon: KeyRound, badge: 0 },
-          ] as const
-        ).map((tab) => {
-          const Icon = tab.icon;
-          const active = activeTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => {
-                setActiveTab(tab.id);
-                if (tab.id !== 'accounts') setSelectedAccountId(null);
-              }}
-              className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border text-xs sm:text-sm font-bold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                active
-                  ? 'bg-[#ffc107] text-[#0c1424] border-[#ffc107]'
-                  : 'bg-[#141d2e] text-slate-200 border-white/[0.08] hover:bg-white/[0.06]'
-              }`}
-            >
-              <Icon className="w-4 h-4" />
-              <span>{tab.label}</span>
-              {tab.badge > 0 && (
-                <span
-                  className={`px-1.5 py-0.5 rounded-md text-[10.5px] font-extrabold tabular-nums ${
-                    tab.id === 'messages'
-                      ? active
-                        ? 'bg-[#0c1424] text-[#ffc107]'
-                        : 'bg-rose-500 text-white'
-                      : active
-                      ? 'bg-[#0c1424]/15 text-[#0c1424]'
-                      : 'bg-white/10 text-slate-300'
-                  }`}
-                >
-                  {tab.badge}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </nav>
+      {/* Navigation Tabs (kept on page + swipeable left/right) */}
+      <div className="space-y-1.5">
+        <nav
+          ref={tabNavRef}
+          aria-label="Admin sections"
+          className="flex items-center gap-2 overflow-x-auto pb-1"
+        >
+          {(
+            [
+              { id: 'accounts', label: 'Accounts', icon: Users, badge: accounts.length },
+              { id: 'messages', label: 'Messages', icon: MessageSquare, badge: totalUnreadMessages },
+              {
+                id: 'notifications',
+                label: 'Notifications',
+                icon: Bell,
+                badge: broadcastNotifications.length,
+              },
+              { id: 'pricing', label: 'Pricing', icon: Coins, badge: 0 },
+              { id: 'tracker', label: 'Delivery Tracker', icon: Activity, badge: 0 },
+              { id: 'verify', label: 'Verify Numbers', icon: BadgeCheck, badge: verifiedNumbers.length },
+              { id: 'security', label: 'Security', icon: KeyRound, badge: 0 },
+            ] as const
+          ).map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                data-tab={tab.id}
+                type="button"
+                onClick={() => selectTab(tab.id)}
+                className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border text-xs sm:text-sm font-bold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-[#ffc107] text-[#0c1424] border-[#ffc107]'
+                    : 'bg-[#141d2e] text-slate-200 border-white/[0.08] hover:bg-white/[0.06]'
+                }`}
+              >
+                <Icon className="w-4 h-4" />
+                <span>{tab.label}</span>
+                {tab.badge > 0 && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded-md text-[10.5px] font-extrabold tabular-nums ${
+                      tab.id === 'messages'
+                        ? active
+                          ? 'bg-[#0c1424] text-[#ffc107]'
+                          : 'bg-rose-500 text-white'
+                        : tab.id === 'verify'
+                        ? active
+                          ? 'bg-[#0c1424] text-emerald-300'
+                          : 'bg-emerald-500/20 text-emerald-300'
+                        : active
+                        ? 'bg-[#0c1424]/15 text-[#0c1424]'
+                        : 'bg-white/10 text-slate-300'
+                    }`}
+                  >
+                    {tab.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+        <p className="text-[11px] text-slate-500 sm:hidden">
+          Swipe left or right anywhere below to switch sections, or use the menu at the top right.
+        </p>
+      </div>
+
+      <div onTouchStart={handleSwipeStart} onTouchEnd={handleSwipeEnd} className="space-y-4">
 
       {/* ============================== ACCOUNTS TAB ============================== */}
       {activeTab === 'accounts' && !selectedAccountId && (
@@ -1825,8 +2240,14 @@ export function AdminPanelView({
                         {(acc.name || 'C').charAt(0).toUpperCase()}
                       </span>
                       <div className="min-w-0">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <p className="text-sm font-bold text-white truncate">{acc.name}</p>
+                          {acc.phone && verifiedPhoneSet.has(normalizeGhanaPhoneInput(acc.phone)) && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-[10px] font-extrabold">
+                              <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                              Verified
+                            </span>
+                          )}
                           {acc.unreadMessagesCount > 0 && (
                             <span className="px-2 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-extrabold">
                               {acc.unreadMessagesCount} new msg
@@ -1908,9 +2329,15 @@ export function AdminPanelView({
                           </span>
                         )}
                         {accountDetail.phone && (
-                          <span className="inline-flex items-center gap-1 font-mono">
+                          <span className="inline-flex items-center gap-1.5 font-mono">
                             <Phone className="w-3.5 h-3.5" />
                             {accountDetail.phone}
+                            {verifiedPhoneSet.has(normalizeGhanaPhoneInput(accountDetail.phone)) && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 font-sans text-[10px] font-extrabold">
+                                <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                                Verified
+                              </span>
+                            )}
                           </span>
                         )}
                       </div>
@@ -1984,9 +2411,19 @@ export function AdminPanelView({
                           <p className="text-sm font-bold text-white">
                             {ord.network} · {ord.planLabel || `${ord.gb}GB`}
                           </p>
-                          <p className="text-xs text-slate-400 font-mono">
-                            To: {ord.recipient} · Ref: {ord.orderReference || ord.id}
-                          </p>
+                          <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-400 font-mono">
+                            <span>
+                              To: {ord.recipient} · Ref: {ord.orderReference || ord.id}
+                            </span>
+                            {(ord.status === 'Delivered' ||
+                              ord.status === 'Completed' ||
+                              verifiedPhoneSet.has(normalizeGhanaPhoneInput(ord.recipient || ''))) && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 font-sans text-[10px] font-extrabold">
+                                <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                                Verified
+                              </span>
+                            )}
+                          </div>
                           <p className="text-[11px] text-slate-500">
                             {formatDateTime(ord.createdAt)} · ₵{Number(ord.amount).toFixed(2)}
                           </p>
@@ -2239,7 +2676,7 @@ export function AdminPanelView({
                     <button
                       type="button"
                       onClick={() => {
-                        setActiveTab('accounts');
+                        selectTab('accounts');
                         setSelectedAccountId(activeThread.accountId);
                       }}
                       className="px-3 py-1.5 rounded-lg bg-[#ffc107]/15 border border-[#ffc107]/30 text-[#ffc107] text-xs font-bold hover:bg-[#ffc107]/25 cursor-pointer"
@@ -2793,6 +3230,347 @@ export function AdminPanelView({
         </div>
       )}
 
+      {/* =========================== VERIFY NUMBERS TAB =========================== */}
+      {activeTab === 'verify' && (
+        <div className="space-y-4">
+          <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] p-5 space-y-4 shadow-xl">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-extrabold text-white flex items-center gap-2">
+                  <BadgeCheck className="w-5 h-5 text-emerald-400" />
+                  Verify Numbers &amp; Directory
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Verify any phone number on MTN, ATigo, or Telecel. Any number whose data order is delivered automatically joins this list with a green Verified badge.
+                </p>
+              </div>
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-emerald-300 text-xs font-extrabold">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                {verifiedCounts.total} Verified
+              </span>
+            </div>
+
+            <form onSubmit={(e) => void handleVerifyNumberSubmit(e)} className="space-y-3.5">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-300 uppercase tracking-wide mb-1.5">
+                  Select Network
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  {(['MTN', 'ATigo', 'Telecel'] as const).map((net) => {
+                    const selected = verifyNetwork === net;
+                    const accent =
+                      net === 'MTN'
+                        ? selected
+                          ? 'bg-[#ffcc00] text-[#0c1424] border-[#ffcc00]'
+                          : 'bg-[#0c1526] text-slate-200 border-white/10 hover:border-[#ffcc00]/50'
+                        : net === 'ATigo'
+                        ? selected
+                          ? 'bg-[#0072e5] text-white border-[#3898ff]'
+                          : 'bg-[#0c1526] text-slate-200 border-white/10 hover:border-[#3898ff]/50'
+                        : selected
+                        ? 'bg-[#e30613] text-white border-[#ff4d57]'
+                        : 'bg-[#0c1526] text-slate-200 border-white/10 hover:border-[#e30613]/50';
+                    return (
+                      <button
+                        key={net}
+                        type="button"
+                        onClick={() => {
+                          setVerifyNetwork(net);
+                          setVerifyResult(null);
+                        }}
+                        className={`py-2.5 px-3 rounded-xl border text-xs sm:text-sm font-extrabold transition cursor-pointer ${accent}`}
+                      >
+                        {net}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor="admin-verify-phone"
+                    className="block text-[11px] font-bold text-slate-300 uppercase tracking-wide mb-1.5"
+                  >
+                    Phone Number
+                  </label>
+                  <input
+                    id="admin-verify-phone"
+                    type="tel"
+                    inputMode="numeric"
+                    maxLength={14}
+                    value={verifyPhoneInput}
+                    onChange={(e) => {
+                      setVerifyPhoneInput(e.target.value);
+                      setVerifyResult(null);
+                    }}
+                    placeholder="e.g. 0241234567"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#0c1526] border border-white/15 text-sm font-mono text-white placeholder:text-slate-500 focus:border-[#ffc107] focus:outline-none"
+                    required
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="admin-verify-note"
+                    className="block text-[11px] font-bold text-slate-300 uppercase tracking-wide mb-1.5"
+                  >
+                    Label / Customer Note (Optional)
+                  </label>
+                  <input
+                    id="admin-verify-note"
+                    type="text"
+                    maxLength={80}
+                    value={verifyNoteInput}
+                    onChange={(e) => setVerifyNoteInput(e.target.value)}
+                    placeholder="e.g. Kwame · Verified agent line"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#0c1526] border border-white/15 text-sm text-white placeholder:text-slate-500 focus:border-[#ffc107] focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
+                <p className="text-[11px] text-slate-400">
+                  {verifyNetwork === 'MTN'
+                    ? 'Checks live MTN number status via DataMart and marks verified numbers green.'
+                    : `Validates ${verifyNetwork} prefixes (${NETWORK_META[verifyNetwork].prefixes.join(', ')}) and supports ported numbers.`}
+                </p>
+                <button
+                  type="submit"
+                  disabled={verifyingBusy || !verifyPhoneInput.trim()}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-[#051811] text-xs sm:text-sm font-extrabold disabled:opacity-50 transition cursor-pointer"
+                >
+                  {verifyingBusy ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4" />
+                  )}
+                  <span>{verifyingBusy ? 'Verifying...' : `Verify ${verifyNetwork} Number`}</span>
+                </button>
+              </div>
+            </form>
+
+            {verifyResult && (
+              <div
+                className={`rounded-xl border p-4 space-y-2.5 ${
+                  verifyResult.status === 'verified'
+                    ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-100'
+                    : verifyResult.status === 'warning'
+                    ? 'bg-amber-500/15 border-amber-400/40 text-amber-100'
+                    : 'bg-rose-500/15 border-rose-400/40 text-rose-100'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs sm:text-sm font-extrabold flex items-center gap-2">
+                    {verifyResult.status === 'verified' ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                    )}
+                    <span>{verifyResult.title}</span>
+                  </p>
+                  {verifyResult.status === 'verified' && (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-500 text-[#051811] text-[11px] font-extrabold">
+                      <CheckCircle2 className="w-3 h-3" />
+                      Verified
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs leading-relaxed opacity-90">{verifyResult.detail}</p>
+                {verifyResult.canForceSave && (
+                  <button
+                    type="button"
+                    disabled={verifyingBusy}
+                    onClick={() => void handleForceSaveVerified()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-[#051811] text-xs font-extrabold cursor-pointer disabled:opacity-50"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Save {verifyResult.phone} ({verifyResult.network}) as Verified Anyway
+                  </button>
+                )}
+              </div>
+            )}
+          </section>
+
+          <div className="grid grid-cols-3 gap-3">
+            <div className="rounded-2xl bg-[#141d2e] border border-white/[0.08] p-3.5">
+              <p className="text-[11px] font-semibold text-slate-400">Total Verified</p>
+              <p className="text-xl sm:text-2xl font-extrabold text-emerald-400 tabular-nums mt-0.5">
+                {verifiedCounts.total}
+              </p>
+            </div>
+            <div className="rounded-2xl bg-[#141d2e] border border-white/[0.08] p-3.5">
+              <p className="text-[11px] font-semibold text-slate-400">Delivered Orders</p>
+              <p className="text-xl sm:text-2xl font-extrabold text-white tabular-nums mt-0.5">
+                {verifiedCounts.delivered}
+              </p>
+            </div>
+            <div className="rounded-2xl bg-[#141d2e] border border-white/[0.08] p-3.5">
+              <p className="text-[11px] font-semibold text-slate-400">Admin Verified</p>
+              <p className="text-xl sm:text-2xl font-extrabold text-[#ffc107] tabular-nums mt-0.5">
+                {verifiedCounts.admin}
+              </p>
+            </div>
+          </div>
+
+          <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] overflow-hidden shadow-xl">
+            <div className="p-4 border-b border-white/[0.08] space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm sm:text-base font-extrabold text-white">
+                  All Verified Numbers ({filteredVerifiedNumbers.length})
+                </h3>
+                <div className="relative w-full sm:w-[260px]">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={verifiedSearch}
+                    onChange={(e) => setVerifiedSearch(e.target.value)}
+                    placeholder="Search phone, customer, or plan..."
+                    className="w-full pl-9 pr-3 py-2 rounded-xl bg-[#0c1526] border border-white/10 text-xs text-white placeholder:text-slate-500 focus:border-[#ffc107] focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1 p-1 rounded-xl bg-[#0c1526] border border-white/[0.08]">
+                  {(['ALL', 'MTN', 'ATigo', 'Telecel'] as const).map((net) => (
+                    <button
+                      key={net}
+                      type="button"
+                      onClick={() => setVerifiedNetworkFilter(net)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
+                        verifiedNetworkFilter === net
+                          ? 'bg-[#ffc107] text-[#0c1424]'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {net}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex items-center gap-1 p-1 rounded-xl bg-[#0c1526] border border-white/[0.08]">
+                  {(
+                    [
+                      { id: 'ALL', label: 'All Sources' },
+                      { id: 'delivered', label: 'Delivered Orders' },
+                      { id: 'admin', label: 'Admin Verified' },
+                    ] as const
+                  ).map((src) => (
+                    <button
+                      key={src.id}
+                      type="button"
+                      onClick={() => setVerifiedSourceFilter(src.id)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
+                        verifiedSourceFilter === src.id
+                          ? 'bg-emerald-500 text-[#051811]'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {src.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {verifiedLoading && verifiedNumbers.length === 0 ? (
+              <div className="p-10 text-center">
+                <Loader2 className="w-6 h-6 animate-spin mx-auto text-[#ffc107]" />
+                <p className="text-xs text-slate-400 mt-2">Loading verified numbers...</p>
+              </div>
+            ) : filteredVerifiedNumbers.length === 0 ? (
+              <div className="p-10 text-center space-y-1.5">
+                <BadgeCheck className="w-7 h-7 text-slate-500 mx-auto" />
+                <p className="text-sm font-bold text-slate-300">No verified numbers match this view</p>
+                <p className="text-xs text-slate-400">
+                  Verify a number above or wait for any customer data order to be delivered.
+                </p>
+              </div>
+            ) : (
+              <div className="divide-y divide-white/[0.06]">
+                {filteredVerifiedNumbers.map((entry) => {
+                  const netBadgeStyle =
+                    entry.network === 'MTN'
+                      ? 'bg-[#ffcc00]/15 text-[#ffcc00] border-[#ffcc00]/35'
+                      : entry.network === 'ATigo'
+                      ? 'bg-[#0072e5]/20 text-[#60a5fa] border-[#3898ff]/35'
+                      : 'bg-[#e30613]/20 text-[#fda4af] border-[#e30613]/35';
+
+                  return (
+                    <div
+                      key={entry.id}
+                      className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-sm sm:text-base font-extrabold text-white tracking-wide">
+                            {entry.phone}
+                          </span>
+                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/45 text-emerald-300 text-[11px] font-extrabold">
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                            Verified
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-md border text-[10.5px] font-extrabold ${netBadgeStyle}`}
+                          >
+                            {entry.network}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400">
+                          {(entry.deliveredCount ?? 0) > 0 && (
+                            <span>
+                              Auto-verified on delivery · {entry.deliveredCount}{' '}
+                              {entry.deliveredCount === 1 ? 'order' : 'orders'} delivered
+                              {entry.lastPlan ? ` · Last: ${entry.lastPlan}` : ''}
+                            </span>
+                          )}
+                          {entry.customerName && (
+                            <span className="text-slate-300 font-semibold">
+                              Customer: {entry.customerName}
+                            </span>
+                          )}
+                          {entry.note && (
+                            <span className="text-amber-200/90">Note: {entry.note}</span>
+                          )}
+                        </div>
+
+                        <p className="text-[10.5px] text-slate-500">
+                          {entry.source === 'admin' && (entry.deliveredCount ?? 0) > 0
+                            ? 'Delivered order & Verified by Admin'
+                            : entry.source === 'delivered'
+                            ? 'Joined via Delivered Order'
+                            : 'Verified by Admin'}{' '}
+                          · Updated {formatDateTime(entry.verifiedAtIso)}
+                        </p>
+                      </div>
+
+                      {entry.source !== 'delivered' && (
+                        <button
+                          type="button"
+                          disabled={removingVerifiedId === entry.id}
+                          onClick={() => void handleRemoveVerifiedEntry(entry.id, entry.phone)}
+                          className="self-start sm:self-center inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs font-bold text-rose-200 disabled:opacity-50 cursor-pointer shrink-0"
+                          title="Remove manual admin verification"
+                        >
+                          {removingVerifiedId === entry.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="w-3.5 h-3.5" />
+                          )}
+                          <span>Remove</span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
       {/* ============================== SECURITY TAB ============================== */}
       {activeTab === 'security' && (
         <AdminSecurityTab
@@ -2810,6 +3588,7 @@ export function AdminPanelView({
           onNotice={flashNotice}
         />
       )}
+      </div>
     </div>
   );
 }

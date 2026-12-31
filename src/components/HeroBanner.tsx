@@ -11,6 +11,7 @@ import {
   GraduationCap,
   ChevronRight,
   Check,
+  SearchCheck,
 } from 'lucide-react';
 import { AccentTheme, ActiveView, UserProfile } from '../types';
 
@@ -20,6 +21,7 @@ interface HeroBannerProps {
   onChangeTheme: (theme: AccentTheme) => void;
   onOpenDeposit: () => void;
   onNavigate: (view: ActiveView) => void;
+  onOpenVerifyNumber: () => void;
   onOpenHelp: () => void;
 }
 
@@ -44,6 +46,7 @@ export function HeroBanner({
   onChangeTheme,
   onOpenDeposit,
   onNavigate,
+  onOpenVerifyNumber,
   onOpenHelp,
 }: HeroBannerProps) {
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -141,7 +144,7 @@ export function HeroBanner({
       </div>
 
       {/* Action Buttons Row */}
-      <div className="mt-4 grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3">
+      <div className="mt-4 grid grid-cols-2 sm:grid-cols-5 gap-2.5 sm:gap-3">
         <button
           type="button"
           onClick={onOpenDeposit}
@@ -179,6 +182,16 @@ export function HeroBanner({
         >
           <Layers className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
           Bulk
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenVerifyNumber}
+          className="col-span-2 sm:col-span-1 w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#162135] hover:bg-[#1e2d48] text-[13px] font-bold shadow-sm transition-all active:scale-[0.98] whitespace-nowrap cursor-pointer"
+          style={{ color: 'var(--dm-accent-solid)' }}
+        >
+          <SearchCheck className="w-3.5 h-3.5 shrink-0" strokeWidth={2.1} />
+          Verify Number
         </button>
       </div>
 
