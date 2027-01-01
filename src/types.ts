@@ -63,13 +63,14 @@ export interface OrderRecord {
     | 'Processing'
     | 'Pending'
     | 'Waiting'
+    | 'Paused'
     | 'Failed'
     | 'Refunded'
     | 'Cancelled';
   createdAt: string;
   updatedAt?: string;
   processingMethod?: string;
-  source: 'Single' | 'Bulk' | 'Checker';
+  source: 'Single' | 'Bulk' | 'Checker' | 'Flagged';
   pinSerial?: string;
   orderReference?: string;
   purchaseId?: string;
@@ -77,6 +78,9 @@ export interface OrderRecord {
   paystackReference?: string;
   wholesaleCost?: number;
   profit?: number;
+  flagged?: boolean;
+  flagReason?: string;
+  matchedOrderRef?: string;
 }
 
 export interface TransactionRecord {

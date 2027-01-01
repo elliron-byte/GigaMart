@@ -1109,6 +1109,82 @@ export async function loadAllFirebaseAccounts(): Promise<
   }
 }
 
+export interface FirebaseFlaggedOrderRecord {
+  id: string;
+  docId: string;
+  accountId: string;
+  customerName: string;
+  customerEmail: string;
+  customerPhone: string;
+  network: string;
+  planLabel: string;
+  gb: number;
+  recipient: string;
+  amount: number;
+  status: string;
+  orderReference: string;
+  source: string;
+  createdAt: string;
+  updatedAt?: string;
+  paystackReference?: string;
+}
+
+export async function loadAllFlaggedOrdersFromFirebase(): Promise<
+  FirebaseOpResult<FirebaseFlaggedOrderRecord[]>
+> {
+  if (!auth.currentUser) {
+    return { ok: false, error: 'Sign in with your Firebase account first.' };
+  }
+  try {
+    const usersSnap = await getDocs(query(collection(db, 'users'), limit(150)));
+    const results: FirebaseFlaggedOrderRecord[] = [];
+    await Promise.all(
+      usersSnap.docs.map(async (userDoc) => {
+        const u = userDoc.data() as Record<string, unknown>;
+        const uid = userDoc.id;
+        const ordersSnap = await getDocs(
+          query(collection(db, 'users', uid, 'orders'), limit(150))
+        ).catch(() => null);
+        if (!ordersSnap) return;
+        for (const od of ordersSnap.docs) {
+          const o = od.data() as Record<string, unknown>;
+          const src = String(o.source ?? '');
+          const st = String(o.status ?? '');
+          if (src !== 'Flagged' && st !== 'Paused') continue;
+          const createdAt = String(o.createdAtIso ?? new Date().toISOString());
+          results.push({
+            id: String(o.orderId ?? od.id),
+            docId: od.id,
+            accountId: uid,
+            customerName: String(u.name ?? 'Customer'),
+            customerEmail: String(u.email ?? ''),
+            customerPhone: String(u.phone ?? ''),
+            network: String(o.network ?? 'MTN'),
+            planLabel: String(o.planLabel ?? `${o.gb ?? 0}GB`),
+            gb: Number(o.gb ?? 0),
+            recipient: String(o.recipient ?? ''),
+            amount: Number(o.amount ?? 0),
+            status: st === 'Waiting' ? 'Paused' : st,
+            orderReference: String(o.orderReference || o.orderId || od.id),
+            source: src || 'Flagged',
+            createdAt,
+            updatedAt: o.updatedAtIso ? String(o.updatedAtIso) : undefined,
+            paystackReference: o.paystackReference ? String(o.paystackReference) : undefined,
+          });
+        }
+      })
+    );
+    results.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    return { ok: true, data: results };
+  } catch (err) {
+    return {
+      ok: false,
+      permissionDenied: isPermissionDeniedError(err),
+      error: formatFsError(err, 'Could not load flagged orders from Firebase.'),
+    };
+  }
+}
+
 export async function loadFirebaseAccountDetail(
   accountId: string
 ): Promise<FirebaseOpResult<FirebaseAdminAccountDetail>> {
@@ -1248,7 +1324,8 @@ export async function loadFirebaseAccountDetail(
 export async function updateOrderStatusInFirebase(
   accountId: string,
   orderIdOrRef: string,
-  nextStatus: string
+  nextStatus: string,
+  extra?: { purchaseId?: string }
 ): Promise<FirebaseOpResult> {
   const safeUserId = sanitizeDocId(accountId);
   const safeOrderDocId = sanitizeDocId(orderIdOrRef);
@@ -1257,11 +1334,15 @@ export async function updateOrderStatusInFirebase(
     return { ok: false, error: 'Invalid order reference.' };
   }
   try {
-    await updateDoc(doc(db, 'users', safeUserId, 'orders', safeOrderDocId), {
+    const patch: Record<string, unknown> = {
       status: normalizedStatus,
       updatedAtIso: new Date().toISOString(),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (typeof extra?.purchaseId === 'string' && extra.purchaseId.trim()) {
+      patch.purchaseId = extra.purchaseId.trim().slice(0, 120);
+    }
+    await updateDoc(doc(db, 'users', safeUserId, 'orders', safeOrderDocId), patch);
     return { ok: true };
   } catch (err) {
     return {

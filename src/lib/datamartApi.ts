@@ -87,14 +87,19 @@ export interface PurchaseDataResult {
   network: string;
   capacity: number;
   price: number;
+  retailPrice?: number;
+  wholesalePrice?: number;
   balanceBefore: number;
   balanceAfter: number;
   orderStatus: string;
   processingMethod?: string;
+  flagged?: boolean;
+  matchedOrderRef?: string;
+  message?: string;
 }
 
 export interface PurchaseDataResponse {
-  status: 'success' | 'error';
+  status: 'success' | 'flagged' | 'error';
   message?: string;
   code?: string;
   data?: PurchaseDataResult;
@@ -174,6 +179,9 @@ export async function purchaseDataBundle(payload: {
   network: 'MTN' | 'ATigo' | 'Telecel' | 'YELLO' | 'TELECEL' | 'AT_PREMIUM';
   capacity: number;
   idempotencyKey: string;
+  accountId?: string;
+  customerName?: string;
+  customerEmail?: string;
 }): Promise<{ ok: boolean; status: number; payload: PurchaseDataResponse }> {
   const res = await fetch('/api/purchase', {
     method: 'POST',
@@ -186,6 +194,9 @@ export async function purchaseDataBundle(payload: {
       network: payload.network,
       capacity: String(payload.capacity),
       gateway: 'wallet',
+      ...(payload.accountId ? { accountId: payload.accountId } : {}),
+      ...(payload.customerName ? { customerName: payload.customerName } : {}),
+      ...(payload.customerEmail ? { customerEmail: payload.customerEmail } : {}),
     }),
   });
 
@@ -199,7 +210,11 @@ export async function purchaseDataBundle(payload: {
     };
   }
 
-  return { ok: res.ok && data.status === 'success', status: res.status, payload: data };
+  return {
+    ok: res.ok && (data.status === 'success' || data.status === 'flagged'),
+    status: res.status,
+    payload: data,
+  };
 }
 
 export interface BulkPurchaseOrderInput {
@@ -328,10 +343,14 @@ export function mapOrderStatusLabel(rawStatus: string):
   | 'Processing'
   | 'Pending'
   | 'Waiting'
+  | 'Paused'
   | 'Failed'
   | 'Refunded'
   | 'Cancelled' {
   switch (rawStatus.toLowerCase()) {
+    case 'paused':
+    case 'flagged':
+      return 'Paused';
     case 'completed':
       return 'Completed';
     case 'delivered':
@@ -1458,7 +1477,7 @@ export interface CustomerOrderSummary {
   capacity: number;
   phoneNumber: string;
   email: string;
-  status: 'awaiting_payment' | 'fulfilling' | 'fulfilled' | 'failed';
+  status: 'awaiting_payment' | 'fulfilling' | 'fulfilled' | 'failed' | 'paused';
   retailPrice: number;
   paidAmount: number;
   wholesaleCost?: number;
@@ -1470,6 +1489,8 @@ export interface CustomerOrderSummary {
   createdAt: string;
   fulfilledAt?: string;
   errorMessage?: string;
+  flagged?: boolean;
+  matchedOrderRef?: string;
 }
 
 export async function fetchRetailPricing(): Promise<{

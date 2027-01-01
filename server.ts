@@ -1190,6 +1190,71 @@ app.post('/api/purchase', async (req, res) => {
       ? req.headers['x-idempotency-key'].trim()
       : crypto.randomUUID();
 
+  // Duplicate protection BEFORE calling DataMart:
+  // Same network + same package (GB) + same phone number within 10 minutes -> flag & pause automatically.
+  if (displayNetwork) {
+    const dupMatch = findRecentDuplicateOrder(displayNetwork, capacityNum, normalizedPhone);
+    if (dupMatch) {
+      const [wholesaleMap, fbPricing] = await Promise.all([
+        getWholesalePricesMap(),
+        getFirebaseGlobalPricing(true),
+      ]);
+      const priceKey = `${displayNetwork === 'ATigo' ? 'ATIGO' : displayNetwork.toUpperCase()}:${capacityNum}`;
+      const effectiveWholesale = wholesaleMap.get(priceKey) ?? 0;
+      const retailPrice = computeRetailFromWholesale(
+        priceKey,
+        effectiveWholesale,
+        getRetailMarkupPercent(),
+        getRetailPriceOverrides(),
+        fbPricing.bundlePrices
+      );
+      const flaggedRef = `FLAG-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+      recordFlaggedOrder({
+        id: flaggedRef,
+        orderReference: flaggedRef,
+        network: displayNetwork,
+        apiNetwork: mappedNetwork,
+        capacity: capacityNum,
+        phoneNumber: normalizedPhone,
+        amount: retailPrice,
+        wholesaleCost: effectiveWholesale > 0 ? effectiveWholesale : undefined,
+        paymentMethod: 'wallet',
+        status: 'paused',
+        matchedOrderRef: dupMatch.orderRef,
+        reason: `Duplicate order detected within 10 minutes (${displayNetwork} ${capacityNum}GB to ${normalizedPhone}).`,
+        idempotencyKey: clientKey,
+        createdAt: new Date().toISOString(),
+        accountId: typeof req.body?.accountId === 'string' ? req.body.accountId.trim().slice(0, 120) : undefined,
+        customerName: typeof req.body?.customerName === 'string' ? req.body.customerName.trim().slice(0, 100) : undefined,
+        customerEmail: typeof req.body?.customerEmail === 'string' ? req.body.customerEmail.trim().slice(0, 160) : undefined,
+      });
+
+      res.status(200).json({
+        status: 'flagged',
+        message:
+          'This order was flagged automatically as a duplicate and paused before processing. Please contact customer support.',
+        data: {
+          purchaseId: flaggedRef,
+          orderReference: flaggedRef,
+          transactionReference: flaggedRef,
+          network: mappedNetwork,
+          capacity: capacityNum,
+          price: retailPrice,
+          retailPrice,
+          wholesalePrice: effectiveWholesale > 0 ? effectiveWholesale : undefined,
+          balanceBefore: 0,
+          balanceAfter: 0,
+          orderStatus: 'paused',
+          flagged: true,
+          matchedOrderRef: dupMatch.orderRef,
+          message:
+            'This order was flagged automatically as a duplicate and paused before processing. Please contact customer support.',
+        },
+      });
+      return;
+    }
+  }
+
   const payload = {
     phoneNumber: normalizedPhone,
     network: mappedNetwork,
@@ -1210,6 +1275,67 @@ app.post('/api/purchase', async (req, res) => {
 
   if (displayNetwork) {
     recordNetworkPurchaseOutcome(displayNetwork, result.status, result.data, capacityNum);
+  }
+
+  // Attach authoritative admin-configured retail price from Firestore appConfig/pricing
+  // so GigaMart Wallet deducts the exact price shown on the bundle card (never raw wholesale).
+  if (
+    displayNetwork &&
+    result.status >= 200 &&
+    result.status < 300 &&
+    result.data.status === 'success' &&
+    result.data.data &&
+    typeof result.data.data === 'object'
+  ) {
+    const dmData = result.data.data as Record<string, unknown>;
+    const orderRef = String(dmData.orderReference || dmData.purchaseId || clientKey);
+    recordOrderFingerprint(displayNetwork, capacityNum, normalizedPhone, orderRef);
+    const dmWholesale = Number(dmData.price);
+    const [wholesaleMap, fbPricing] = await Promise.all([
+      getWholesalePricesMap(),
+      getFirebaseGlobalPricing(true),
+    ]);
+    const priceKey = `${displayNetwork === 'ATigo' ? 'ATIGO' : displayNetwork.toUpperCase()}:${capacityNum}`;
+    const effectiveWholesale =
+      Number.isFinite(dmWholesale) && dmWholesale > 0
+        ? Number(dmWholesale.toFixed(2))
+        : wholesaleMap.get(priceKey) ?? 0;
+    const retailPrice = computeRetailFromWholesale(
+      priceKey,
+      effectiveWholesale,
+      getRetailMarkupPercent(),
+      getRetailPriceOverrides(),
+      fbPricing.bundlePrices
+    );
+    const enrichedResponse = {
+      ...result.data,
+      data: {
+        ...dmData,
+        wholesalePrice: effectiveWholesale > 0 ? effectiveWholesale : dmData.price,
+        retailPrice,
+        price: retailPrice,
+      },
+    };
+    res.status(result.status).json(enrichedResponse);
+    return;
+  }
+
+  // Never expose raw DataMart reseller wallet balances or wholesale prices to customers.
+  const rawErrMsg = typeof result.data?.message === 'string' ? result.data.message : '';
+  const rawErrCode = typeof result.data?.code === 'string' ? result.data.code : '';
+  const isSupplierBalanceLow =
+    result.status >= 400 &&
+    (rawErrCode === 'INSUFFICIENT_BALANCE' ||
+      /insufficient\s+(?:wallet\s+)?balance/i.test(rawErrMsg));
+
+  if (isSupplierBalanceLow) {
+    res.status(503).json({
+      status: 'error',
+      code: 'SERVICE_WALLET_LOW',
+      message:
+        'This bundle is temporarily unavailable right now. Please try again shortly or contact support.',
+    });
+    return;
   }
 
   res.status(result.status).json(result.data);
@@ -2404,12 +2530,12 @@ app.post('/api/paystack/initialize', async (req, res) => {
   const protoHeader = String(req.headers['x-forwarded-proto'] ?? 'https').split(',')[0].trim();
   const safeProto = protoHeader === 'http' ? 'http' : 'https';
   const hostHeader = String(req.headers['x-forwarded-host'] ?? req.headers.host ?? '').split(',')[0].trim();
-  const callbackUrl =
-    envAppUrl && /^https?:\/\//i.test(envAppUrl) && envAppUrl !== 'MY_APP_URL'
-      ? envAppUrl
-      : hostHeader && /^[A-Za-z0-9.-]+(:\d+)?$/.test(hostHeader)
-      ? `${safeProto}://${hostHeader}`
-      : undefined;
+  const isValidHost = Boolean(hostHeader && /^[A-Za-z0-9.-]+(:\d+)?$/.test(hostHeader));
+  const callbackUrl = isValidHost
+    ? `${safeProto}://${hostHeader}`
+    : envAppUrl && /^https?:\/\//i.test(envAppUrl) && envAppUrl !== 'MY_APP_URL'
+    ? envAppUrl
+    : undefined;
 
   const includeFee = Boolean(req.body?.includeFee);
   const feeAmount = includeFee ? Number((amount * 0.03).toFixed(2)) : 0;
@@ -2914,7 +3040,7 @@ interface PendingCustomerOrder {
   retailPrice: number;
   expectedWholesalePrice: number;
   datamartIdempotencyKey: string;
-  status: 'awaiting_payment' | 'fulfilling' | 'fulfilled' | 'failed';
+  status: 'awaiting_payment' | 'fulfilling' | 'fulfilled' | 'failed' | 'paused';
   paidAmount?: number;
   actualWholesaleCharged?: number;
   profit?: number;
@@ -2925,6 +3051,8 @@ interface PendingCustomerOrder {
   errorMessage?: string;
   createdAt: string;
   fulfilledAt?: string;
+  flagged?: boolean;
+  matchedOrderRef?: string;
 }
 
 const pendingCustomerOrders = new Map<string, PendingCustomerOrder>();
@@ -2955,11 +3083,16 @@ function buildOrderSummary(order: PendingCustomerOrder) {
       ),
     orderReference: order.datamartOrderRef,
     purchaseId: order.purchaseId,
-    orderStatus: order.orderStatus || (order.status === 'fulfilled' ? 'processing' : order.status),
+    orderStatus:
+      order.status === 'paused'
+        ? 'paused'
+        : order.orderStatus || (order.status === 'fulfilled' ? 'processing' : order.status),
     balanceAfter: order.balanceAfter,
     createdAt: order.createdAt,
     fulfilledAt: order.fulfilledAt,
     errorMessage: order.errorMessage,
+    flagged: order.flagged || order.status === 'paused',
+    matchedOrderRef: order.matchedOrderRef,
   };
 }
 
@@ -2968,11 +3101,11 @@ function getSafeCallbackUrl(req: express.Request): string | undefined {
   const protoHeader = String(req.headers['x-forwarded-proto'] ?? 'https').split(',')[0].trim();
   const safeProto = protoHeader === 'http' ? 'http' : 'https';
   const hostHeader = String(req.headers['x-forwarded-host'] ?? req.headers.host ?? '').split(',')[0].trim();
-  if (envAppUrl && /^https?:\/\//i.test(envAppUrl) && envAppUrl !== 'MY_APP_URL') {
-    return envAppUrl;
-  }
   if (hostHeader && /^[A-Za-z0-9.-]+(:\d+)?$/.test(hostHeader)) {
     return `${safeProto}://${hostHeader}`;
+  }
+  if (envAppUrl && /^https?:\/\//i.test(envAppUrl) && envAppUrl !== 'MY_APP_URL') {
+    return envAppUrl;
   }
   return undefined;
 }
@@ -3120,6 +3253,54 @@ async function fulfillCustomerOrder(reference: string): Promise<{
     };
   }
 
+  // Duplicate protection BEFORE calling DataMart for MoMo Direct orders too
+  if (order.status === 'paused') {
+    return {
+      ok: true,
+      status: 200,
+      alreadyFulfilled: false,
+      data: buildOrderSummary(order),
+    };
+  }
+  const dupMoMoMatch = findRecentDuplicateOrder(
+    order.displayNetwork,
+    order.capacity,
+    order.phoneNumber
+  );
+  if (dupMoMoMatch && dupMoMoMatch.orderRef !== order.reference) {
+    order.status = 'paused';
+    order.flagged = true;
+    order.matchedOrderRef = dupMoMoMatch.orderRef;
+    order.paidAmount = paidGhs;
+    order.orderStatus = 'paused';
+    order.errorMessage =
+      'This order was flagged automatically as a duplicate and paused before processing. Please contact customer support.';
+    recordFlaggedOrder({
+      id: order.reference,
+      orderReference: order.reference,
+      network: order.displayNetwork,
+      apiNetwork: order.apiNetwork,
+      capacity: order.capacity,
+      phoneNumber: order.phoneNumber,
+      amount: paidGhs,
+      wholesaleCost: order.expectedWholesalePrice,
+      paymentMethod: 'momo',
+      paystackReference: order.reference,
+      status: 'paused',
+      matchedOrderRef: dupMoMoMatch.orderRef,
+      reason: `Duplicate MoMo order detected within 10 minutes (${order.displayNetwork} ${order.capacity}GB to ${order.phoneNumber}).`,
+      idempotencyKey: order.datamartIdempotencyKey,
+      createdAt: order.createdAt || new Date().toISOString(),
+      customerEmail: order.email || undefined,
+    });
+    return {
+      ok: true,
+      status: 200,
+      alreadyFulfilled: false,
+      data: buildOrderSummary(order),
+    };
+  }
+
   // Acquire lock synchronously before the DataMart await
   order.status = 'fulfilling';
   order.errorMessage = undefined;
@@ -3166,6 +3347,12 @@ async function fulfillCustomerOrder(reference: string): Promise<{
       ? Number(Number(dmData.balanceAfter).toFixed(2))
       : undefined;
     order.fulfilledAt = new Date().toISOString();
+    recordOrderFingerprint(
+      order.displayNetwork,
+      order.capacity,
+      order.phoneNumber,
+      order.datamartOrderRef || order.reference
+    );
 
     return {
       ok: true,
@@ -3177,15 +3364,22 @@ async function fulfillCustomerOrder(reference: string): Promise<{
 
   // Keep order retryable with the SAME datamartIdempotencyKey
   order.status = 'failed';
-  order.errorMessage =
-    typeof dmResult.data.message === 'string' && dmResult.data.message
-      ? dmResult.data.message
-      : 'DataMart delivery failed after payment verification. Retry safely once wallet is funded.';
+  const rawFulfillMsg = typeof dmResult.data.message === 'string' ? dmResult.data.message : '';
+  const rawFulfillCode = typeof dmResult.data.code === 'string' ? dmResult.data.code : '';
+  const fulfillBalanceLow =
+    rawFulfillCode === 'INSUFFICIENT_BALANCE' ||
+    /insufficient\s+(?:wallet\s+)?balance/i.test(rawFulfillMsg);
+  order.errorMessage = fulfillBalanceLow
+    ? 'Delivery is temporarily queued while our line is restocked. Your payment is safe and will be retried shortly.'
+    : rawFulfillMsg ||
+      'Delivery could not complete yet. Your payment is safe and can be retried safely.';
 
   return {
     ok: false,
-    status: dmResult.status >= 400 ? dmResult.status : 502,
-    code: typeof dmResult.data.code === 'string' ? dmResult.data.code : 'FULFILLMENT_FAILED',
+    status: fulfillBalanceLow ? 503 : dmResult.status >= 400 ? dmResult.status : 502,
+    code: fulfillBalanceLow
+      ? 'SERVICE_WALLET_LOW'
+      : rawFulfillCode || 'FULFILLMENT_FAILED',
     message: `Payment of GHS ${paidGhs.toFixed(2)} verified (Ref: ${reference}), but delivery could not complete yet: ${order.errorMessage}`,
     data: buildOrderSummary(order),
   };
@@ -3613,6 +3807,37 @@ interface StoredEmailSupportRequest {
   createdAt: string;
 }
 
+interface StoredFlaggedOrder {
+  id: string;
+  orderReference: string;
+  network: ServiceNetworkKey;
+  apiNetwork: string;
+  capacity: number;
+  phoneNumber: string;
+  amount: number;
+  wholesaleCost?: number;
+  paymentMethod: 'wallet' | 'momo';
+  paystackReference?: string;
+  status: 'paused' | 'approved' | 'refunded' | 'cancelled';
+  matchedOrderRef?: string;
+  reason: string;
+  idempotencyKey: string;
+  createdAt: string;
+  updatedAt?: string;
+  accountId?: string;
+  customerName?: string;
+  customerEmail?: string;
+  datamartOrderRef?: string;
+}
+
+interface OrderFingerprintRecord {
+  key: string;
+  orderRef: string;
+  createdAtMs: number;
+}
+
+const DUPLICATE_ORDER_WINDOW_MS = 10 * 60 * 1000;
+
 interface AdminStoreData {
   adminCredential: AdminCredentialHash | null;
   adminSecurityQuestions: AdminSecurityQuestionHash[];
@@ -3625,6 +3850,8 @@ interface AdminStoreData {
   emailSupportRequests: StoredEmailSupportRequest[];
   whatsappMessageMap: Record<string, string>;
   lastWhatsAppAccountId: string | null;
+  flaggedOrders: StoredFlaggedOrder[];
+  recentOrderFingerprints: OrderFingerprintRecord[];
 }
 
 function sanitizeNetworkAvailability(
@@ -3676,6 +3903,10 @@ function loadAdminStore(): AdminStoreData {
           typeof parsed.lastWhatsAppAccountId === 'string' && parsed.lastWhatsAppAccountId.trim()
             ? parsed.lastWhatsAppAccountId.trim()
             : null,
+        flaggedOrders: Array.isArray(parsed.flaggedOrders) ? parsed.flaggedOrders : [],
+        recentOrderFingerprints: Array.isArray(parsed.recentOrderFingerprints)
+          ? parsed.recentOrderFingerprints
+          : [],
       };
     }
   } catch {
@@ -3693,7 +3924,70 @@ function loadAdminStore(): AdminStoreData {
     emailSupportRequests: [],
     whatsappMessageMap: {},
     lastWhatsAppAccountId: null,
+    flaggedOrders: [],
+    recentOrderFingerprints: [],
   };
+}
+
+function buildOrderFingerprintKey(
+  network: ServiceNetworkKey,
+  capacity: number,
+  phone: string
+): string {
+  return `${network}|${Number(capacity)}|${normalizeGhPhone(phone)}`;
+}
+
+function pruneOrderFingerprints(nowMs = Date.now()) {
+  const cutoff = nowMs - DUPLICATE_ORDER_WINDOW_MS * 2;
+  adminStore.recentOrderFingerprints = adminStore.recentOrderFingerprints.filter(
+    (entry) => entry && entry.createdAtMs >= cutoff
+  );
+}
+
+function findRecentDuplicateOrder(
+  network: ServiceNetworkKey,
+  capacity: number,
+  phone: string
+): OrderFingerprintRecord | null {
+  const nowMs = Date.now();
+  pruneOrderFingerprints(nowMs);
+  const key = buildOrderFingerprintKey(network, capacity, phone);
+  const cutoff = nowMs - DUPLICATE_ORDER_WINDOW_MS;
+  for (let i = adminStore.recentOrderFingerprints.length - 1; i >= 0; i -= 1) {
+    const entry = adminStore.recentOrderFingerprints[i];
+    if (entry.key === key && entry.createdAtMs >= cutoff) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+function recordOrderFingerprint(
+  network: ServiceNetworkKey,
+  capacity: number,
+  phone: string,
+  orderRef: string
+) {
+  const nowMs = Date.now();
+  pruneOrderFingerprints(nowMs);
+  adminStore.recentOrderFingerprints.push({
+    key: buildOrderFingerprintKey(network, capacity, phone),
+    orderRef,
+    createdAtMs: nowMs,
+  });
+  if (adminStore.recentOrderFingerprints.length > 500) {
+    adminStore.recentOrderFingerprints = adminStore.recentOrderFingerprints.slice(-500);
+  }
+  saveAdminStore();
+}
+
+function recordFlaggedOrder(entry: StoredFlaggedOrder) {
+  if (adminStore.flaggedOrders.some((o) => o.id === entry.id)) return;
+  adminStore.flaggedOrders.unshift(entry);
+  if (adminStore.flaggedOrders.length > 500) {
+    adminStore.flaggedOrders = adminStore.flaggedOrders.slice(0, 500);
+  }
+  saveAdminStore();
 }
 
 let adminStore: AdminStoreData = loadAdminStore();
@@ -5114,6 +5408,194 @@ app.delete('/api/admin/messages/:accountId', requireAdmin, (req, res) => {
   delete adminStore.messages[accountId];
   saveAdminStore();
   res.json({ status: 'success' });
+});
+
+// Flagged Orders (duplicate protection queue) — Admin only
+app.get('/api/admin/flagged-orders', requireAdmin, (_req, res) => {
+  res.json({
+    status: 'success',
+    data: adminStore.flaggedOrders,
+  });
+});
+
+const unpausingFlaggedRefs = new Set<string>();
+
+app.post('/api/admin/flagged-orders/:id/approve', requireAdmin, async (req, res) => {
+  const orderId = String(req.params.id ?? '').trim();
+  if (!orderId) {
+    res.status(400).json({ status: 'error', message: 'Missing flagged order ID.' });
+    return;
+  }
+
+  let entry = adminStore.flaggedOrders.find((o) => o.id === orderId || o.orderReference === orderId);
+  if (entry?.status === 'approved') {
+    res.json({
+      status: 'success',
+      alreadyDispatched: true,
+      data: { ...entry, orderStatus: 'processing' },
+    });
+    return;
+  }
+
+  if (entry && (entry.status === 'refunded' || entry.status === 'cancelled')) {
+    res.status(409).json({
+      status: 'error',
+      message: `Order ${entry.orderReference} has already been ${entry.status} and cannot be sent to DataMart.`,
+    });
+    return;
+  }
+
+  if (!getApiKey()) {
+    res.status(503).json({
+      status: 'error',
+      message: 'DATAMART_API_KEY is not configured on the server yet.',
+    });
+    return;
+  }
+
+  if (!entry) {
+    const rawPhone = req.body?.phoneNumber ?? req.body?.recipient;
+    const normalizedPhone = normalizeGhPhone(rawPhone);
+    if (!/^0\d{9}$/.test(normalizedPhone)) {
+      res.status(400).json({
+        status: 'error',
+        message: 'Cannot forward to DataMart: recipient phone number is invalid.',
+      });
+      return;
+    }
+
+    const mappedNetwork = NETWORK_CODE_MAP[String(req.body?.network ?? '').trim()];
+    const displayNetwork = mappedNetwork ? toDisplayNetwork(mappedNetwork) : null;
+    if (!mappedNetwork || !displayNetwork) {
+      res.status(400).json({
+        status: 'error',
+        message: 'Cannot forward to DataMart: unsupported network.',
+      });
+      return;
+    }
+
+    const capacityNum = Number(req.body?.capacity ?? req.body?.gb);
+    if (!Number.isFinite(capacityNum) || capacityNum <= 0 || capacityNum > 500) {
+      res.status(400).json({
+        status: 'error',
+        message: 'Cannot forward to DataMart: invalid bundle size (GB).',
+      });
+      return;
+    }
+
+    const safeRef = String(req.body?.orderReference || orderId).trim().slice(0, 120);
+    const amountNum = Number(req.body?.amount ?? 0);
+    entry = {
+      id: safeRef,
+      orderReference: safeRef,
+      network: displayNetwork,
+      apiNetwork: mappedNetwork,
+      capacity: capacityNum,
+      phoneNumber: normalizedPhone,
+      amount: Number.isFinite(amountNum) && amountNum >= 0 ? Number(amountNum.toFixed(2)) : 0,
+      paymentMethod: req.body?.paymentMethod === 'momo' ? 'momo' : 'wallet',
+      status: 'paused',
+      reason:
+        typeof req.body?.reason === 'string' && req.body.reason.trim()
+          ? req.body.reason.trim().slice(0, 300)
+          : `Duplicate order flagged automatically within 10 minutes (${displayNetwork} ${capacityNum}GB to ${normalizedPhone}).`,
+      idempotencyKey: `flagged-unpause-${safeRef.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80) || crypto.randomUUID()}`,
+      createdAt: new Date().toISOString(),
+      accountId:
+        typeof req.body?.accountId === 'string' && req.body.accountId.trim()
+          ? req.body.accountId.trim().slice(0, 120)
+          : undefined,
+      customerName:
+        typeof req.body?.customerName === 'string' && req.body.customerName.trim()
+          ? req.body.customerName.trim().slice(0, 100)
+          : undefined,
+      customerEmail:
+        typeof req.body?.customerEmail === 'string' && req.body.customerEmail.trim()
+          ? req.body.customerEmail.trim().slice(0, 160)
+          : undefined,
+    };
+  }
+
+  const lockKey = (entry.orderReference || entry.id).toLowerCase();
+  if (unpausingFlaggedRefs.has(lockKey)) {
+    res.status(409).json({
+      status: 'error',
+      message: 'This order is already being sent to DataMart. Please wait a moment.',
+    });
+    return;
+  }
+
+  unpausingFlaggedRefs.add(lockKey);
+  try {
+    const idempotencyKey =
+      entry.idempotencyKey ||
+      `flagged-unpause-${entry.orderReference.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80) || crypto.randomUUID()}`;
+    const payload = {
+      phoneNumber: entry.phoneNumber,
+      network: entry.apiNetwork,
+      capacity: String(entry.capacity),
+      gateway: 'wallet',
+    };
+    let dmResult = await callDatamart(DATAMART_PURCHASE_URL, 'POST', payload, {
+      'X-Idempotency-Key': idempotencyKey,
+    });
+    if (dmResult.status === 404) {
+      dmResult = await callDatamart('/purchase', 'POST', payload, {
+        'X-Idempotency-Key': idempotencyKey,
+      });
+    }
+    recordNetworkPurchaseOutcome(entry.network, dmResult.status, dmResult.data, entry.capacity);
+
+    const dmData =
+      dmResult.data?.data && typeof dmResult.data.data === 'object'
+        ? (dmResult.data.data as Record<string, unknown>)
+        : null;
+    if (dmResult.status >= 200 && dmResult.status < 300 && dmResult.data?.status === 'success' && dmData) {
+      entry.status = 'approved';
+      entry.idempotencyKey = idempotencyKey;
+      entry.datamartOrderRef = String(dmData.orderReference ?? '');
+      entry.updatedAt = new Date().toISOString();
+      recordFlaggedOrder(entry);
+      recordOrderFingerprint(
+        entry.network,
+        entry.capacity,
+        entry.phoneNumber,
+        entry.datamartOrderRef || entry.orderReference
+      );
+      res.json({
+        status: 'success',
+        data: {
+          ...entry,
+          purchaseId: dmData.purchaseId ? String(dmData.purchaseId) : undefined,
+          orderStatus: String(dmData.orderStatus ?? 'processing'),
+        },
+      });
+      return;
+    }
+
+    res.status(dmResult.status >= 400 ? dmResult.status : 502).json({
+      status: 'error',
+      message:
+        typeof dmResult.data?.message === 'string' && dmResult.data.message
+          ? dmResult.data.message
+          : 'Could not forward unpaused order to DataMart.',
+    });
+  } finally {
+    unpausingFlaggedRefs.delete(lockKey);
+  }
+});
+
+app.post('/api/admin/flagged-orders/:id/reject', requireAdmin, (req, res) => {
+  const orderId = String(req.params.id ?? '').trim();
+  const entry = adminStore.flaggedOrders.find((o) => o.id === orderId || o.orderReference === orderId);
+  if (!entry) {
+    res.status(404).json({ status: 'error', message: 'Flagged order not found on server.' });
+    return;
+  }
+  entry.status = 'refunded';
+  entry.updatedAt = new Date().toISOString();
+  saveAdminStore();
+  res.json({ status: 'success', data: entry });
 });
 
 // =========================================================================

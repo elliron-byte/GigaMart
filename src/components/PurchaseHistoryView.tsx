@@ -18,6 +18,8 @@ import {
   Receipt,
   AlertCircle,
   CheckCircle2,
+  PauseCircle,
+  MessageSquare,
   X,
 } from 'lucide-react';
 import { NetworkId, OrderRecord } from '../types';
@@ -49,6 +51,7 @@ interface PurchaseHistoryViewProps {
   supportWhatsapp?: string;
   onBack: () => void;
   onPlaceNewOrder: () => void;
+  onOpenChat?: () => void;
   onRefreshAccount?: () => Promise<void>;
   onUpdateOrderStatus?: (reference: string, data: OrderStatusData) => void;
   onOrderCancelled?: (reference: string, data: CancelOrderData) => void;
@@ -65,6 +68,7 @@ type StatusFilterValue =
   | 'Processing'
   | 'Pending'
   | 'Waiting'
+  | 'Paused'
   | 'Failed'
   | 'Cancelled'
   | 'Refunded';
@@ -147,6 +151,13 @@ function getStatusBadgeClasses(status: OrderRecord['status']): {
         box: 'bg-sky-500/[0.08] border-sky-500/30',
         boxTitle: 'text-sky-300',
       };
+    case 'Paused':
+      return {
+        pill: 'bg-orange-500/15 text-orange-300 border-orange-500/40',
+        dot: 'bg-orange-400',
+        box: 'bg-orange-500/[0.1] border-orange-500/35',
+        boxTitle: 'text-orange-300',
+      };
     case 'Waiting':
     case 'Pending':
       return {
@@ -201,6 +212,7 @@ export function PurchaseHistoryView({
   supportWhatsapp = '',
   onBack,
   onPlaceNewOrder,
+  onOpenChat,
   onRefreshAccount,
   onUpdateOrderStatus,
   onOrderCancelled,
@@ -465,8 +477,13 @@ export function PurchaseHistoryView({
     const todayStr = now.toDateString();
 
     return allOrders.filter((order) => {
+      const effectiveStatus: OrderRecord['status'] =
+        order.status === 'Paused' ||
+        ((order.source === 'Flagged' || order.flagged) && order.status === 'Waiting')
+          ? 'Paused'
+          : order.status;
       if (networkFilter !== 'ALL' && order.network !== networkFilter) return false;
-      if (statusFilter !== 'ALL' && order.status !== statusFilter) return false;
+      if (statusFilter !== 'ALL' && effectiveStatus !== statusFilter) return false;
 
       if (dateRange !== 'ALL') {
         const orderDate = new Date(order.createdAt);
@@ -1020,6 +1037,7 @@ export function PurchaseHistoryView({
                   'Processing',
                   'Pending',
                   'Waiting',
+                  'Paused',
                   'Failed',
                   'Cancelled',
                   'Refunded',
@@ -1202,7 +1220,11 @@ export function PurchaseHistoryView({
           {filteredOrders.map((order) => {
             const ref = order.orderReference || order.id;
             const track = deriveShortTrackId(order);
-            const badge = getStatusBadgeClasses(order.status);
+            const isPausedOrder =
+              order.status === 'Paused' ||
+              ((order.source === 'Flagged' || order.flagged) && order.status === 'Waiting');
+            const displayStatus: OrderRecord['status'] = isPausedOrder ? 'Paused' : order.status;
+            const badge = getStatusBadgeClasses(displayStatus);
             const isRefreshing = refreshingOrderId === order.id;
             const networkName = order.network === 'ATigo' ? 'AirtelTigo' : order.network;
 
@@ -1224,8 +1246,12 @@ export function PurchaseHistoryView({
                       <span
                         className={`mt-1 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11.5px] font-bold ${badge.pill}`}
                       >
-                        <span className={`w-1.5 h-1.5 rounded-full ${badge.dot}`} aria-hidden="true" />
-                        {order.status}
+                        {isPausedOrder ? (
+                          <PauseCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        ) : (
+                          <span className={`w-1.5 h-1.5 rounded-full ${badge.dot}`} aria-hidden="true" />
+                        )}
+                        {displayStatus}
                       </span>
                     </div>
                   </div>
@@ -1328,10 +1354,22 @@ export function PurchaseHistoryView({
 
                 {/* Status Highlight Timestamp Box */}
                 <div className={`rounded-[12px] border px-4 py-3 ${badge.box}`}>
-                  <p className={`text-[13px] font-extrabold ${badge.boxTitle}`}>
-                    {order.status}
-                  </p>
-                  <p className="text-[12.5px] font-bold text-slate-200 mt-0.5 tabular-nums">
+                  <div className="flex items-center gap-1.5">
+                    {isPausedOrder && (
+                      <PauseCircle className="w-4 h-4 text-orange-300 shrink-0" aria-hidden="true" />
+                    )}
+                    <p className={`text-[13px] font-extrabold ${badge.boxTitle}`}>
+                      {isPausedOrder ? 'Paused — Flagged Automatically' : displayStatus}
+                    </p>
+                  </div>
+                  {isPausedOrder ? (
+                    <p className="text-[12.5px] font-medium text-orange-100/95 mt-1 leading-relaxed">
+                      This order was flagged automatically as a duplicate (same network, package, and
+                      number within 10 minutes) and paused before delivery. Please contact customer
+                      support for assistance.
+                    </p>
+                  ) : null}
+                  <p className="text-[12.5px] font-bold text-slate-200 mt-1 tabular-nums">
                     {formatShortDateTime(order.updatedAt || order.createdAt)}
                   </p>
                 </div>
@@ -1347,7 +1385,7 @@ export function PurchaseHistoryView({
                   <button
                     type="button"
                     onClick={() => handleCopyAllDetails(order)}
-                    className="w-full py-3 rounded-[13px] bg-[#0a101d] hover:bg-[#1a253a] border border-white/[0.1] text-white text-[13.5px] font-extrabold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    className="w-full py-3 rounded-[13px] bg-[#162238] hover:bg-[#242d3e] border border-white/15 text-slate-100 text-[13.5px] font-extrabold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
                   >
                     {copiedKey === `all-${order.id}` ? (
                       <>
@@ -1372,8 +1410,21 @@ export function PurchaseHistoryView({
                   </button>
                 </div>
 
+                {/* Contact Support button for Paused / Flagged orders */}
+                {isPausedOrder && onOpenChat && (
+                  <button
+                    type="button"
+                    onClick={onOpenChat}
+                    className="w-full py-2.5 rounded-xl bg-orange-500/20 hover:bg-orange-500/30 border border-orange-400/40 text-xs sm:text-[13px] font-extrabold text-orange-200 inline-flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <MessageSquare className="w-4 h-4" />
+                    Contact Customer Support
+                  </button>
+                )}
+
                 {/* Active Order Cancel Action */}
                 {order.network !== 'Checkers' &&
+                  !isPausedOrder &&
                   (order.status === 'Pending' || order.status === 'Waiting') && (
                     <button
                       type="button"

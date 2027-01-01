@@ -194,7 +194,6 @@ export function CustomerTransactionsView({
   const [loading, setLoading] = useState(false);
   const [apiTxs, setApiTxs] = useState<AccountTransactionItem[]>([]);
   const [apiPurchases, setApiPurchases] = useState<PurchaseHistoryItem[]>([]);
-  const [apiBalance, setApiBalance] = useState<number | null>(null);
 
   const loadAllLedgerData = useCallback(async () => {
     if (!apiConfigured) return;
@@ -202,13 +201,9 @@ export function CustomerTransactionsView({
     try {
       const firstTx = await fetchAccountTransactions(1, 100);
       let allTxItems: AccountTransactionItem[] = [];
-      let liveBal: number | null = null;
 
       if (firstTx.ok && firstTx.payload.data) {
         allTxItems = [...(firstTx.payload.data.transactions ?? [])];
-        if (typeof firstTx.payload.data.currentBalance === 'number') {
-          liveBal = firstTx.payload.data.currentBalance;
-        }
         const totalPages = firstTx.payload.data.pagination?.totalPages ?? 1;
         if (totalPages > 1) {
           const extraPages = await Promise.all(
@@ -253,9 +248,6 @@ export function CustomerTransactionsView({
 
       setApiTxs(allTxItems);
       setApiPurchases(allPurchaseItems);
-      if (liveBal !== null && Number.isFinite(liveBal)) {
-        setApiBalance(liveBal);
-      }
     } finally {
       setLoading(false);
     }
@@ -370,7 +362,7 @@ export function CustomerTransactionsView({
     const spentTotal = Number(statusBuckets.Completed.total.toFixed(2));
     const spentOrdersCount = statusBuckets.Completed.count;
     const expectedBalance = Number((depositedTotal - spentTotal + refundsTotal).toFixed(2));
-    const actualBalance = Number((apiBalance ?? balance).toFixed(2));
+    const actualBalance = Number(balance.toFixed(2));
 
     return {
       depositedTotal,
@@ -383,7 +375,7 @@ export function CustomerTransactionsView({
       expectedBalance,
       actualBalance,
     };
-  }, [mergedTransactions, apiPurchases, orders, apiBalance, balance]);
+  }, [mergedTransactions, apiPurchases, orders, balance]);
 
   const visibleList = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();

@@ -101,6 +101,7 @@ export function App() {
     notificationsCount: 0,
     verifiedCount: 0,
     outOfStockCount: 0,
+    flaggedCount: 0,
   });
 
   useEffect(() => {
@@ -185,6 +186,7 @@ export function App() {
     badge: number;
   }> = [
     { id: 'accounts', label: 'Accounts', icon: Users, badge: panelMeta.accountsCount },
+    { id: 'flagged', label: 'Flagged Orders', icon: ShieldAlert, badge: panelMeta.flaggedCount },
     { id: 'messages', label: 'Messages', icon: MessageSquare, badge: panelMeta.unreadMessages },
     {
       id: 'notifications',

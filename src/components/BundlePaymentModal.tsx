@@ -10,6 +10,7 @@ import {
   Copy,
   Check,
   AlertCircle,
+  PauseCircle,
 } from 'lucide-react';
 import { BundlePlan } from '../types';
 import { MtnLogo, AtigoLogo, TelecelLogo } from './BrandLogos';
@@ -39,6 +40,8 @@ interface BundlePaymentModalProps {
     orderReference?: string;
     chargedAmount?: number;
     balanceAfter?: number;
+    flagged?: boolean;
+    message?: string;
   }>;
   onCustomerOrderFulfilled?: (summary: CustomerOrderSummary) => void;
 }
@@ -97,6 +100,7 @@ export function BundlePaymentModal({
     subtitle: string;
     reference?: string;
     remainingBalance?: number;
+    paused?: boolean;
   } | null>(null);
 
   const networkDisplayName = network === 'ATigo' ? 'AirtelTigo' : network;
@@ -174,10 +178,14 @@ export function BundlePaymentModal({
           ? res.balanceAfter
           : Number(Math.max(0, balance - charged).toFixed(2));
       setDoneInfo({
-        title: 'Successful!',
-        subtitle: `${networkDisplayName} ${plan.label} has been sent to ${phoneNumber}. GH₵ ${charged.toFixed(2)} deducted from your GigaMart wallet.`,
+        title: res.flagged ? 'Order Paused' : 'Successful!',
+        subtitle: res.flagged
+          ? res.message ||
+            `This duplicate ${networkDisplayName} ${plan.label} order for ${phoneNumber} was flagged automatically and paused before processing. GH₵ ${charged.toFixed(2)} is held from your wallet. Please contact customer support.`
+          : `${networkDisplayName} ${plan.label} has been sent to ${phoneNumber}. GH₵ ${charged.toFixed(2)} deducted from your GigaMart wallet.`,
         reference: res.orderReference,
         remainingBalance: nextBal,
+        paused: Boolean(res.flagged),
       });
       setStep('done');
     } catch {
@@ -296,10 +304,17 @@ export function BundlePaymentModal({
         if (cancelled) return;
         if (res.ok && res.payload.data) {
           onCustomerOrderFulfilled?.(res.payload.data);
+          const isPaused =
+            Boolean(res.payload.data.flagged) ||
+            res.payload.data.status === 'paused' ||
+            res.payload.data.orderStatus === 'paused';
           setDoneInfo({
-            title: 'Payment Confirmed!',
-            subtitle: `${res.payload.data.capacity}GB ${networkDisplayName} queued for ${res.payload.data.phoneNumber}.`,
+            title: isPaused ? 'Order Paused' : 'Payment Confirmed!',
+            subtitle: isPaused
+              ? `This duplicate ${res.payload.data.capacity}GB ${networkDisplayName} order for ${res.payload.data.phoneNumber} was flagged automatically and paused before processing. Please contact customer support.`
+              : `${res.payload.data.capacity}GB ${networkDisplayName} queued for ${res.payload.data.phoneNumber}.`,
             reference: res.payload.data.orderReference || res.payload.data.reference,
+            paused: isPaused,
           });
           setStep('done');
         }
@@ -696,11 +711,27 @@ export function BundlePaymentModal({
 
           {step === 'done' && doneInfo && (
             <div className="py-4 text-center space-y-3">
-              <div className="w-16 h-16 rounded-full bg-emerald-500/15 text-[#34d399] flex items-center justify-center mx-auto">
-                <CheckCircle2 className="w-9 h-9" />
+              <div
+                className={`w-16 h-16 rounded-full flex items-center justify-center mx-auto ${
+                  doneInfo.paused
+                    ? 'bg-amber-500/15 text-amber-400'
+                    : 'bg-emerald-500/15 text-[#34d399]'
+                }`}
+              >
+                {doneInfo.paused ? (
+                  <PauseCircle className="w-9 h-9" />
+                ) : (
+                  <CheckCircle2 className="w-9 h-9" />
+                )}
               </div>
               <h4 className="text-xl font-extrabold text-white">{doneInfo.title}</h4>
               <p className="text-sm text-slate-300 leading-relaxed">{doneInfo.subtitle}</p>
+              {doneInfo.paused && (
+                <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-3.5 py-2.5 text-xs text-amber-200 font-semibold leading-relaxed">
+                  Flagged automatically (duplicate order within 10 minutes). Do not reorder — please
+                  contact customer support for review.
+                </div>
+              )}
               {typeof doneInfo.remainingBalance === 'number' && (
                 <div className="rounded-xl bg-[#0c1526] border border-emerald-500/30 px-4 py-2.5 flex items-center justify-between text-sm">
                   <span className="text-slate-300 font-semibold">Remaining Wallet Balance</span>

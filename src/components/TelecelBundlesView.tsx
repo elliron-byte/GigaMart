@@ -42,6 +42,8 @@ interface TelecelBundlesViewProps {
     orderReference?: string;
     chargedAmount?: number;
     balanceAfter?: number;
+    flagged?: boolean;
+    message?: string;
   }>;
   onCustomerOrderFulfilled?: (summary: CustomerOrderSummary) => void;
 }

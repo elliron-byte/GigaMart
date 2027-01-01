@@ -163,8 +163,8 @@ const DEFAULT_STATE: AppState = {
   },
   theme: 'gold',
   store: {
-    storeName: 'Benedict Data Hub',
-    slug: 'benedict-data-hub',
+    storeName: 'Elliron Data Hub',
+    slug: 'elliron-data-hub',
     markupPercent: 12,
     whatsapp: '0240000000',
     announcement: 'Fast, reliable MTN, ATigo & Telecel bundles 24/7!',
@@ -175,6 +175,58 @@ const DEFAULT_STATE: AppState = {
 
 function replaceDatamartBrand(value: string): string {
   return value.replace(/\bdata\s*mart(?:\s+gh(?:ana)?)?\b/gi, 'GigaMart');
+}
+
+function computeWalletBalanceFromTransactions(txs: TransactionRecord[]): number {
+  let total = 0;
+  for (const tx of txs) {
+    const amt = Number(tx.amount);
+    if (!Number.isFinite(amt) || amt <= 0) continue;
+    if (tx.type === 'deposit' || tx.type === 'refund') {
+      total += amt;
+    } else if (tx.type === 'order' || tx.type === 'withdrawal') {
+      total -= amt;
+    }
+  }
+  return Number(Math.max(0, total).toFixed(2));
+}
+
+const DUPLICATE_ORDER_WINDOW_MS = 10 * 60 * 1000;
+
+function normalizeRecipientPhone(raw: string): string {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (digits.startsWith('233') && digits.length >= 12) return `0${digits.slice(3, 12)}`;
+  if (digits.length === 9 && /^[235]/.test(digits)) return `0${digits}`;
+  return digits.slice(0, 10);
+}
+
+function findDuplicateRecentOrder(
+  orders: OrderRecord[],
+  network: NetworkId,
+  gb: number,
+  recipient: string
+): OrderRecord | null {
+  if (network === 'Checkers' || !Number.isFinite(gb) || gb <= 0) return null;
+  const targetPhone = normalizeRecipientPhone(recipient);
+  if (!/^0\d{9}$/.test(targetPhone)) return null;
+  const cutoff = Date.now() - DUPLICATE_ORDER_WINDOW_MS;
+  for (const order of orders) {
+    if (order.network !== network) continue;
+    if (Number(order.gb) !== Number(gb)) continue;
+    if (normalizeRecipientPhone(order.recipient) !== targetPhone) continue;
+    if (
+      order.status === 'Failed' ||
+      order.status === 'Cancelled' ||
+      order.status === 'Refunded'
+    ) {
+      continue;
+    }
+    const createdMs = Date.parse(order.createdAt);
+    if (Number.isFinite(createdMs) && createdMs >= cutoff) {
+      return order;
+    }
+  }
+  return null;
 }
 
 function loadInitialState(): AppState {
@@ -201,11 +253,25 @@ function loadInitialState(): AppState {
             message: typeof n.message === 'string' ? replaceDatamartBrand(n.message) : n.message,
           }))
       : [];
+    const mergedStore = { ...DEFAULT_STATE.store, ...(parsed.store ?? {}) };
+    const normalizedStore = {
+      ...mergedStore,
+      storeName:
+        typeof mergedStore.storeName === 'string' &&
+        mergedStore.storeName.trim().toLowerCase() === 'benedict data hub'
+          ? 'Elliron Data Hub'
+          : mergedStore.storeName,
+      slug:
+        typeof mergedStore.slug === 'string' &&
+        mergedStore.slug.trim().toLowerCase() === 'benedict-data-hub'
+          ? 'elliron-data-hub'
+          : mergedStore.slug,
+    };
     return {
       ...DEFAULT_STATE,
       ...parsed,
       profile: { ...DEFAULT_STATE.profile, ...(parsed.profile ?? {}) },
-      store: { ...DEFAULT_STATE.store, ...(parsed.store ?? {}) },
+      store: normalizedStore,
       orders: Array.isArray(parsed.orders) ? parsed.orders : [],
       transactions: normalizedTxs,
       notifications: normalizedNotifications,
@@ -403,7 +469,12 @@ export default function App() {
     const uid = firebaseUidRef.current;
     if (!uid) return;
     try {
-      await saveCloudOrder(uid, order);
+      // Firestore rules allow 'Waiting' (not 'Paused'), while source: 'Flagged' identifies paused orders.
+      const firestoreOrder: OrderRecord =
+        order.status === 'Paused'
+          ? { ...order, status: 'Waiting', source: 'Flagged' }
+          : order;
+      await saveCloudOrder(uid, firestoreOrder);
       setFirebaseSyncError(null);
     } catch (err) {
       setFirebaseSyncError(
@@ -588,18 +659,9 @@ export default function App() {
     }
 
     let resolvedUserId = datamartUserId;
-    if (balRes?.ok && balRes.payload.data) {
-      if (balRes.payload.data.user?.id) {
-        resolvedUserId = String(balRes.payload.data.user.id);
-        setDatamartUserId(resolvedUserId);
-      }
-      if (Number.isFinite(Number(balRes.payload.data.balance))) {
-        const liveBalance = Number(balRes.payload.data.balance);
-        setState((prev) => ({
-          ...prev,
-          balance: liveBalance,
-        }));
-      }
+    if (balRes?.ok && balRes.payload.data?.user?.id) {
+      resolvedUserId = String(balRes.payload.data.user.id);
+      setDatamartUserId(resolvedUserId);
     }
 
     if (resolvedUserId) {
@@ -749,63 +811,6 @@ export default function App() {
         retryTimer = window.setTimeout(() => {
           void checkStatus(attempt + 1);
         }, attempt === 0 ? 2500 : 6000);
-      }
-
-      if (status.paystackConfigured && !paystackCallbackCheckedRef.current) {
-        const params = new URLSearchParams(window.location.search);
-        const callbackRef = (params.get('reference') || params.get('trxref') || '').trim();
-        const isWalletDeposit = /^DM-PS-[A-Za-z0-9-]+$/.test(callbackRef);
-        const isCustomerOrder = /^DM-ORD-[A-Za-z0-9-]+$/.test(callbackRef);
-
-        if (isWalletDeposit || isCustomerOrder) {
-          paystackCallbackCheckedRef.current = true;
-          const cleanupUrl = () => {
-            params.delete('reference');
-            params.delete('trxref');
-            const remaining = params.toString();
-            const cleanUrl = `${window.location.pathname}${remaining ? `?${remaining}` : ''}${window.location.hash}`;
-            window.history.replaceState({}, '', cleanUrl);
-          };
-
-          if (isWalletDeposit) {
-            verifyPaystackPayment(callbackRef)
-              .then((res) => {
-                const d = res.payload.data;
-                if (res.ok && d?.paid && d.currency === 'GHS') {
-                  handleConfirmDeposit({
-                    amount: d.amount,
-                    method: `Paystack (${d.channel === 'card' ? 'Card' : 'MoMo'})`,
-                    phone: d.customerEmail || 'Paystack Checkout',
-                    reference: d.reference,
-                  });
-                }
-              })
-              .catch(() => {
-                // Silent; user can re-verify inside the Deposit modal
-              })
-              .finally(cleanupUrl);
-          } else {
-            fulfillCustomerOrder(callbackRef)
-              .then((res) => {
-                if (res.ok && res.payload.data) {
-                  handleCustomerOrderFulfilled(res.payload.data);
-                  setCustomerNotice({
-                    kind: 'success',
-                    text: `Payment confirmed! ${res.payload.data.capacity}GB ${res.payload.data.network} queued for ${res.payload.data.phoneNumber}.`,
-                  });
-                } else if (res.payload.message) {
-                  setCustomerNotice({ kind: 'error', text: res.payload.message });
-                }
-              })
-              .catch(() => {
-                setCustomerNotice({
-                  kind: 'error',
-                  text: `Could not verify order ${callbackRef} automatically. Check Orders or retry.`,
-                });
-              })
-              .finally(cleanupUrl);
-          }
-        }
       }
     };
 
@@ -960,8 +965,14 @@ export default function App() {
             (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
           );
 
+          const hasDepositTx = mergedTransactions.some((t) => t.type === 'deposit');
+          const resolvedBalance = hasDepositTx
+            ? computeWalletBalanceFromTransactions(mergedTransactions)
+            : prev.balance;
+
           return {
             ...prev,
+            balance: resolvedBalance,
             theme: cloudSettings?.theme ?? prev.theme,
             profile: cloudSettings
               ? {
@@ -995,22 +1006,60 @@ export default function App() {
     void loadCloudData();
     const unsubOrders = subscribeOwnOrders(uid, (liveOrders) => {
       if (cancelled || liveOrders.length === 0) return;
+      const refundsToSync: TransactionRecord[] = [];
       setState((prev) => {
         const orderMap = new Map<string, OrderRecord>();
         for (const o of prev.orders) {
           orderMap.set((o.orderReference || o.id).toLowerCase(), o);
         }
+        const existingTxRefs = new Set(prev.transactions.map((t) => t.reference.toLowerCase()));
+        let nextBalance = prev.balance;
+        const addedRefundTxs: TransactionRecord[] = [];
         let changed = false;
-        for (const liveOrder of liveOrders) {
+
+        for (const rawLive of liveOrders) {
+          const liveOrder: OrderRecord =
+            rawLive.source === 'Flagged' && rawLive.status === 'Waiting'
+              ? { ...rawLive, status: 'Paused', flagged: true }
+              : rawLive;
           const key = (liveOrder.orderReference || liveOrder.id).toLowerCase();
           const existing = orderMap.get(key);
           if (!existing) {
             orderMap.set(key, liveOrder);
             changed = true;
           } else if (existing.status !== liveOrder.status) {
+            // If admin rejected/refunded a flagged wallet order, automatically refund it once
+            const wasFlagged =
+              existing.source === 'Flagged' || existing.flagged || liveOrder.source === 'Flagged';
+            if (
+              wasFlagged &&
+              (liveOrder.status === 'Refunded' || liveOrder.status === 'Cancelled') &&
+              existing.status !== 'Refunded' &&
+              existing.status !== 'Cancelled'
+            ) {
+              const refundRef = `FLAG-REFUND-${liveOrder.orderReference || liveOrder.id}`;
+              if (!existingTxRefs.has(refundRef.toLowerCase()) && liveOrder.amount > 0) {
+                nextBalance = Number((nextBalance + liveOrder.amount).toFixed(2));
+                const refundTx: TransactionRecord = {
+                  id: generateId('TX'),
+                  type: 'refund',
+                  method: 'GigaMart Refund',
+                  description: `Refunded paused order (${liveOrder.network} ${liveOrder.planLabel} → ${liveOrder.recipient})`,
+                  amount: Number(liveOrder.amount.toFixed(2)),
+                  balanceAfter: nextBalance,
+                  createdAt: new Date().toISOString(),
+                  reference: refundRef,
+                };
+                existingTxRefs.add(refundRef.toLowerCase());
+                addedRefundTxs.push(refundTx);
+                refundsToSync.push(refundTx);
+              }
+            }
             orderMap.set(key, {
               ...existing,
               status: liveOrder.status,
+              flagged: liveOrder.status === 'Paused',
+              purchaseId: liveOrder.purchaseId ?? existing.purchaseId,
               updatedAt: liveOrder.updatedAt ?? existing.updatedAt,
             });
             changed = true;
@@ -1020,8 +1069,21 @@ export default function App() {
         const merged = Array.from(orderMap.values()).sort(
           (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
         );
-        return { ...prev, orders: merged };
+        return {
+          ...prev,
+          balance: nextBalance,
+          orders: merged,
+          transactions:
+            addedRefundTxs.length > 0
+              ? [...addedRefundTxs, ...prev.transactions]
+              : prev.transactions,
+        };
       });
+      if (refundsToSync.length > 0) {
+        for (const rtx of refundsToSync) {
+          void syncTxToCloud(rtx);
+        }
+      }
     });
 
     return () => {
@@ -1029,6 +1091,81 @@ export default function App() {
       unsubOrders();
     };
   }, [authReady, firebaseUser, googleAuthPending]);
+
+  // Verify Paystack redirect callbacks only after Firebase Auth is ready so deposits
+  // are guaranteed to save to the signed-in user's Firestore ledger and balance.
+  useEffect(() => {
+    if (!paystackConfigured || !authReady || !firebaseUser || googleAuthPending) return;
+    if (paystackCallbackCheckedRef.current) return;
+
+    const params = new URLSearchParams(window.location.search);
+    const callbackRef = (params.get('reference') || params.get('trxref') || '').trim();
+    const isWalletDeposit = /^DM-PS-[A-Za-z0-9-]+$/.test(callbackRef);
+    const isCustomerOrder = /^DM-ORD-[A-Za-z0-9-]+$/.test(callbackRef);
+    if (!isWalletDeposit && !isCustomerOrder) return;
+
+    paystackCallbackCheckedRef.current = true;
+    const cleanupUrl = () => {
+      params.delete('reference');
+      params.delete('trxref');
+      const remaining = params.toString();
+      const cleanUrl = `${window.location.pathname}${remaining ? `?${remaining}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', cleanUrl);
+    };
+
+    if (isWalletDeposit) {
+      verifyPaystackPayment(callbackRef)
+        .then((res) => {
+          const d = res.payload.data;
+          if (res.ok && d?.paid && d.currency === 'GHS') {
+            handleConfirmDeposit({
+              amount: d.amount,
+              method: `Paystack (${d.channel === 'card' ? 'Card' : 'MoMo'})`,
+              phone: d.customerEmail || 'Paystack Checkout',
+              reference: d.reference,
+            });
+            setCustomerNotice({
+              kind: 'success',
+              text: `Deposit confirmed! GH₵ ${d.amount.toFixed(2)} has been added to your GigaMart wallet.`,
+            });
+          } else {
+            setCustomerNotice({
+              kind: 'error',
+              text:
+                res.payload.message ||
+                `Payment ${callbackRef} has not been confirmed yet. Please refresh in a moment.`,
+            });
+          }
+        })
+        .catch(() => {
+          setCustomerNotice({
+            kind: 'error',
+            text: `Could not verify deposit ${callbackRef} automatically. Please refresh to retry.`,
+          });
+        })
+        .finally(cleanupUrl);
+    } else {
+      fulfillCustomerOrder(callbackRef)
+        .then((res) => {
+          if (res.ok && res.payload.data) {
+            handleCustomerOrderFulfilled(res.payload.data);
+            setCustomerNotice({
+              kind: 'success',
+              text: `Payment confirmed! ${res.payload.data.capacity}GB ${res.payload.data.network} queued for ${res.payload.data.phoneNumber}.`,
+            });
+          } else if (res.payload.message) {
+            setCustomerNotice({ kind: 'error', text: res.payload.message });
+          }
+        })
+        .catch(() => {
+          setCustomerNotice({
+            kind: 'error',
+            text: `Could not verify order ${callbackRef} automatically. Check Orders or retry.`,
+          });
+        })
+        .finally(cleanupUrl);
+    }
+  }, [paystackConfigured, authReady, firebaseUser, googleAuthPending]);
 
   // Live global pricing listener: any price change saved in Admin Panel updates on every user's site immediately
   useEffect(() => {
@@ -1264,31 +1401,38 @@ export default function App() {
   }, [livePlans, mergedRetailPriceMap, mergedCheckerPriceMap]);
 
   const handleCustomerOrderFulfilled = (summary: CustomerOrderSummary) => {
+    const isPaused =
+      Boolean(summary.flagged) ||
+      summary.status === 'paused' ||
+      summary.orderStatus === 'paused';
     const orderRecord: OrderRecord = {
-      id: summary.orderReference || summary.purchaseId || generateId('ORD'),
+      id: summary.orderReference || summary.purchaseId || summary.reference || generateId('ORD'),
       network: summary.network,
       planLabel: `${summary.capacity}GB`,
       recipient: summary.phoneNumber,
       gb: summary.capacity,
       amount: summary.paidAmount,
-      status: mapOrderStatusLabel(summary.orderStatus),
+      status: isPaused ? 'Paused' : mapOrderStatusLabel(summary.orderStatus),
       createdAt: summary.fulfilledAt || summary.createdAt || new Date().toISOString(),
-      source: 'Single',
-      orderReference: summary.orderReference,
+      source: isPaused ? 'Flagged' : 'Single',
+      orderReference: summary.orderReference || summary.reference,
       purchaseId: summary.purchaseId,
       paystackReference: summary.reference,
       wholesaleCost: summary.wholesaleCost,
       profit: summary.profit,
+      ...(isPaused
+        ? {
+            flagged: true,
+            matchedOrderRef: summary.matchedOrderRef,
+            flagReason:
+              'Duplicate order flagged automatically within 10 minutes. Please contact customer support.',
+          }
+        : {}),
     };
 
     setState((prev) => {
-      const nextBalance =
-        typeof summary.balanceAfter === 'number' && Number.isFinite(summary.balanceAfter)
-          ? Number(summary.balanceAfter.toFixed(2))
-          : prev.balance;
-
       if (prev.orders.some((o) => o.paystackReference === summary.reference)) {
-        return { ...prev, balance: nextBalance };
+        return prev;
       }
 
       const wholesaleNote =
@@ -1300,13 +1444,14 @@ export default function App() {
 
       return {
         ...prev,
-        balance: nextBalance,
         orders: [orderRecord, ...prev.orders],
         notifications: [
           {
             id: generateId('N'),
-            title: 'Customer Order Fulfilled',
-            message: `${summary.network} ${summary.capacity}GB paid ₵${summary.paidAmount.toFixed(2)}${wholesaleNote}.`,
+            title: isPaused ? 'Order Paused (Flagged)' : 'Customer Order Fulfilled',
+            message: isPaused
+              ? `${summary.network} ${summary.capacity}GB to ${summary.phoneNumber} was flagged automatically as a duplicate and paused. Please contact customer support.`
+              : `${summary.network} ${summary.capacity}GB paid ₵${summary.paidAmount.toFixed(2)}${wholesaleNote}.`,
             time: 'Just now',
             createdAt: new Date().toISOString(),
             source: 'order',
@@ -1488,6 +1633,8 @@ export default function App() {
     chargedAmount?: number;
     balanceAfter?: number;
     cards?: CheckerCard[];
+    flagged?: boolean;
+    message?: string;
   }> => {
     // Freeze purchases immediately if admin or monitor marked the network out of stock / maintenance
     if (network !== 'Checkers') {
@@ -1643,11 +1790,88 @@ export default function App() {
 
     // Live DataMart API purchase when DATAMART_API_KEY is configured in Secrets
     if (network !== 'Checkers' && apiConfigured && idempotencyKey) {
+      const expectedRetailPrice = Number(plan.price.toFixed(2));
+      if (state.balance < expectedRetailPrice) {
+        return {
+          ok: false,
+          error: `Insufficient wallet balance (Balance: ₵${state.balance.toFixed(2)}, Required: ₵${expectedRetailPrice.toFixed(2)}).`,
+        };
+      }
+
+      // Client-side duplicate check BEFORE calling DataMart (protects across serverless cold starts)
+      // Same network + same package (GB) + same phone number within 10 minutes -> pause & flag!
+      const localDup = findDuplicateRecentOrder(allAccountOrders, network, plan.gb, recipient);
+      if (localDup) {
+        const now = new Date().toISOString();
+        const flaggedRef = generateId('FLAG');
+        const resolvedBalanceAfter = Number(
+          Math.max(0, state.balance - expectedRetailPrice).toFixed(2)
+        );
+        const flaggedMessage =
+          'This order was flagged automatically as a duplicate and paused before processing. Please contact customer support.';
+        const orderRecord: OrderRecord = {
+          id: flaggedRef,
+          network,
+          planLabel: `${plan.gb}GB`,
+          recipient,
+          gb: plan.gb,
+          amount: expectedRetailPrice,
+          status: 'Paused',
+          createdAt: now,
+          source: 'Flagged',
+          orderReference: flaggedRef,
+          flagged: true,
+          matchedOrderRef: localDup.orderReference || localDup.id,
+          flagReason: `Duplicate order within 10 minutes (${network} ${plan.gb}GB to ${recipient}).`,
+        };
+        const tx: TransactionRecord = {
+          id: generateId('TX'),
+          type: 'order',
+          method: 'GigaMart Wallet',
+          description: `${network} ${plan.gb}GB → ${recipient} (Paused)`,
+          amount: expectedRetailPrice,
+          balanceAfter: resolvedBalanceAfter,
+          createdAt: now,
+          reference: flaggedRef,
+        };
+        setState((prev) => ({
+          ...prev,
+          balance: Number(Math.max(0, prev.balance - expectedRetailPrice).toFixed(2)),
+          orders: [orderRecord, ...prev.orders],
+          transactions: [tx, ...prev.transactions],
+          notifications: [
+            {
+              id: generateId('N'),
+              title: 'Order Paused (Flagged)',
+              message: `${network} ${plan.gb}GB to ${recipient} was flagged automatically as a duplicate and paused. Please contact customer support.`,
+              time: 'Just now',
+              createdAt: now,
+              source: 'order',
+              read: false,
+            },
+            ...prev.notifications.slice(0, 9),
+          ],
+        }));
+        void syncOrderToCloud(orderRecord);
+        void syncTxToCloud(tx);
+        return {
+          ok: true,
+          flagged: true,
+          orderReference: flaggedRef,
+          chargedAmount: expectedRetailPrice,
+          balanceAfter: resolvedBalanceAfter,
+          message: flaggedMessage,
+        };
+      }
+
       const res = await purchaseDataBundle({
         phoneNumber: recipient,
         network,
         capacity: plan.gb,
         idempotencyKey,
+        accountId: supportAccountId,
+        customerName: state.profile.name,
+        customerEmail: state.profile.email,
       });
 
       if (!res.ok || !res.payload.data) {
@@ -1659,10 +1883,15 @@ export default function App() {
             error: 'This purchase is already being processed. Please wait a moment.',
           };
         }
-        if (p.currentBalance !== undefined && p.requiredAmount !== undefined) {
+        if (
+          p.code === 'SERVICE_WALLET_LOW' ||
+          p.code === 'INSUFFICIENT_BALANCE' ||
+          /insufficient\s+(?:wallet\s+)?balance/i.test(p.message || '')
+        ) {
           return {
             ok: false,
-            error: `${p.message || 'Insufficient wallet balance'} (Balance: ₵${p.currentBalance.toFixed(2)}, Required: ₵${p.requiredAmount.toFixed(2)}).`,
+            error:
+              'This bundle is temporarily unavailable right now. Please try again shortly or contact support.',
           };
         }
         return {
@@ -1672,12 +1901,22 @@ export default function App() {
       }
 
       const d = res.payload.data;
+      const isServerFlagged =
+        res.payload.status === 'flagged' || Boolean(d.flagged) || d.orderStatus === 'paused';
       const now = new Date().toISOString();
-      const chargedAmount = Number.isFinite(Number(d.price)) ? Number(d.price) : plan.price;
-      const computedFallbackBalance = Number(Math.max(0, state.balance - chargedAmount).toFixed(2));
-      const resolvedBalanceAfter = Number.isFinite(Number(d.balanceAfter))
-        ? Number(Number(d.balanceAfter).toFixed(2))
-        : computedFallbackBalance;
+      // Always charge the authoritative admin-configured retail price shown on the bundle card
+      // (never raw DataMart wholesale price).
+      const chargedAmount =
+        typeof d.retailPrice === 'number' && Number.isFinite(d.retailPrice) && d.retailPrice > 0
+          ? Number(d.retailPrice.toFixed(2))
+          : Number.isFinite(Number(plan.price)) && plan.price > 0
+          ? expectedRetailPrice
+          : Number(d.price);
+      const wholesaleCost =
+        typeof d.wholesalePrice === 'number' && Number.isFinite(d.wholesalePrice)
+          ? Number(d.wholesalePrice.toFixed(2))
+          : undefined;
+      const resolvedBalanceAfter = Number(Math.max(0, state.balance - chargedAmount).toFixed(2));
       const orderRecord: OrderRecord = {
         id: d.orderReference || d.purchaseId || generateId('ORD'),
         network,
@@ -1685,19 +1924,34 @@ export default function App() {
         recipient,
         gb: d.capacity,
         amount: chargedAmount,
-        status: mapOrderStatusLabel(d.orderStatus),
+        status: isServerFlagged ? 'Paused' : mapOrderStatusLabel(d.orderStatus),
         createdAt: now,
         processingMethod: d.processingMethod,
-        source: 'Single',
+        source: isServerFlagged ? 'Flagged' : 'Single',
         orderReference: d.orderReference,
         purchaseId: d.purchaseId,
         transactionReference: d.transactionReference,
+        ...(isServerFlagged
+          ? {
+              flagged: true,
+              matchedOrderRef: d.matchedOrderRef,
+              flagReason: `Duplicate order within 10 minutes (${network} ${d.capacity}GB to ${recipient}).`,
+            }
+          : {}),
+        ...(wholesaleCost !== undefined
+          ? {
+              wholesaleCost,
+              profit: Number((chargedAmount - wholesaleCost).toFixed(2)),
+            }
+          : {}),
       };
       const tx: TransactionRecord = {
         id: generateId('TX'),
         type: 'order',
         method: 'GigaMart Wallet',
-        description: `${network} ${d.capacity}GB → ${recipient}`,
+        description: isServerFlagged
+          ? `${network} ${d.capacity}GB → ${recipient} (Paused)`
+          : `${network} ${d.capacity}GB → ${recipient}`,
         amount: chargedAmount,
         balanceAfter: resolvedBalanceAfter,
         createdAt: now,
@@ -1706,18 +1960,49 @@ export default function App() {
 
       setState((prev) => ({
         ...prev,
-        balance: Number.isFinite(Number(d.balanceAfter))
-          ? Number(Number(d.balanceAfter).toFixed(2))
-          : Number(Math.max(0, prev.balance - chargedAmount).toFixed(2)),
+        balance: Number(Math.max(0, prev.balance - chargedAmount).toFixed(2)),
         orders: [orderRecord, ...prev.orders],
         transactions: [tx, ...prev.transactions],
+        ...(isServerFlagged
+          ? {
+              notifications: [
+                {
+                  id: generateId('N'),
+                  title: 'Order Paused (Flagged)',
+                  message: `${network} ${d.capacity}GB to ${recipient} was flagged automatically as a duplicate and paused. Please contact customer support.`,
+                  time: 'Just now',
+                  createdAt: now,
+                  source: 'order' as const,
+                  read: false,
+                },
+                ...prev.notifications.slice(0, 9),
+              ],
+            }
+          : {}),
       }));
 
       void syncOrderToCloud(orderRecord);
       void syncTxToCloud(tx);
 
-      // Sync main DataMart account balance and order history right after deduction
-      void refreshLiveAccountData();
+      if (isServerFlagged) {
+        return {
+          ok: true,
+          flagged: true,
+          orderReference: d.orderReference,
+          chargedAmount,
+          balanceAfter: resolvedBalanceAfter,
+          message:
+            d.message ||
+            res.payload.message ||
+            'This order was flagged automatically as a duplicate and paused before processing. Please contact customer support.',
+        };
+      }
+
+      // Refresh order history only so DataMart's wholesale balance never overwrites
+      // the deducted GigaMart Wallet package price.
+      if (datamartUserId) {
+        void loadLiveAccountOrders(datamartUserId);
+      }
 
       return {
         ok: true,
@@ -1971,12 +2256,9 @@ export default function App() {
         (data.refundAmount ?? 0) > 0 &&
         !prev.transactions.some((t) => t.reference === refundRef);
 
-      const nextBalance =
-        Number.isFinite(data.balanceAfter) && !data.alreadyCancelled
-          ? Number(data.balanceAfter)
-          : shouldAddRefund
-          ? Number((prev.balance + (data.refundAmount ?? 0)).toFixed(2))
-          : prev.balance;
+      const nextBalance = shouldAddRefund
+        ? Number((prev.balance + (data.refundAmount ?? 0)).toFixed(2))
+        : prev.balance;
 
       const refundTx: TransactionRecord | null = shouldAddRefund
         ? {
@@ -2248,6 +2530,11 @@ export default function App() {
             supportWhatsapp={state.store.whatsapp}
             onBack={() => setActiveView('dashboard')}
             onPlaceNewOrder={() => handleSelectNetwork('MTN')}
+            onOpenChat={() => {
+              setWhatsAppOpen(false);
+              navigateToView('chat');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
             onRefreshAccount={refreshLiveAccountData}
             onUpdateOrderStatus={handleUpdateOrderStatus}
             onOrderCancelled={handleOrderCancelled}

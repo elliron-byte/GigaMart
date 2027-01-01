@@ -39,6 +39,8 @@ interface AtigoBundlesViewProps {
     orderReference?: string;
     chargedAmount?: number;
     balanceAfter?: number;
+    flagged?: boolean;
+    message?: string;
   }>;
   onCustomerOrderFulfilled?: (summary: CustomerOrderSummary) => void;
 }
