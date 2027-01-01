@@ -143,7 +143,7 @@ export function DepositView({
   // Pre-initialize Paystack checkout once a valid deposit amount and email are entered
   // so tapping Pay opens the Paystack gateway directly in a single click.
   useEffect(() => {
-    if (step !== 'amount' || !initKey || waitingForPaystack || doneInfo) {
+    if (depositsFrozen || step !== 'amount' || !initKey || waitingForPaystack || doneInfo) {
       return;
     }
     if (paystackInit && paystackInitKey === initKey) return;
@@ -188,6 +188,7 @@ export function DepositView({
       window.clearTimeout(timer);
     };
   }, [
+    depositsFrozen,
     step,
     initKey,
     waitingForPaystack,

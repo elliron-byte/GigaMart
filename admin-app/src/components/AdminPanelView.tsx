@@ -191,6 +191,7 @@ function isConversationEndedMessage(text: string): boolean {
 export type AdminTab =
   | 'accounts'
   | 'flagged'
+  | 'pause-deposits'
   | 'messages'
   | 'notifications'
   | 'pricing'
@@ -202,6 +203,7 @@ export type AdminTab =
 export const ADMIN_TAB_ORDER: AdminTab[] = [
   'accounts',
   'flagged',
+  'pause-deposits',
   'messages',
   'notifications',
   'pricing',
@@ -218,6 +220,7 @@ export interface AdminPanelMeta {
   verifiedCount: number;
   outOfStockCount: number;
   flaggedCount: number;
+  depositsFrozen?: boolean;
 }
 
 interface AdminPanelViewProps {
@@ -2082,6 +2085,9 @@ export function AdminPanelView({
     [flaggedOrders]
   );
 
+  const [depositFreezeSaving, setDepositFreezeSaving] = useState(false);
+  const depositsFrozen = fbCheckerOverrides['__DEPOSITS_FROZEN__'] === 1;
+
   useEffect(() => {
     if (!token) return;
     onMetaChange?.({
@@ -2091,6 +2097,7 @@ export function AdminPanelView({
       verifiedCount: verifiedNumbers.length,
       outOfStockCount,
       flaggedCount: pausedFlaggedCount,
+      depositsFrozen,
     });
   }, [
     token,
@@ -2100,11 +2107,9 @@ export function AdminPanelView({
     verifiedNumbers.length,
     outOfStockCount,
     pausedFlaggedCount,
+    depositsFrozen,
     onMetaChange,
   ]);
-
-  const [depositFreezeSaving, setDepositFreezeSaving] = useState(false);
-  const depositsFrozen = fbCheckerOverrides['__DEPOSITS_FROZEN__'] === 1;
 
   const handleToggleDepositsFrozen = async (nextFrozen: boolean) => {
     setDepositFreezeSaving(true);
@@ -2675,6 +2680,12 @@ export function AdminPanelView({
             [
               { id: 'accounts', label: 'Accounts', icon: Users, badge: accounts.length },
               { id: 'flagged', label: 'Flagged Orders', icon: ShieldAlert, badge: pausedFlaggedCount },
+              {
+                id: 'pause-deposits',
+                label: 'Pause Deposits',
+                icon: Lock,
+                badge: depositsFrozen ? 1 : 0,
+              },
               { id: 'messages', label: 'Messages', icon: MessageSquare, badge: totalUnreadMessages },
               {
                 id: 'notifications',
@@ -2713,7 +2724,11 @@ export function AdminPanelView({
                 {tab.badge > 0 && (
                   <span
                     className={`px-1.5 py-0.5 rounded-md text-[10.5px] font-extrabold tabular-nums ${
-                      tab.id === 'messages' || tab.id === 'availability' || tab.id === 'flagged'
+                      tab.id === 'pause-deposits'
+                        ? active
+                          ? 'bg-[#0c1424] text-rose-300'
+                          : 'bg-rose-500 text-white'
+                        : tab.id === 'messages' || tab.id === 'availability' || tab.id === 'flagged'
                         ? active
                           ? 'bg-[#0c1424] text-[#ffc107]'
                           : tab.id === 'flagged'
@@ -2728,7 +2743,7 @@ export function AdminPanelView({
                         : 'bg-white/10 text-slate-300'
                     }`}
                   >
-                    {tab.badge}
+                    {tab.id === 'pause-deposits' ? 'ON' : tab.badge}
                   </span>
                 )}
               </button>
@@ -3947,73 +3962,168 @@ export function AdminPanelView({
         </div>
       )}
 
-      {/* =========================== AVAILABILITY TAB ============================= */}
-      {activeTab === 'availability' && (
+      {/* =========================== PAUSE DEPOSITS TAB =========================== */}
+      {activeTab === 'pause-deposits' && (
         <div className="space-y-4">
-          {/* Freeze / Unfreeze Deposit Button Control */}
-          <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] p-5">
-            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-              <div className="flex items-start gap-3.5 min-w-0">
-                <div
-                  className={`w-11 h-11 rounded-2xl border flex items-center justify-center shrink-0 ${
+          <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] overflow-hidden">
+            <div
+              className={`h-1.5 w-full ${
+                depositsFrozen ? 'bg-rose-500' : 'bg-[#00c853]'
+              }`}
+              aria-hidden="true"
+            />
+            <div className="p-5 sm:p-7 space-y-6">
+              <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
+                <div className="flex items-start gap-3.5 min-w-0">
+                  <div
+                    className={`w-12 h-12 rounded-2xl border flex items-center justify-center shrink-0 ${
+                      depositsFrozen
+                        ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                        : 'bg-emerald-500/15 border-emerald-500/35 text-[#34d399]'
+                    }`}
+                  >
+                    {depositsFrozen ? (
+                      <Lock className="w-6 h-6" />
+                    ) : (
+                      <Wallet className="w-6 h-6" />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <h2 className="text-xl font-extrabold text-white">Pause Deposits</h2>
+                    <p className="text-xs sm:text-sm text-slate-400 mt-1 max-w-[540px]">
+                      Toggle this switch <strong className="text-rose-300">ON</strong> to freeze
+                      every <strong>Deposit</strong> and <strong>Deposit Now</strong> button across
+                      the entire website. Toggle it <strong className="text-[#34d399]">OFF</strong>{' '}
+                      to let customers deposit normally again.
+                    </p>
+                  </div>
+                </div>
+
+                <span
+                  className={`self-start inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-extrabold border whitespace-nowrap ${
                     depositsFrozen
-                      ? 'bg-red-500/15 border-red-500/35 text-red-300'
-                      : 'bg-emerald-500/15 border-emerald-500/35 text-[#34d399]'
+                      ? 'bg-rose-500/15 border-rose-500/40 text-rose-200'
+                      : 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
                   }`}
                 >
-                  <Wallet className="w-5 h-5" />
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      depositsFrozen ? 'bg-rose-400' : 'bg-[#22c55e]'
+                    }`}
+                  />
+                  {depositsFrozen ? 'ON — Deposits Frozen' : 'OFF — Deposits Active'}
+                </span>
+              </div>
+
+              {/* Big ON / OFF Switch Card */}
+              <div
+                className={`rounded-2xl border p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-5 transition-colors ${
+                  depositsFrozen
+                    ? 'bg-rose-500/[0.08] border-rose-500/35'
+                    : 'bg-[#0c1526] border-white/[0.08]'
+                }`}
+              >
+                <div className="space-y-1">
+                  <p className="text-base font-extrabold text-white">
+                    {depositsFrozen
+                      ? 'All deposit buttons are frozen'
+                      : 'Customers can deposit normally'}
+                  </p>
+                  <p className="text-xs text-slate-400 max-w-[460px]">
+                    {depositsFrozen
+                      ? 'When any customer taps Deposit or Deposit Now anywhere on your site, nothing happens and no Paystack checkout can be started.'
+                      : 'Every Deposit and Deposit Now button on the storefront is currently live and clickable.'}
+                  </p>
                 </div>
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h2 className="text-base font-extrabold text-white">Deposit Button Control</h2>
+
+                <div className="flex items-center gap-3 shrink-0 self-start sm:self-center">
+                  <span
+                    className={`text-xs font-extrabold tracking-wide ${
+                      !depositsFrozen ? 'text-emerald-300' : 'text-slate-500'
+                    }`}
+                  >
+                    OFF
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={depositsFrozen}
+                    aria-label="Pause all deposits"
+                    disabled={depositFreezeSaving}
+                    onClick={() => void handleToggleDepositsFrozen(!depositsFrozen)}
+                    className={`relative inline-flex h-10 w-[76px] shrink-0 items-center rounded-full border-2 p-1 transition-colors duration-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#ffc107] disabled:opacity-60 cursor-pointer ${
+                      depositsFrozen
+                        ? 'bg-rose-500 border-rose-400'
+                        : 'bg-slate-700 border-slate-600'
+                    }`}
+                  >
                     <span
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
-                        depositsFrozen
-                          ? 'bg-red-500/15 border-red-500/40 text-red-300'
-                          : 'bg-emerald-500/15 border-emerald-500/35 text-[#34d399]'
+                      className={`inline-flex h-7 w-7 items-center justify-center rounded-full bg-white shadow-md transition-transform duration-200 ${
+                        depositsFrozen ? 'translate-x-9 text-rose-600' : 'translate-x-0 text-slate-700'
                       }`}
                     >
-                      <span
-                        className={`w-1.5 h-1.5 rounded-full ${
-                          depositsFrozen ? 'bg-red-400' : 'bg-[#22c55e]'
-                        }`}
-                      />
-                      {depositsFrozen ? 'Frozen (ON)' : 'Active (OFF)'}
+                      {depositFreezeSaving ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : depositsFrozen ? (
+                        <Lock className="w-3.5 h-3.5" />
+                      ) : (
+                        <Check className="w-3.5 h-3.5" />
+                      )}
                     </span>
-                  </div>
-                  <p className="text-xs text-slate-400 mt-1 max-w-[540px]">
-                    Turn this <strong className="text-red-300">ON</strong> to immediately freeze the
-                    Deposit button across the entire storefront (Header, Dashboard, Bundle pages &amp;
-                    Deposit page). Turn it <strong className="text-[#34d399]">OFF</strong> to unfreeze
-                    deposits again.
-                  </p>
+                  </button>
+                  <span
+                    className={`text-xs font-extrabold tracking-wide ${
+                      depositsFrozen ? 'text-rose-300' : 'text-slate-500'
+                    }`}
+                  >
+                    ON
+                  </span>
                 </div>
               </div>
 
-              <button
-                type="button"
-                disabled={depositFreezeSaving}
-                onClick={() => void handleToggleDepositsFrozen(!depositsFrozen)}
-                className={`self-start sm:self-center inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-extrabold transition-all active:scale-[0.98] disabled:opacity-60 cursor-pointer whitespace-nowrap border ${
-                  depositsFrozen
-                    ? 'bg-[#00c853] hover:bg-[#00b248] text-white border-[#00c853]'
-                    : 'bg-red-500/15 hover:bg-red-500/25 text-red-200 border-red-500/40'
-                }`}
-              >
-                {depositFreezeSaving ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Lock className="w-4 h-4" />
-                )}
-                {depositFreezeSaving
-                  ? 'Updating...'
-                  : depositsFrozen
-                  ? 'Unfreeze Deposit Button'
-                  : 'Freeze Deposit Button'}
-              </button>
+              {depositFreezeSaving && (
+                <div className="rounded-xl bg-[#0c1526] border border-white/[0.08] px-4 py-2.5 text-xs text-slate-300 inline-flex items-center gap-2">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#ffc107]" />
+                  Syncing setting live to the storefront...
+                </div>
+              )}
+
+              {/* Coverage List */}
+              <div className="rounded-2xl bg-[#0c1526] border border-white/[0.07] p-4 sm:p-5 space-y-3">
+                <p className="text-xs font-extrabold uppercase tracking-wider text-slate-300">
+                  Buttons linked to this switch
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
+                  {[
+                    'Dashboard "Deposit Now" button',
+                    'Balance card "+ Deposit" button',
+                    'Quick Actions "Deposit" button',
+                    'Header wallet & menu "Deposit"',
+                    'MTN, AT & Telecel balance pills',
+                    'Order & payment modal "Deposit" links',
+                  ].map((item) => (
+                    <div
+                      key={item}
+                      className="flex items-center gap-2 rounded-xl bg-[#141d2e] border border-white/[0.06] px-3 py-2 text-slate-200"
+                    >
+                      <span
+                        className={`w-2 h-2 rounded-full shrink-0 ${
+                          depositsFrozen ? 'bg-rose-400' : 'bg-[#22c55e]'
+                        }`}
+                      />
+                      <span>{item}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
             </div>
           </section>
+        </div>
+      )}
 
+      {/* =========================== AVAILABILITY TAB ============================= */}
+      {activeTab === 'availability' && (
+        <div className="space-y-4">
           <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] p-5 space-y-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>

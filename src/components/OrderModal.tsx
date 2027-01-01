@@ -1,5 +1,5 @@
 import { useState, useMemo } from 'react';
-import { X, AlertCircle, CheckCircle2, Wallet, Phone, Loader2, Copy, Check } from 'lucide-react';
+import { X, AlertCircle, CheckCircle2, Wallet, Phone, Loader2, Copy, Check, Lock } from 'lucide-react';
 import { BundlePlan, NetworkId } from '../types';
 import { BUNDLE_PLANS, NETWORK_META } from '../data/catalog';
 import {
@@ -17,6 +17,7 @@ interface OrderModalProps {
   checkerProducts?: CheckerProduct[];
   defaultPhone?: string;
   apiConfigured?: boolean;
+  depositsFrozen?: boolean;
   onClose: () => void;
   onOpenDeposit: () => void;
   onSubmitOrder: (payload: {
@@ -43,6 +44,7 @@ export function OrderModal({
   checkerProducts = [],
   defaultPhone = '',
   apiConfigured = false,
+  depositsFrozen = false,
   onClose,
   onOpenDeposit,
   onSubmitOrder,
@@ -302,14 +304,30 @@ export function OrderModal({
                 </div>
                 <button
                   type="button"
+                  disabled={depositsFrozen}
                   onClick={() => {
+                    if (depositsFrozen) return;
                     onClose();
                     onOpenDeposit();
                   }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#00c853] hover:bg-[#00b248] text-white text-xs font-bold cursor-pointer"
+                  title={depositsFrozen ? 'Deposits are temporarily frozen' : 'Top up wallet'}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold ${
+                    depositsFrozen
+                      ? 'bg-slate-600/70 text-slate-300 cursor-not-allowed opacity-75'
+                      : 'bg-[#00c853] hover:bg-[#00b248] text-white cursor-pointer'
+                  }`}
                 >
-                  <Wallet className="w-3.5 h-3.5" />
-                  Top Up
+                  {depositsFrozen ? (
+                    <>
+                      <Lock className="w-3.5 h-3.5" />
+                      Frozen
+                    </>
+                  ) : (
+                    <>
+                      <Wallet className="w-3.5 h-3.5" />
+                      Top Up
+                    </>
+                  )}
                 </button>
               </div>
 
@@ -502,13 +520,27 @@ export function OrderModal({
                 {insufficientBalance ? (
                   <button
                     type="button"
+                    disabled={depositsFrozen}
                     onClick={() => {
+                      if (depositsFrozen) return;
                       onClose();
                       onOpenDeposit();
                     }}
-                    className="px-5 py-3 rounded-xl bg-[#00c853] hover:bg-[#00b248] text-white text-sm font-bold cursor-pointer"
+                    title={depositsFrozen ? 'Deposits are temporarily frozen' : 'Deposit first'}
+                    className={`inline-flex items-center gap-1.5 px-5 py-3 rounded-xl text-sm font-bold ${
+                      depositsFrozen
+                        ? 'bg-slate-600/70 text-slate-300 cursor-not-allowed opacity-75'
+                        : 'bg-[#00c853] hover:bg-[#00b248] text-white cursor-pointer'
+                    }`}
                   >
-                    Deposit First
+                    {depositsFrozen ? (
+                      <>
+                        <Lock className="w-4 h-4" />
+                        Deposits Frozen
+                      </>
+                    ) : (
+                      'Deposit First'
+                    )}
                   </button>
                 ) : (
                   <button

@@ -14,6 +14,7 @@ import {
   RefreshCw,
   X,
   ArrowUpRight,
+  Lock,
 } from 'lucide-react';
 import {
   verifyBulkNumbers,
@@ -801,6 +802,7 @@ interface TransactionsViewProps {
   onRefreshBalance?: () => Promise<void>;
   onBalanceUpdate?: (nextBalance: number) => void;
   onRecordWithdrawalTx?: (record: WithdrawalRecord, isLocalPreview: boolean) => void;
+  depositsFrozen?: boolean;
   onBack: () => void;
   onOpenDeposit: () => void;
 }
@@ -815,6 +817,7 @@ export function TransactionsView({
   onRefreshBalance,
   onBalanceUpdate,
   onRecordWithdrawalTx,
+  depositsFrozen = false,
   onBack,
   onOpenDeposit,
 }: TransactionsViewProps) {
@@ -969,11 +972,26 @@ export function TransactionsView({
           </button>
           <button
             type="button"
-            onClick={onOpenDeposit}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#00c853] hover:bg-[#00b248] text-white text-sm font-bold cursor-pointer"
+            disabled={depositsFrozen}
+            onClick={depositsFrozen ? undefined : onOpenDeposit}
+            title={depositsFrozen ? 'Deposits are temporarily frozen' : 'Deposit to wallet'}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-bold ${
+              depositsFrozen
+                ? 'bg-slate-600/70 text-slate-300 cursor-not-allowed opacity-75'
+                : 'bg-[#00c853] hover:bg-[#00b248] text-white cursor-pointer'
+            }`}
           >
-            <Wallet className="w-4 h-4" />
-            Deposit Now
+            {depositsFrozen ? (
+              <>
+                <Lock className="w-4 h-4" />
+                Deposits Frozen
+              </>
+            ) : (
+              <>
+                <Wallet className="w-4 h-4" />
+                Deposit Now
+              </>
+            )}
           </button>
         </div>
       </div>
@@ -1020,10 +1038,23 @@ export function TransactionsView({
               </p>
               <button
                 type="button"
-                onClick={onOpenDeposit}
-                className="mt-4 px-4 py-2 rounded-xl bg-[#00c853] hover:bg-[#00b248] text-white text-xs font-bold cursor-pointer"
+                disabled={depositsFrozen}
+                onClick={depositsFrozen ? undefined : onOpenDeposit}
+                title={depositsFrozen ? 'Deposits are temporarily frozen' : 'Make first deposit'}
+                className={`mt-4 inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold ${
+                  depositsFrozen
+                    ? 'bg-slate-600/70 text-slate-300 cursor-not-allowed opacity-75'
+                    : 'bg-[#00c853] hover:bg-[#00b248] text-white cursor-pointer'
+                }`}
               >
-                Make First Deposit
+                {depositsFrozen ? (
+                  <>
+                    <Lock className="w-3.5 h-3.5" />
+                    Deposits Frozen
+                  </>
+                ) : (
+                  'Make First Deposit'
+                )}
               </button>
             </div>
           ) : (
@@ -1295,6 +1326,7 @@ interface BulkViewProps {
   balance: number;
   plans?: BundlePlan[];
   apiConfigured?: boolean;
+  depositsFrozen?: boolean;
   onBack: () => void;
   onOpenDeposit: () => void;
   onSubmitBulk: (
@@ -1327,6 +1359,7 @@ export function BulkView({
   balance,
   plans = BUNDLE_PLANS,
   apiConfigured = false,
+  depositsFrozen = false,
   onBack,
   onOpenDeposit,
   onSubmitBulk,
@@ -1673,10 +1706,23 @@ export function BulkView({
                 {insufficient && parsed.valid.length > 0 ? (
                   <button
                     type="button"
-                    onClick={onOpenDeposit}
-                    className="w-full py-3 rounded-xl bg-[#00c853] hover:bg-[#00b248] text-white text-sm font-bold cursor-pointer"
+                    disabled={depositsFrozen}
+                    onClick={depositsFrozen ? undefined : onOpenDeposit}
+                    title={depositsFrozen ? 'Deposits are temporarily frozen' : 'Deposit funds'}
+                    className={`w-full inline-flex items-center justify-center gap-1.5 py-3 rounded-xl text-sm font-bold ${
+                      depositsFrozen
+                        ? 'bg-slate-600/70 text-slate-300 cursor-not-allowed opacity-75'
+                        : 'bg-[#00c853] hover:bg-[#00b248] text-white cursor-pointer'
+                    }`}
                   >
-                    Deposit ₵{(parsed.totalCost - balance).toFixed(2)} More
+                    {depositsFrozen ? (
+                      <>
+                        <Lock className="w-4 h-4" />
+                        Deposits Frozen
+                      </>
+                    ) : (
+                      `Deposit ₵${(parsed.totalCost - balance).toFixed(2)} More`
+                    )}
                   </button>
                 ) : (
                   <button

@@ -2484,6 +2484,7 @@ export default function App() {
               ordersToday={todayStats.ordersToday}
               gbSoldToday={todayStats.gbSoldToday}
               revenueToday={todayStats.revenueToday}
+              depositsFrozen={depositsFrozen}
               onBalanceClick={() => openDepositPage()}
               onOrdersClick={() => setActiveView('orders')}
             />
@@ -2494,7 +2495,10 @@ export default function App() {
               onBuyData={() => handleSelectNetwork('MTN')}
             />
 
-            <QuickActionsCard onAction={handleQuickAction} />
+            <QuickActionsCard
+              onAction={handleQuickAction}
+              depositsFrozen={depositsFrozen}
+            />
           </div>
         )}
 
@@ -2797,6 +2801,7 @@ export default function App() {
           checkerProducts={checkerProducts}
           defaultPhone={state.profile.phone}
           apiConfigured={apiConfigured}
+          depositsFrozen={depositsFrozen}
           onClose={() => setSelectedNetwork(null)}
           onOpenDeposit={() => openDepositPage()}
           onSubmitOrder={handleSubmitOrder}

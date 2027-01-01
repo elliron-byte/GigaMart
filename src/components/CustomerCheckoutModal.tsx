@@ -13,6 +13,7 @@ import {
   Check,
   ShieldCheck,
   ArrowLeft,
+  Lock,
 } from 'lucide-react';
 import { BundlePlan } from '../types';
 import {
@@ -40,6 +41,7 @@ interface CustomerCheckoutModalProps {
   apiConfigured?: boolean;
   paystackConfigured?: boolean;
   paystackMode?: 'test' | 'live' | null;
+  depositsFrozen?: boolean;
   onClose: () => void;
   onOpenDeposit: () => void;
   onDirectOwnerOrder: (payload: {
@@ -75,6 +77,7 @@ export function CustomerCheckoutModal({
   apiConfigured = false,
   paystackConfigured = false,
   paystackMode = null,
+  depositsFrozen = false,
   onClose,
   onOpenDeposit,
   onDirectOwnerOrder,
@@ -441,14 +444,30 @@ export function CustomerCheckoutModal({
                     </div>
                     <button
                       type="button"
+                      disabled={depositsFrozen}
                       onClick={() => {
+                        if (depositsFrozen) return;
                         onClose();
                         onOpenDeposit();
                       }}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#00c853] hover:bg-[#00b248] text-white text-xs font-bold cursor-pointer"
+                      title={depositsFrozen ? 'Deposits are temporarily frozen' : 'Deposit to wallet'}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold ${
+                        depositsFrozen
+                          ? 'bg-slate-600/70 text-slate-300 cursor-not-allowed opacity-75'
+                          : 'bg-[#00c853] hover:bg-[#00b248] text-white cursor-pointer'
+                      }`}
                     >
-                      <Wallet className="w-3.5 h-3.5" />
-                      Deposit
+                      {depositsFrozen ? (
+                        <>
+                          <Lock className="w-3.5 h-3.5" />
+                          Frozen
+                        </>
+                      ) : (
+                        <>
+                          <Wallet className="w-3.5 h-3.5" />
+                          Deposit
+                        </>
+                      )}
                     </button>
                   </div>
                 </>
@@ -551,13 +570,27 @@ export function CustomerCheckoutModal({
                 {!isPayBeforeFulfill && !apiConfigured && plan.price > balance ? (
                   <button
                     type="button"
+                    disabled={depositsFrozen}
                     onClick={() => {
+                      if (depositsFrozen) return;
                       onClose();
                       onOpenDeposit();
                     }}
-                    className="px-5 py-2.5 rounded-xl bg-[#00c853] hover:bg-[#00b248] text-white text-sm font-extrabold cursor-pointer"
+                    title={depositsFrozen ? 'Deposits are temporarily frozen' : 'Deposit first'}
+                    className={`inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl text-sm font-extrabold ${
+                      depositsFrozen
+                        ? 'bg-slate-600/70 text-slate-300 cursor-not-allowed opacity-75'
+                        : 'bg-[#00c853] hover:bg-[#00b248] text-white cursor-pointer'
+                    }`}
                   >
-                    Deposit First
+                    {depositsFrozen ? (
+                      <>
+                        <Lock className="w-4 h-4" />
+                        Deposits Frozen
+                      </>
+                    ) : (
+                      'Deposit First'
+                    )}
                   </button>
                 ) : (
                   <button

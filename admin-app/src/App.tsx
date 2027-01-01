@@ -11,6 +11,7 @@ import {
   Database,
   KeyRound,
   Loader2,
+  Lock,
   LogOut,
   Menu,
   MessageSquare,
@@ -102,6 +103,7 @@ export function App() {
     verifiedCount: 0,
     outOfStockCount: 0,
     flaggedCount: 0,
+    depositsFrozen: false,
   });
 
   useEffect(() => {
@@ -187,6 +189,12 @@ export function App() {
   }> = [
     { id: 'accounts', label: 'Accounts', icon: Users, badge: panelMeta.accountsCount },
     { id: 'flagged', label: 'Flagged Orders', icon: ShieldAlert, badge: panelMeta.flaggedCount },
+    {
+      id: 'pause-deposits',
+      label: 'Pause Deposits',
+      icon: Lock,
+      badge: panelMeta.depositsFrozen ? 1 : 0,
+    },
     { id: 'messages', label: 'Messages', icon: MessageSquare, badge: panelMeta.unreadMessages },
     {
       id: 'notifications',
@@ -320,7 +328,9 @@ export function App() {
                     className="relative p-2 rounded-xl bg-white/[0.07] hover:bg-white/[0.13] border border-white/12 text-white cursor-pointer"
                   >
                     <Menu className="w-5 h-5" />
-                    {(panelMeta.unreadMessages > 0 || panelMeta.outOfStockCount > 0) && (
+                    {(panelMeta.unreadMessages > 0 ||
+                      panelMeta.outOfStockCount > 0 ||
+                      panelMeta.depositsFrozen) && (
                       <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-rose-500 ring-2 ring-[#0c1424]" />
                     )}
                   </button>
@@ -386,7 +396,11 @@ export function App() {
                     {item.badge > 0 && (
                       <span
                         className={`px-2 py-0.5 rounded-md text-[11px] font-extrabold tabular-nums ${
-                          item.id === 'messages' || item.id === 'availability'
+                          item.id === 'pause-deposits'
+                            ? active
+                              ? 'bg-[#0c1424] text-rose-300'
+                              : 'bg-rose-500 text-white'
+                            : item.id === 'messages' || item.id === 'availability'
                             ? active
                               ? 'bg-[#0c1424] text-[#ffc107]'
                               : 'bg-rose-500 text-white'
@@ -399,7 +413,7 @@ export function App() {
                             : 'bg-white/10 text-slate-300'
                         }`}
                       >
-                        {item.badge}
+                        {item.id === 'pause-deposits' ? 'ON' : item.badge}
                       </span>
                     )}
                   </button>
