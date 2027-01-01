@@ -537,19 +537,19 @@ export function BundlePaymentModal({
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-slate-400">Bundle Price</span>
                   <span className="font-bold text-white tabular-nums">
-                    GH₵ {bundlePrice.toFixed(2)}
+                    GH₵ {(paystackInit?.bundlePrice ?? bundlePrice).toFixed(2)}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-slate-400">Processing Fee (3%)</span>
                   <span className="font-bold text-amber-300 tabular-nums">
-                    GH₵ {feeAmount.toFixed(2)}
+                    GH₵ {(paystackInit?.feeAmount ?? feeAmount).toFixed(2)}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-white/[0.08]">
                   <span className="font-extrabold text-white">Total</span>
                   <span className="text-[17px] font-extrabold text-[#ffc107] tabular-nums">
-                    GH₵ {momoTotal.toFixed(2)}
+                    GH₵ {(paystackInit?.amount ?? momoTotal).toFixed(2)}
                   </span>
                 </div>
               </div>

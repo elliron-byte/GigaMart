@@ -10,7 +10,6 @@ import {
   ChevronUp,
   X,
   AlertCircle,
-  Flame,
   Loader2,
   ShieldCheck,
   AlertTriangle,
@@ -56,22 +55,6 @@ interface MtnBundlesViewProps {
   onCustomerOrderFulfilled?: (summary: CustomerOrderSummary) => void;
 }
 
-function getTimeLeftToDec31() {
-  const now = new Date();
-  const target = new Date(now.getFullYear(), 11, 31, 23, 59, 59).getTime();
-  const diff = Math.max(0, target - now.getTime());
-  const days = Math.floor(diff / (1000 * 60 * 60 * 24));
-  const hrs = Math.floor((diff / (1000 * 60 * 60)) % 24);
-  const min = Math.floor((diff / (1000 * 60)) % 60);
-  const sec = Math.floor((diff / 1000) % 60);
-  return {
-    days: String(days).padStart(2, '0'),
-    hrs: String(hrs).padStart(2, '0'),
-    min: String(min).padStart(2, '0'),
-    sec: String(sec).padStart(2, '0'),
-  };
-}
-
 export function MtnBundlesView({
   balance,
   plans = BUNDLE_PLANS,
@@ -88,7 +71,6 @@ export function MtnBundlesView({
   onSubmitOrder,
   onCustomerOrderFulfilled,
 }: MtnBundlesViewProps) {
-  const [countdown, setCountdown] = useState(getTimeLeftToDec31);
   const [refreshing, setRefreshing] = useState(false);
   const isMaintenance = serviceStatus?.status === 'maintenance';
   const isOutOfStockNet = serviceStatus?.status === 'out_of_stock';
@@ -131,11 +113,6 @@ export function MtnBundlesView({
   const [trackerData, setTrackerData] = useState<DeliveryTrackerData | null>(null);
   const [trackerLoading, setTrackerLoading] = useState(true);
   const [trackerError, setTrackerError] = useState<string | null>(null);
-
-  useEffect(() => {
-    const timer = setInterval(() => setCountdown(getTimeLeftToDec31()), 1000);
-    return () => clearInterval(timer);
-  }, []);
 
   const loadTracker = async () => {
     try {
@@ -492,42 +469,7 @@ export function MtnBundlesView({
         )}
       </section>
 
-      {/* 3. December Promo Countdown Banner */}
-      <section className="dm-keep-dark rounded-[14px] bg-[#161e2e] border-[1.5px] border-[#ef4444]/85 px-4 py-3.5 sm:px-5 sm:py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
-        <div>
-          <div className="flex items-center gap-1.5 text-[14px] font-extrabold text-[#ef4444]">
-            <Flame className="w-4 h-4 fill-[#f97316] text-[#f97316] shrink-0" />
-            <span>December Promo — limited time!</span>
-          </div>
-          <p className="text-[12.5px] text-slate-300 mt-1">
-            Promo prices run until <strong className="text-white">31 December</strong>. From{' '}
-            <strong className="text-white">1 January</strong> prices may go back to normal.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2 shrink-0">
-          {[
-            { val: countdown.days, label: 'DAYS' },
-            { val: countdown.hrs, label: 'HRS' },
-            { val: countdown.min, label: 'MIN' },
-            { val: countdown.sec, label: 'SEC' },
-          ].map(({ val, label }) => (
-            <div
-              key={label}
-              className="w-[46px] sm:w-[50px] py-1.5 rounded-lg bg-[#070b12] border border-white/[0.08] text-center"
-            >
-              <span className="block text-[16px] sm:text-[18px] font-extrabold text-[#ffc107] tabular-nums leading-none">
-                {val}
-              </span>
-              <span className="block text-[9px] font-bold text-slate-400 tracking-wide mt-1 leading-none">
-                {label}
-              </span>
-            </div>
-          ))}
-        </div>
-      </section>
-
-      {/* 4. Custom Green Delivery Tracker Box (live-polled from GET /api/delivery-tracker when configured) */}
+      {/* 3. Custom Green Delivery Tracker Box (live-polled from GET /api/delivery-tracker when configured) */}
       <section className="dm-keep-dark rounded-[14px] bg-[#0a2224] border border-[#00c853]/35 p-4 sm:p-5 space-y-3">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div>

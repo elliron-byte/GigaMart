@@ -2700,6 +2700,118 @@ function getRetailPriceOverrides(): Map<string, number> {
   return overrides;
 }
 
+const FIREBASE_PROJECT_ID =
+  (process.env.FIREBASE_PROJECT_ID || 'gigamart-26c26').trim() || 'gigamart-26c26';
+
+let firebasePricingCache: {
+  fetchedAt: number;
+  bundlePrices: Record<string, number>;
+  checkerPrices: Record<string, number>;
+} = {
+  fetchedAt: 0,
+  bundlePrices: {},
+  checkerPrices: {},
+};
+
+function parseFirestoreNumber(val: unknown): number | null {
+  if (!val || typeof val !== 'object') return null;
+  const field = val as Record<string, unknown>;
+  const raw =
+    field.doubleValue !== undefined
+      ? field.doubleValue
+      : field.integerValue !== undefined
+      ? field.integerValue
+      : field.stringValue;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0 || num > 100_000) return null;
+  return Number(num.toFixed(2));
+}
+
+function parseFirestorePriceMap(field: unknown): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!field || typeof field !== 'object') return out;
+  const mapValue = (field as Record<string, unknown>).mapValue;
+  if (!mapValue || typeof mapValue !== 'object') return out;
+  const fields = (mapValue as Record<string, unknown>).fields;
+  if (!fields || typeof fields !== 'object') return out;
+  for (const [k, v] of Object.entries(fields as Record<string, unknown>)) {
+    const num = parseFirestoreNumber(v);
+    if (num !== null) {
+      out[k.trim().toUpperCase()] = num;
+    }
+  }
+  return out;
+}
+
+function invalidateFirebasePricingCache() {
+  firebasePricingCache.fetchedAt = 0;
+}
+
+async function getFirebaseGlobalPricing(forceFresh = false): Promise<{
+  bundlePrices: Record<string, number>;
+  checkerPrices: Record<string, number>;
+}> {
+  const now = Date.now();
+  if (!forceFresh && now - firebasePricingCache.fetchedAt < 10_000) {
+    return {
+      bundlePrices: firebasePricingCache.bundlePrices,
+      checkerPrices: firebasePricingCache.checkerPrices,
+    };
+  }
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    FIREBASE_PROJECT_ID
+  )}/databases/(default)/documents/appConfig/pricing`;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(url, {
+      method: 'GET',
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    }).finally(() => clearTimeout(timer));
+
+    if (!res.ok) {
+      return {
+        bundlePrices: firebasePricingCache.bundlePrices,
+        checkerPrices: firebasePricingCache.checkerPrices,
+      };
+    }
+    const json = (await res.json()) as { fields?: Record<string, unknown> };
+    const fields = json.fields && typeof json.fields === 'object' ? json.fields : {};
+    const bundlePrices = parseFirestorePriceMap(fields.bundlePrices);
+    const checkerPrices = parseFirestorePriceMap(fields.checkerPrices);
+    firebasePricingCache = { fetchedAt: now, bundlePrices, checkerPrices };
+    return { bundlePrices, checkerPrices };
+  } catch {
+    return {
+      bundlePrices: firebasePricingCache.bundlePrices,
+      checkerPrices: firebasePricingCache.checkerPrices,
+    };
+  }
+}
+
+function lookupBundleOverridePrice(
+  priceKey: string,
+  source: Record<string, number>
+): number | null {
+  const upper = priceKey.trim().toUpperCase();
+  const candidates = [upper];
+  if (upper.startsWith('ATIGO:')) {
+    const cap = upper.slice('ATIGO:'.length);
+    candidates.push(`AT_PREMIUM:${cap}`, `AT:${cap}`);
+  } else if (upper.startsWith('MTN:')) {
+    const cap = upper.slice('MTN:'.length);
+    candidates.push(`YELLO:${cap}`);
+  }
+  for (const key of candidates) {
+    const val = source[key];
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0 && val <= 100_000) {
+      return Number(val.toFixed(2));
+    }
+  }
+  return null;
+}
+
 let wholesaleCache: { fetchedAt: number; prices: Map<string, number> } = {
   fetchedAt: 0,
   prices: new Map(),
@@ -2763,8 +2875,15 @@ function computeRetailFromWholesale(
   priceKey: string,
   wholesalePrice: number,
   markupPercent: number,
-  overrides: Map<string, number>
+  overrides: Map<string, number>,
+  firebaseBundleOverrides: Record<string, number> = {}
 ): number {
+  // 1. Live Firestore appConfig/pricing written by the Admin Panel (persists across Vercel instances)
+  const fbOverride = lookupBundleOverridePrice(priceKey, firebaseBundleOverrides);
+  if (fbOverride !== null) {
+    return fbOverride;
+  }
+  // 2. Local server adminStore override (preview/local fallback)
   const manualAdminOverride = adminStore.retailPriceOverrides[priceKey];
   if (
     typeof manualAdminOverride === 'number' &&
@@ -2774,10 +2893,12 @@ function computeRetailFromWholesale(
   ) {
     return Number(manualAdminOverride.toFixed(2));
   }
+  // 3. Env override map
   const override = overrides.get(priceKey);
   if (override !== undefined && override >= wholesalePrice) {
     return Number(override.toFixed(2));
   }
+  // 4. Default wholesale + markup
   const computed = Number((wholesalePrice * (1 + markupPercent / 100)).toFixed(2));
   return computed >= wholesalePrice ? computed : wholesalePrice;
 }
@@ -3072,28 +3193,48 @@ async function fulfillCustomerOrder(reference: string): Promise<{
 
 // GET /api/customer-orders/pricing — public server-enforced retail prices (never leaks wholesale)
 app.get('/api/customer-orders/pricing', async (_req, res) => {
-  const wholesaleMap = await getWholesalePricesMap();
+  const [wholesaleMap, fbPricing] = await Promise.all([
+    getWholesalePricesMap(),
+    getFirebaseGlobalPricing(false),
+  ]);
   const markupPercent = getRetailMarkupPercent();
   const overrides = getRetailPriceOverrides();
   const retailPrices: Record<string, number> = {};
 
   for (const [key, wholesale] of wholesaleMap.entries()) {
-    retailPrices[key] = computeRetailFromWholesale(key, wholesale, markupPercent, overrides);
+    retailPrices[key] = computeRetailFromWholesale(
+      key,
+      wholesale,
+      markupPercent,
+      overrides,
+      fbPricing.bundlePrices
+    );
   }
   for (const [key, overridePrice] of overrides.entries()) {
     if (!(key in retailPrices)) {
       retailPrices[key] = overridePrice;
     }
   }
+  // Ensure every admin-configured Firestore price is included
+  for (const [key, fbPrice] of Object.entries(fbPricing.bundlePrices)) {
+    retailPrices[key] = fbPrice;
+  }
+
+  const mergedCheckerPrices: Record<string, number> = {
+    ...adminStore.checkerPriceOverrides,
+    ...fbPricing.checkerPrices,
+  };
 
   res.json({
     status: 'success',
     data: {
       markupPercent,
       hasCustomOverrides:
-        overrides.size > 0 || Object.keys(adminStore.checkerPriceOverrides).length > 0,
+        overrides.size > 0 ||
+        Object.keys(fbPricing.bundlePrices).length > 0 ||
+        Object.keys(mergedCheckerPrices).length > 0,
       prices: retailPrices,
-      checkerPrices: { ...adminStore.checkerPriceOverrides },
+      checkerPrices: mergedCheckerPrices,
     },
   });
 });
@@ -3165,10 +3306,19 @@ app.post('/api/customer-orders/initialize', async (req, res) => {
     return;
   }
 
-  const wholesaleMap = await getWholesalePricesMap();
+  // Always force-fetch the latest admin-configured prices from Firestore appConfig/pricing
+  // so Paystack ALWAYS charges the exact price shown on the bundle card after an Admin update.
+  const [wholesaleMap, fbPricing] = await Promise.all([
+    getWholesalePricesMap(),
+    getFirebaseGlobalPricing(true),
+  ]);
   const priceKey = `${displayNetwork === 'ATigo' ? 'ATIGO' : displayNetwork.toUpperCase()}:${capacityNum}`;
   const wholesalePrice = wholesaleMap.get(priceKey);
-  if (wholesalePrice === undefined || !Number.isFinite(wholesalePrice) || wholesalePrice <= 0) {
+  const fbOverridePrice = lookupBundleOverridePrice(priceKey, fbPricing.bundlePrices);
+  if (
+    (wholesalePrice === undefined || !Number.isFinite(wholesalePrice) || wholesalePrice <= 0) &&
+    fbOverridePrice === null
+  ) {
     res.status(400).json({
       status: 'error',
       code: 'BUNDLE_NOT_FOUND',
@@ -3177,10 +3327,20 @@ app.post('/api/customer-orders/initialize', async (req, res) => {
     return;
   }
 
+  const effectiveWholesale =
+    wholesalePrice !== undefined && Number.isFinite(wholesalePrice) && wholesalePrice > 0
+      ? wholesalePrice
+      : (fbOverridePrice as number);
   const markupPercent = getRetailMarkupPercent();
   const overrides = getRetailPriceOverrides();
-  // Server-authoritative retail price — never trusts any price sent by the browser
-  const retailPrice = computeRetailFromWholesale(priceKey, wholesalePrice, markupPercent, overrides);
+  // Server-authoritative retail price — reads directly from admin-controlled Firestore appConfig/pricing
+  const retailPrice = computeRetailFromWholesale(
+    priceKey,
+    effectiveWholesale,
+    markupPercent,
+    overrides,
+    fbPricing.bundlePrices
+  );
   const includeFee = Boolean(req.body?.includeFee);
   const feeAmount = includeFee ? Number((retailPrice * 0.03).toFixed(2)) : 0;
   const chargeAmount = Number((retailPrice + feeAmount).toFixed(2));
@@ -3203,7 +3363,7 @@ app.post('/api/customer-orders/initialize', async (req, res) => {
       phone_number: normalizedPhone,
       bundle_price: retailPrice,
       fee_amount: feeAmount,
-      expected_wholesale: wholesalePrice,
+      expected_wholesale: effectiveWholesale,
       idempotency_key: datamartIdempotencyKey,
     },
     ...(callbackUrl ? { callback_url: callbackUrl } : {}),
@@ -3226,7 +3386,7 @@ app.post('/api/customer-orders/initialize', async (req, res) => {
       email,
       channel,
       retailPrice: chargeAmount,
-      expectedWholesalePrice: wholesalePrice,
+      expectedWholesalePrice: effectiveWholesale,
       datamartIdempotencyKey,
       status: 'awaiting_payment',
       createdAt: new Date().toISOString(),
@@ -4626,7 +4786,10 @@ app.patch('/api/admin/accounts/:accountId/orders/:orderId/status', requireAdmin,
 
 // Admin: pricing overview for all data packages and checkers
 app.get('/api/admin/pricing', requireAdmin, async (_req, res) => {
-  const wholesaleMap = await getWholesalePricesMap();
+  const [wholesaleMap, fbPricing] = await Promise.all([
+    getWholesalePricesMap(),
+    getFirebaseGlobalPricing(true),
+  ]);
   const markupPercent = getRetailMarkupPercent();
   const mergedOverrides = getRetailPriceOverrides();
 
@@ -4652,14 +4815,23 @@ app.get('/api/admin/pricing', requireAdmin, async (_req, res) => {
         ? 'Telecel'
         : null;
     if (!network || isHiddenBundle(network, gb)) continue;
-    const custom = adminStore.retailPriceOverrides[key];
+    const fbCustom = lookupBundleOverridePrice(key, fbPricing.bundlePrices);
+    const localCustom = adminStore.retailPriceOverrides[key];
+    const custom =
+      fbCustom !== null ? fbCustom : typeof localCustom === 'number' ? localCustom : null;
     bundles.push({
       key,
       network,
       gb,
       wholesalePrice,
-      effectivePrice: computeRetailFromWholesale(key, wholesalePrice, markupPercent, mergedOverrides),
-      customOverride: typeof custom === 'number' ? custom : null,
+      effectivePrice: computeRetailFromWholesale(
+        key,
+        wholesalePrice,
+        markupPercent,
+        mergedOverrides,
+        fbPricing.bundlePrices
+      ),
+      customOverride: custom,
     });
   }
   bundles.sort((a, b) => a.network.localeCompare(b.network) || a.gb - b.gb);
@@ -4729,6 +4901,7 @@ app.put('/api/admin/pricing/bundle', requireAdmin, (req, res) => {
   if (req.body?.price === null || req.body?.price === '') {
     delete adminStore.retailPriceOverrides[key];
     saveAdminStore();
+    invalidateFirebasePricingCache();
     res.json({ status: 'success', data: { key, customOverride: null } });
     return;
   }
@@ -4740,6 +4913,7 @@ app.put('/api/admin/pricing/bundle', requireAdmin, (req, res) => {
   }
   adminStore.retailPriceOverrides[key] = Number(price.toFixed(2));
   saveAdminStore();
+  invalidateFirebasePricingCache();
   res.json({ status: 'success', data: { key, customOverride: adminStore.retailPriceOverrides[key] } });
 });
 
