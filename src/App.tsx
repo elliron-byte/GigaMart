@@ -88,6 +88,7 @@ import { InfoPagesView, InfoPageId } from './components/InfoPagesView';
 import { NotificationsView } from './components/NotificationsView';
 import { LiveChatView } from './components/LiveChatView';
 import { ProfileSettingsView } from './components/ProfileSettingsView';
+import { SubscriptionsView } from './components/SubscriptionsView';
 import {
   HelpModal,
   WhatsAppPopover,
@@ -266,7 +267,7 @@ export default function App() {
   const [state, setState] = useState<AppState>(loadInitialState);
   const [colorMode, setColorMode] = useState<ColorMode>(loadInitialColorMode);
   const INFO_PAGES: InfoPageId[] = ['about', 'faqs', 'terms', 'privacy', 'refund-policy'];
-  const HASH_PAGES: ActiveView[] = [...INFO_PAGES, 'notifications', 'profile', 'chat'];
+  const HASH_PAGES: ActiveView[] = [...INFO_PAGES, 'notifications', 'profile', 'subscriptions', 'chat'];
   const readPageFromHash = (): ActiveView | null => {
     const raw = window.location.hash.replace(/^#\/?/, '').trim().toLowerCase();
     return HASH_PAGES.includes(raw as ActiveView) ? (raw as ActiveView) : null;
@@ -2145,7 +2146,7 @@ export default function App() {
               theme={state.theme}
               onChangeTheme={handleChangeTheme}
               onOpenDeposit={() => openDepositPage()}
-              onNavigate={setActiveView}
+              onNavigate={navigateToView}
               onOpenVerifyNumber={() => setVerifyNumberOpen(true)}
               onOpenHelp={() => setHelpOpen(true)}
             />
@@ -2333,6 +2334,22 @@ export default function App() {
             firebaseSyncError={firebaseSyncError}
             onFirebaseSignIn={handleFirebaseSignIn}
             onFirebaseSignOut={handleFirebaseSignOut}
+          />
+        )}
+        {activeView === 'subscriptions' && (
+          <SubscriptionsView
+            onBack={() => {
+              navigateToView('dashboard');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onOpenChat={() => {
+              setWhatsAppOpen(false);
+              navigateToView('chat');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onOpenWhatsApp={() => {
+              setWhatsAppOpen(true);
+            }}
           />
         )}
         {activeView === 'chat' && (

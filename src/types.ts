@@ -28,6 +28,7 @@ export type ActiveView =
   | 'status'
   | 'notifications'
   | 'profile'
+  | 'subscriptions'
   | 'chat'
   | 'about'
   | 'faqs'

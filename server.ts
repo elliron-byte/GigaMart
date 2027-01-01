@@ -3463,6 +3463,8 @@ interface AdminStoreData {
   messages: Record<string, StoredSupportMessage[]>;
   supportTickets: StoredSupportTicket[];
   emailSupportRequests: StoredEmailSupportRequest[];
+  whatsappMessageMap: Record<string, string>;
+  lastWhatsAppAccountId: string | null;
 }
 
 function sanitizeNetworkAvailability(
@@ -3506,6 +3508,14 @@ function loadAdminStore(): AdminStoreData {
         emailSupportRequests: Array.isArray(parsed.emailSupportRequests)
           ? parsed.emailSupportRequests
           : [],
+        whatsappMessageMap:
+          parsed.whatsappMessageMap && typeof parsed.whatsappMessageMap === 'object'
+            ? parsed.whatsappMessageMap
+            : {},
+        lastWhatsAppAccountId:
+          typeof parsed.lastWhatsAppAccountId === 'string' && parsed.lastWhatsAppAccountId.trim()
+            ? parsed.lastWhatsAppAccountId.trim()
+            : null,
       };
     }
   } catch {
@@ -3521,6 +3531,8 @@ function loadAdminStore(): AdminStoreData {
     messages: {},
     supportTickets: [],
     emailSupportRequests: [],
+    whatsappMessageMap: {},
+    lastWhatsAppAccountId: null,
   };
 }
 
@@ -3894,6 +3906,18 @@ app.post('/api/support/messages', (req, res) => {
   }
   saveAdminStore();
 
+  const shouldNotifyWhatsApp = Boolean(req.body?.notifyWhatsApp);
+  if (shouldNotifyWhatsApp) {
+    void sendWhatsAppAgentAlert({
+      accountId,
+      senderName,
+      senderPhone,
+      senderEmail,
+      text,
+      kind: 'message',
+    });
+  }
+
   res.status(201).json({ status: 'success', data: message });
 });
 
@@ -3977,6 +4001,19 @@ app.post('/api/support/tickets', (req, res) => {
     adminStore.messages[accountId] = adminStore.messages[accountId].slice(-500);
   }
   saveAdminStore();
+
+  void sendWhatsAppAgentAlert({
+    accountId,
+    senderName,
+    senderPhone,
+    senderEmail,
+    text: problemSummary,
+    kind: 'ticket',
+    ticketNumber,
+    transactionReference,
+    orderSummary,
+    queued,
+  });
 
   res.status(201).json({ status: 'success', data: ticket });
 });
@@ -4903,6 +4940,433 @@ app.delete('/api/admin/messages/:accountId', requireAdmin, (req, res) => {
   delete adminStore.messages[accountId];
   saveAdminStore();
   res.json({ status: 'success' });
+});
+
+// =========================================================================
+// WhatsApp Cloud API Bridge (Customer Live Chat <-> Admin WhatsApp)
+// =========================================================================
+
+const WHATSAPP_API_RUNTIME_STATE: {
+  lastOutboundAt: string | null;
+  lastInboundAt: string | null;
+  lastError: string | null;
+} = {
+  lastOutboundAt: null,
+  lastInboundAt: null,
+  lastError: null,
+};
+
+function normalizeWhatsAppDigits(raw: unknown): string {
+  const digits = String(raw ?? '').replace(/\D+/g, '');
+  if (!digits) return '';
+  if (digits.length === 10 && digits.startsWith('0')) {
+    return `233${digits.slice(1)}`;
+  }
+  return digits;
+}
+
+function getWhatsAppConfig() {
+  const accessToken = (process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
+  const phoneNumberId = (process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
+  const adminPhone = normalizeWhatsAppDigits(process.env.WHATSAPP_ADMIN_PHONE || '');
+  const verifyToken = (process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '').trim();
+  const appSecret = (process.env.WHATSAPP_APP_SECRET || '').trim();
+  const rawVersion = (process.env.WHATSAPP_GRAPH_API_VERSION || 'v25.0').trim();
+  const apiVersion = /^v\d+\.\d+$/.test(rawVersion) ? rawVersion : 'v25.0';
+  const alertTemplateName = (process.env.WHATSAPP_ALERT_TEMPLATE_NAME || '').trim();
+  const alertTemplateLang = (process.env.WHATSAPP_ALERT_TEMPLATE_LANG || 'en_US').trim() || 'en_US';
+  return {
+    accessToken,
+    phoneNumberId,
+    adminPhone,
+    verifyToken,
+    appSecret,
+    apiVersion,
+    alertTemplateName,
+    alertTemplateLang,
+    canSend: Boolean(accessToken && phoneNumberId && adminPhone),
+  };
+}
+
+function getWhatsAppShortCode(accountId: string): string {
+  return crypto
+    .createHash('sha256')
+    .update(accountId)
+    .digest('hex')
+    .slice(0, 6)
+    .toUpperCase();
+}
+
+function findAccountIdByShortCode(code: string): string | null {
+  const normalized = code.trim().toUpperCase();
+  if (!/^[A-F0-9]{4,12}$/.test(normalized)) return null;
+  const accountIds = Object.keys(adminStore.accounts);
+  for (const id of accountIds) {
+    if (getWhatsAppShortCode(id) === normalized) {
+      return id;
+    }
+  }
+  const msgAccountIds = Object.keys(adminStore.messages);
+  for (const id of msgAccountIds) {
+    if (getWhatsAppShortCode(id) === normalized) {
+      return id;
+    }
+  }
+  return null;
+}
+
+function rememberWhatsAppOutbound(wamid: string, accountId: string) {
+  if (!wamid || !accountId) return;
+  if (!adminStore.whatsappMessageMap || typeof adminStore.whatsappMessageMap !== 'object') {
+    adminStore.whatsappMessageMap = {};
+  }
+  adminStore.whatsappMessageMap[wamid] = accountId;
+  const keys = Object.keys(adminStore.whatsappMessageMap);
+  if (keys.length > 1000) {
+    const excess = keys.length - 1000;
+    for (let i = 0; i < excess; i += 1) {
+      delete adminStore.whatsappMessageMap[keys[i]];
+    }
+  }
+  adminStore.lastWhatsAppAccountId = accountId;
+  saveAdminStore();
+}
+
+function maskPhoneForStatus(digits: string): string {
+  if (!digits) return '';
+  if (digits.length <= 4) return '****';
+  return `${digits.slice(0, 3)}****${digits.slice(-4)}`;
+}
+
+async function sendWhatsAppGraphPayload(payload: Record<string, unknown>): Promise<{
+  ok: boolean;
+  wamid?: string;
+  errorCode?: number;
+  errorMessage?: string;
+}> {
+  const cfg = getWhatsAppConfig();
+  if (!cfg.canSend) {
+    return { ok: false, errorMessage: 'WhatsApp Cloud API is not configured.' };
+  }
+  const url = `https://graph.facebook.com/${cfg.apiVersion}/${encodeURIComponent(cfg.phoneNumberId)}/messages`;
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cfg.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        ...payload,
+      }),
+    });
+    const json = (await response.json().catch(() => ({}))) as {
+      messages?: Array<{ id?: string }>;
+      error?: { code?: number; message?: string };
+    };
+    if (!response.ok) {
+      return {
+        ok: false,
+        errorCode: json.error?.code,
+        errorMessage: json.error?.message || `HTTP ${response.status}`,
+      };
+    }
+    const wamid = json.messages?.[0]?.id;
+    return { ok: true, wamid: typeof wamid === 'string' ? wamid : undefined };
+  } catch (err) {
+    return {
+      ok: false,
+      errorMessage: err instanceof Error ? err.message : 'Network request failed.',
+    };
+  }
+}
+
+async function sendWhatsAppAgentAlert(params: {
+  accountId: string;
+  senderName: string;
+  senderPhone: string;
+  senderEmail: string;
+  text: string;
+  kind: 'ticket' | 'message';
+  ticketNumber?: string;
+  transactionReference?: string;
+  orderSummary?: string;
+  queued?: boolean;
+}): Promise<void> {
+  const cfg = getWhatsAppConfig();
+  if (!cfg.canSend) return;
+
+  const shortCode = getWhatsAppShortCode(params.accountId);
+  const lines: string[] =
+    params.kind === 'ticket'
+      ? [
+          `GigaMart Support Ticket ${params.ticketNumber || ''}${params.queued ? ' (Queued)' : ''}`.trim(),
+          `Chat ID: #${shortCode}`,
+          `Customer: ${params.senderName || 'Customer'}${params.senderPhone ? ` (${params.senderPhone})` : ''}`,
+          params.senderEmail ? `Email: ${params.senderEmail}` : '',
+          params.transactionReference ? `Ref: ${params.transactionReference}` : '',
+          params.orderSummary ? `Order: ${params.orderSummary}` : '',
+          '',
+          params.text.slice(0, 1200),
+          '',
+          `Swipe Reply on this message to answer on GigaMart (or reply /end to close chat).`,
+        ]
+      : [
+          `GigaMart Live Chat [#${shortCode}]`,
+          `From: ${params.senderName || 'Customer'}${params.senderPhone ? ` (${params.senderPhone})` : ''}`,
+          '',
+          params.text.slice(0, 1500),
+          '',
+          `Swipe Reply to answer this customer (or reply /end to close).`,
+        ];
+
+  const bodyText = lines.filter((l, idx, arr) => l !== '' || (idx > 0 && arr[idx - 1] !== '')).join('\n');
+
+  let result = await sendWhatsAppGraphPayload({
+    to: cfg.adminPhone,
+    type: 'text',
+    text: { preview_url: false, body: bodyText.slice(0, 4000) },
+  });
+
+  // If outside the 24-hour customer service window (error 131047) and a template is configured, fall back to template
+  if (!result.ok && result.errorCode === 131047 && cfg.alertTemplateName) {
+    result = await sendWhatsAppGraphPayload({
+      to: cfg.adminPhone,
+      type: 'template',
+      template: {
+        name: cfg.alertTemplateName,
+        language: { code: cfg.alertTemplateLang },
+        components: [
+          {
+            type: 'body',
+            parameters: [
+              { type: 'text', text: (params.senderName || 'Customer').slice(0, 80) },
+              { type: 'text', text: `#${shortCode}` },
+              { type: 'text', text: params.text.replace(/\s+/g, ' ').slice(0, 200) },
+            ],
+          },
+        ],
+      },
+    });
+  }
+
+  if (result.ok) {
+    WHATSAPP_API_RUNTIME_STATE.lastOutboundAt = new Date().toISOString();
+    WHATSAPP_API_RUNTIME_STATE.lastError = null;
+    if (result.wamid) {
+      rememberWhatsAppOutbound(result.wamid, params.accountId);
+    } else {
+      adminStore.lastWhatsAppAccountId = params.accountId;
+      saveAdminStore();
+    }
+  } else {
+    WHATSAPP_API_RUNTIME_STATE.lastError = result.errorMessage || 'Failed to send WhatsApp alert.';
+    console.warn('[WhatsApp Cloud API] Alert failed:', result.errorCode ?? '', WHATSAPP_API_RUNTIME_STATE.lastError);
+  }
+}
+
+// GET /api/webhooks/whatsapp — Meta Webhook verification challenge
+app.get('/api/webhooks/whatsapp', (req, res) => {
+  const cfg = getWhatsAppConfig();
+  if (!cfg.verifyToken) {
+    res.status(503).send('WHATSAPP_WEBHOOK_VERIFY_TOKEN is not configured.');
+    return;
+  }
+  const mode = typeof req.query['hub.mode'] === 'string' ? req.query['hub.mode'] : '';
+  const token = typeof req.query['hub.verify_token'] === 'string' ? req.query['hub.verify_token'] : '';
+  const challenge = typeof req.query['hub.challenge'] === 'string' ? req.query['hub.challenge'] : '';
+
+  const providedBuf = Buffer.from(token, 'utf8');
+  const expectedBuf = Buffer.from(cfg.verifyToken, 'utf8');
+  const tokenMatches =
+    providedBuf.length === expectedBuf.length && crypto.timingSafeEqual(providedBuf, expectedBuf);
+
+  if (mode === 'subscribe' && tokenMatches && challenge) {
+    res.status(200).type('text/plain').send(challenge);
+    return;
+  }
+  res.sendStatus(403);
+});
+
+// POST /api/webhooks/whatsapp — Receives verified WhatsApp replies from the admin phone
+app.post('/api/webhooks/whatsapp', async (req, res) => {
+  const cfg = getWhatsAppConfig();
+  if (!cfg.appSecret) {
+    res.status(503).json({
+      status: 'error',
+      code: 'MISSING_WHATSAPP_APP_SECRET',
+      message: 'Add WHATSAPP_APP_SECRET in Secrets to accept verified WhatsApp webhooks.',
+    });
+    return;
+  }
+
+  const sigHeader = req.headers['x-hub-signature-256'];
+  const rawSig = typeof sigHeader === 'string' ? sigHeader.trim() : '';
+  if (!rawSig.startsWith('sha256=')) {
+    res.status(401).json({ error: 'Missing signature' });
+    return;
+  }
+  const providedHex = rawSig.slice('sha256='.length).trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(providedHex)) {
+    res.status(401).json({ error: 'Invalid signature format' });
+    return;
+  }
+
+  const rawBody = (req as express.Request & { rawBody?: string }).rawBody ?? '';
+  const expectedHex = crypto
+    .createHmac('sha256', cfg.appSecret)
+    .update(rawBody)
+    .digest('hex');
+
+  const providedBuf = Buffer.from(providedHex, 'hex');
+  const expectedBuf = Buffer.from(expectedHex, 'hex');
+  if (
+    providedBuf.length !== expectedBuf.length ||
+    !crypto.timingSafeEqual(providedBuf, expectedBuf)
+  ) {
+    res.status(401).json({ error: 'Invalid signature' });
+    return;
+  }
+
+  const body = (req.body ?? {}) as {
+    object?: string;
+    entry?: Array<{
+      changes?: Array<{
+        field?: string;
+        value?: {
+          messages?: Array<{
+            id?: string;
+            from?: string;
+            type?: string;
+            context?: { id?: string };
+            text?: { body?: string };
+          }>;
+        };
+      }>;
+    }>;
+  };
+
+  if (body.object !== 'whatsapp_business_account' || !Array.isArray(body.entry)) {
+    res.status(200).json({ received: true });
+    return;
+  }
+
+  for (const entry of body.entry) {
+    const changes = Array.isArray(entry.changes) ? entry.changes : [];
+    for (const change of changes) {
+      if (change.field && change.field !== 'messages') continue;
+      const incomingMessages = Array.isArray(change.value?.messages)
+        ? change.value.messages
+        : [];
+      for (const msg of incomingMessages) {
+        const fromDigits = normalizeWhatsAppDigits(msg.from);
+        // Only accept replies originating from the authorized admin WhatsApp number
+        if (!cfg.adminPhone || fromDigits !== cfg.adminPhone) {
+          continue;
+        }
+        if (msg.type !== 'text') continue;
+        const rawText = String(msg.text?.body ?? '').trim();
+        if (!rawText) continue;
+
+        let targetAccountId: string | null = null;
+        let replyText = rawText;
+
+        // Priority 1: Admin swiped "Reply" on a specific customer alert message
+        const contextId = typeof msg.context?.id === 'string' ? msg.context.id.trim() : '';
+        if (contextId && adminStore.whatsappMessageMap?.[contextId]) {
+          targetAccountId = adminStore.whatsappMessageMap[contextId];
+        }
+
+        // Priority 2: Admin prefixed reply with #<shortCode>
+        if (!targetAccountId) {
+          const codeMatch = rawText.match(/^#([A-Fa-f0-9]{4,12})\s+([\s\S]+)$/);
+          if (codeMatch) {
+            const matched = findAccountIdByShortCode(codeMatch[1]);
+            if (matched) {
+              targetAccountId = matched;
+              replyText = codeMatch[2].trim();
+            }
+          }
+        }
+
+        // Priority 3: Fallback to most recently alerted customer chat
+        if (!targetAccountId && adminStore.lastWhatsAppAccountId) {
+          targetAccountId = adminStore.lastWhatsAppAccountId;
+        }
+
+        if (!targetAccountId || !replyText) {
+          if (cfg.canSend) {
+            void sendWhatsAppGraphPayload({
+              to: cfg.adminPhone,
+              type: 'text',
+              text: {
+                preview_url: false,
+                body: 'No active GigaMart chat found for that reply. Swipe right and Reply directly on a customer alert message.',
+              },
+            });
+          }
+          continue;
+        }
+
+        const isEndCommand = /^\/end\b/i.test(replyText);
+        const finalText = isEndCommand
+          ? 'Conversation ended by GigaMart Agent. You are now back with the GigaMart Virtual Assistant — ask any basic question anytime, or tap "Speak with an agent" if you need human support again.'
+          : replyText.slice(0, 2000);
+
+        const waMsgHash = crypto
+          .createHash('sha256')
+          .update(String(msg.id || `${Date.now()}_${rawText}`))
+          .digest('hex')
+          .slice(0, 16);
+        const replyId = isEndCommand ? `wa_end_${waMsgHash}` : `wa_${waMsgHash}`;
+
+        if (!adminStore.messages[targetAccountId]) {
+          adminStore.messages[targetAccountId] = [];
+        }
+        const alreadySaved = adminStore.messages[targetAccountId].some((m) => m.id === replyId);
+        if (!alreadySaved) {
+          for (const existing of adminStore.messages[targetAccountId]) {
+            if (existing.from === 'user') existing.readByAdmin = true;
+          }
+          adminStore.messages[targetAccountId].push({
+            id: replyId,
+            from: 'admin',
+            text: finalText,
+            createdAt: new Date().toISOString(),
+            readByAdmin: true,
+          });
+          if (adminStore.messages[targetAccountId].length > 500) {
+            adminStore.messages[targetAccountId] = adminStore.messages[targetAccountId].slice(-500);
+          }
+          saveAdminStore();
+        }
+        WHATSAPP_API_RUNTIME_STATE.lastInboundAt = new Date().toISOString();
+      }
+    }
+  }
+
+  res.status(200).json({ received: true });
+});
+
+// Admin: safe WhatsApp Cloud API bridge status (never leaks tokens or secrets)
+app.get('/api/admin/whatsapp/status', requireAdmin, (_req, res) => {
+  const cfg = getWhatsAppConfig();
+  res.json({
+    status: 'success',
+    data: {
+      configured: cfg.canSend,
+      hasVerifyToken: Boolean(cfg.verifyToken),
+      hasAppSecret: Boolean(cfg.appSecret),
+      hasTemplate: Boolean(cfg.alertTemplateName),
+      apiVersion: cfg.apiVersion,
+      adminPhoneMasked: maskPhoneForStatus(cfg.adminPhone),
+      webhookPath: '/api/webhooks/whatsapp',
+      lastOutboundAt: WHATSAPP_API_RUNTIME_STATE.lastOutboundAt,
+      lastInboundAt: WHATSAPP_API_RUNTIME_STATE.lastInboundAt,
+      lastError: WHATSAPP_API_RUNTIME_STATE.lastError,
+    },
+  });
 });
 
 app.use(

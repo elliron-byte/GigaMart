@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { BundlePlan, NetworkServiceStatus } from '../types';
 import { BUNDLE_PLANS, NETWORK_META } from '../data/catalog';
+import { MtnLogo } from './BrandLogos';
 import {
   verifySingleNumber,
   fetchDeliveryTracker,
@@ -285,10 +286,8 @@ export function MtnBundlesView({
       <section className="dm-keep-dark bg-gradient-to-br from-[#ffc400] via-[#ffb300] to-[#ff9f00] rounded-[18px] px-4 py-4 sm:px-6 sm:py-5 shadow-xl shadow-black/25">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3.5 min-w-0">
-            <div className="w-[62px] h-[38px] sm:w-[70px] sm:h-[42px] rounded-full border-[2.6px] border-[#0a0a0a] flex items-center justify-center shrink-0">
-              <span className="text-[15px] sm:text-[17px] font-black tracking-tight text-[#0a0a0a] leading-none">
-                MTN
-              </span>
+            <div className="rounded-[14px] ring-1 ring-black/15 shrink-0 overflow-hidden shadow-md">
+              <MtnLogo compact />
             </div>
             <div className="min-w-0">
               <h1 className="text-[20px] sm:text-[24px] font-extrabold text-white tracking-tight leading-tight">
@@ -691,17 +690,17 @@ export function MtnBundlesView({
               >
                 <div className="flex items-center justify-between">
                   <div
-                    className={`w-[38px] h-[22px] rounded-full border-[1.8px] flex items-center justify-center ${
-                      isUnavailable ? 'border-slate-400' : 'border-[#0a0a0a]'
+                    className={`w-9 h-9 rounded-[10px] overflow-hidden ring-1 shrink-0 ${
+                      isUnavailable
+                        ? 'opacity-50 grayscale ring-white/15'
+                        : 'ring-black/15 shadow-sm'
                     }`}
                   >
-                    <span
-                      className={`text-[9.5px] font-black leading-none ${
-                        isUnavailable ? 'text-slate-300' : 'text-[#0a0a0a]'
-                      }`}
-                    >
-                      MTN
-                    </span>
+                    <img
+                      src="/assets/aistudio/IMG-20261221-WA0028_8acbe4fd.jpg"
+                      alt="MTN"
+                      className="w-full h-full object-cover block"
+                    />
                   </div>
                   {isUnavailable ? (
                     <span className={`text-[10px] font-extrabold ${textTint} uppercase tracking-wide`}>

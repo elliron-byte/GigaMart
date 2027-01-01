@@ -140,7 +140,7 @@ export function AtigoBundlesView({
       <section className="dm-keep-dark rounded-[18px] bg-[#0f2447] border border-white/[0.06] border-t-[3px] border-t-[#e60012] px-4 py-4 sm:px-6 sm:py-5 shadow-xl shadow-black/25">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3.5 min-w-0">
-            <div className="bg-white rounded-xl px-3 py-2.5 sm:px-4 sm:py-3 shadow-md shadow-black/20 shrink-0 flex items-center justify-center">
+            <div className="rounded-[12px] overflow-hidden ring-1 ring-white/20 shrink-0 shadow-md">
               <AirtelTigoWordmark size="md" />
             </div>
             <div className="min-w-0">

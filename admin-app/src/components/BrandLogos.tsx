@@ -24,3 +24,46 @@ export function GigaMartLogo({
     </div>
   );
 }
+
+export const NETWORK_LOGO_URLS = {
+  MTN: '/assets/aistudio/IMG-20261221-WA0028_8acbe4fd.jpg',
+  ATigo: '/assets/aistudio/IMG-20261221-WA0025_795dcf71.jpg',
+  Telecel: '/assets/aistudio/IMG-20261221-WA0029_4d287d38.jpg',
+} as const;
+
+export function MtnLogo({ compact = false }: { compact?: boolean } = {}) {
+  return (
+    <img
+      src={NETWORK_LOGO_URLS.MTN}
+      alt="MTN"
+      className={`${
+        compact ? 'w-12 h-12 rounded-2xl' : 'w-[64px] h-[64px] rounded-[18px]'
+      } object-cover shadow-md shadow-black/25 shrink-0 select-none block`}
+    />
+  );
+}
+
+export function AtigoLogo({ compact = false }: { compact?: boolean } = {}) {
+  return (
+    <img
+      src={NETWORK_LOGO_URLS.ATigo}
+      alt="AirtelTigo (AT)"
+      className={`${
+        compact ? 'w-12 h-12 rounded-2xl' : 'w-[64px] h-[64px] rounded-[18px]'
+      } object-cover shadow-md shadow-black/25 shrink-0 select-none block`}
+    />
+  );
+}
+
+export function TelecelLogo({ compact = false }: { compact?: boolean } = {}) {
+  return (
+    <img
+      src={NETWORK_LOGO_URLS.Telecel}
+      alt="Telecel"
+      className={`${
+        compact ? 'w-12 h-12 rounded-2xl' : 'w-[64px] h-[64px] rounded-[18px]'
+      } object-cover shadow-md shadow-black/25 shrink-0 select-none block`}
+    />
+  );
+}
+

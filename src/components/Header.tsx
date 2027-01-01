@@ -17,6 +17,7 @@ import {
   Moon,
   ShieldCheck,
   SearchCheck,
+  Crown,
 } from 'lucide-react';
 import { GigaMartLogo, WhatsAppGlyph } from './BrandLogos';
 import { ActiveView, ColorMode, NotificationItem } from '../types';
@@ -457,6 +458,26 @@ export function Header({
                 >
                   <SearchCheck className="w-4 h-4 shrink-0" />
                   <span>Verify Number</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleNavClick('subscriptions')}
+                  className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold transition-colors cursor-pointer ${
+                    activeView === 'subscriptions'
+                      ? ''
+                      : 'text-slate-200 hover:bg-white/[0.06]'
+                  }`}
+                  style={
+                    activeView === 'subscriptions'
+                      ? {
+                          backgroundColor: 'var(--dm-accent-solid)',
+                          color: 'var(--dm-accent-ink)',
+                        }
+                      : undefined
+                  }
+                >
+                  <Crown className="w-4 h-4 shrink-0" />
+                  <span>Subscriptions</span>
                 </button>
                 <button
                   type="button"

@@ -29,87 +29,51 @@ export function GigaMartLogo({
 
 export const DatamartLogo = GigaMartLogo;
 
+export const NETWORK_LOGO_URLS = {
+  MTN: '/assets/aistudio/IMG-20261221-WA0028_8acbe4fd.jpg',
+  ATigo: '/assets/aistudio/IMG-20261221-WA0025_795dcf71.jpg',
+  Telecel: '/assets/aistudio/IMG-20261221-WA0029_4d287d38.jpg',
+} as const;
+
 export function MtnLogo({ compact = false }: { compact?: boolean } = {}) {
   return (
-    <div
+    <img
+      src={NETWORK_LOGO_URLS.MTN}
+      alt="MTN"
       className={`${
         compact
           ? 'w-11 h-11 sm:w-12 sm:h-12 md:w-[56px] md:h-[56px] rounded-[12px] sm:rounded-[14px]'
           : 'w-[68px] h-[68px] rounded-[18px]'
-      } bg-[#ffcc00] flex items-center justify-center shadow-md shadow-black/25`}
-    >
-      <div
-        className={`${
-          compact
-            ? 'w-[34px] h-[22px] sm:w-[38px] sm:h-[25px] md:w-[44px] md:h-[28px] border-[2px]'
-            : 'w-[52px] h-[34px] border-[2.6px]'
-        } rounded-full border-[#0a0a0a] flex items-center justify-center`}
-      >
-        <span
-          className={`${
-            compact ? 'text-[9.5px] sm:text-[10.5px] md:text-[12px]' : 'text-[13.5px]'
-          } font-black tracking-tight text-[#0a0a0a] leading-none`}
-        >
-          MTN
-        </span>
-      </div>
-    </div>
+      } object-cover shadow-md shadow-black/25 shrink-0 select-none block`}
+    />
   );
 }
 
 export function AtigoLogo({ compact = false }: { compact?: boolean } = {}) {
   return (
-    <div
+    <img
+      src={NETWORK_LOGO_URLS.ATigo}
+      alt="AirtelTigo (AT)"
       className={`${
         compact
-          ? 'w-11 h-11 sm:w-12 sm:h-12 md:w-[56px] md:h-[56px]'
-          : 'w-[68px] h-[68px]'
-      } rounded-full bg-[#006ed6] flex items-center justify-center shadow-md shadow-black/25`}
-    >
-      <svg
-        viewBox="0 0 64 64"
-        className={compact ? 'w-9 h-9 sm:w-10 sm:h-10 md:w-11 md:h-11' : 'w-14 h-14'}
-        aria-hidden="true"
-      >
-        <circle cx="22" cy="24" r="3.4" fill="#ffffff" />
-        <circle cx="42" cy="24" r="3.4" fill="#ffffff" />
-        <path
-          d="M17.5 34.5 C22 45.5, 42 45.5, 46.5 34.5"
-          fill="none"
-          stroke="#ffffff"
-          strokeWidth="5.2"
-          strokeLinecap="round"
-        />
-      </svg>
-    </div>
+          ? 'w-11 h-11 sm:w-12 sm:h-12 md:w-[56px] md:h-[56px] rounded-[12px] sm:rounded-[14px]'
+          : 'w-[68px] h-[68px] rounded-[18px]'
+      } object-cover shadow-md shadow-black/25 shrink-0 select-none block`}
+    />
   );
 }
 
 export function TelecelLogo({ compact = false }: { compact?: boolean } = {}) {
   return (
-    <div
+    <img
+      src={NETWORK_LOGO_URLS.Telecel}
+      alt="Telecel"
       className={`${
         compact
           ? 'w-11 h-11 sm:w-12 sm:h-12 md:w-[56px] md:h-[56px] rounded-[12px] sm:rounded-[14px]'
           : 'w-[68px] h-[68px] rounded-[18px]'
-      } bg-white flex items-center justify-center shadow-md shadow-black/25`}
-    >
-      <div
-        className={`${
-          compact
-            ? 'w-[30px] h-[30px] sm:w-[34px] sm:h-[34px] md:w-[38px] md:h-[38px]'
-            : 'w-[46px] h-[46px]'
-        } rounded-full bg-[#e30613] flex items-center justify-center`}
-      >
-        <span
-          className={`${
-            compact ? 'text-[20px] sm:text-[23px] md:text-[26px]' : 'text-[31px]'
-          } font-bold text-white leading-none -mt-0.5 font-sans`}
-        >
-          t
-        </span>
-      </div>
-    </div>
+      } object-cover shadow-md shadow-black/25 shrink-0 select-none block`}
+    />
   );
 }
 
@@ -140,48 +104,28 @@ export function CheckersLogo({ compact = false }: { compact?: boolean } = {}) {
 }
 
 export function AirtelTigoWordmark({ size = 'md' }: { size?: 'sm' | 'md' } = {}) {
-  const textClass = size === 'sm' ? 'text-[14px]' : 'text-[16px] sm:text-[18px]';
-  const iconClass = size === 'sm' ? 'w-4 h-4' : 'w-4.5 h-4.5 sm:w-5 sm:h-5';
+  const sizeClass =
+    size === 'sm' ? 'w-8 h-8 rounded-[9px]' : 'w-11 h-11 sm:w-12 sm:h-12 rounded-[12px]';
   return (
-    <span className="inline-flex items-center gap-0.5 select-none leading-none font-extrabold tracking-tight">
-      <svg viewBox="0 0 24 24" className={`${iconClass} shrink-0`} aria-hidden="true">
-        <path
-          d="M15.8 5.2c-3.9-1.2-8.4.8-9.8 4.9-.8 2.4-.5 5.1.9 7.1 1.1 1.5 2.6 2.1 4.1 1.7 1.3-.4 2.2-1.7 2-3.2-.2-1.6-1.5-2.6-3.1-2.2 1.3-1.4 3.4-1.5 4.8-.2 1.3 1.2 1.7 3.1 1.2 4.7-.4 1.3-1.1 2.2-1.1 2.2 3.1-.7 5.5-3.4 6-6.9.6-3.7-1.4-7-5-8.1Z"
-          fill="#e60012"
-        />
-      </svg>
-      <span className={`${textClass} text-[#e60012]`}>airtel</span>
-      <span className={`${textClass} text-[#10254a] relative`}>
-        tig
-        <span className="relative inline-block">
-          o
-          <span
-            className="absolute left-0.5 right-0.5 -top-0.5 h-[3px] border-t-[2px] border-[#10254a] rounded-full"
-            aria-hidden="true"
-          />
-        </span>
-      </span>
-    </span>
+    <img
+      src={NETWORK_LOGO_URLS.ATigo}
+      alt="AirtelTigo (AT)"
+      className={`${sizeClass} object-cover shadow-sm shadow-black/20 shrink-0 select-none block`}
+    />
   );
 }
 
 export function TelecelGhanaBadge({ size = 'md' }: { size?: 'sm' | 'md' } = {}) {
-  const boxClass =
+  const sizeClass =
     size === 'sm'
-      ? 'w-9 h-9 rounded-md px-1'
-      : 'w-11 h-11 sm:w-12 sm:h-12 rounded-xl px-1.5';
-  const mainClass = size === 'sm' ? 'text-[6.5px]' : 'text-[8px] sm:text-[9px]';
-  const subClass = size === 'sm' ? 'text-[6px]' : 'text-[7px] sm:text-[8px]';
+      ? 'w-9 h-9 rounded-[10px]'
+      : 'w-11 h-11 sm:w-12 sm:h-12 rounded-[12px]';
   return (
-    <div
-      className={`${boxClass} bg-[#c40000]/90 border border-white/15 flex flex-col items-center justify-center shrink-0 select-none`}
-    >
-      <span className={`${mainClass} font-black tracking-tight text-white leading-none`}>
-        TELECEL
-      </span>
-      <span className="w-full h-px bg-white/60 my-0.5" aria-hidden="true" />
-      <span className={`${subClass} font-semibold text-white/90 leading-none`}>Ghana</span>
-    </div>
+    <img
+      src={NETWORK_LOGO_URLS.Telecel}
+      alt="Telecel"
+      className={`${sizeClass} object-cover border border-white/25 shadow-md shadow-black/20 shrink-0 select-none block`}
+    />
   );
 }
 
@@ -192,3 +136,46 @@ export function WhatsAppGlyph({ className = 'w-8 h-8 fill-white' }: { className?
     </svg>
   );
 }
+
+export function SnapchatLogo({
+  size = 'lg',
+  className = '',
+}: {
+  size?: 'sm' | 'md' | 'lg';
+  className?: string;
+} = {}) {
+  const boxClass =
+    size === 'sm'
+      ? 'w-10 h-10 rounded-[12px]'
+      : size === 'md'
+      ? 'w-14 h-14 rounded-[16px]'
+      : 'w-20 h-20 rounded-[22px]';
+  const iconClass =
+    size === 'sm' ? 'w-7 h-7' : size === 'md' ? 'w-10 h-10' : 'w-14 h-14';
+
+  return (
+    <div
+      className={`${boxClass} bg-[#FFFC00] flex items-center justify-center shadow-md shadow-black/20 border border-black/10 shrink-0 select-none ${className}`}
+      role="img"
+      aria-label="Snapchat"
+    >
+      <svg
+        viewBox="0 0 64 64"
+        className={iconClass}
+        fill="none"
+        xmlns="http://www.w3.org/2000/svg"
+        aria-hidden="true"
+      >
+        <path
+          d="M32 10.5c-6.8 0-12.1 5.1-12.1 12.1 0 1.4.2 3.1.4 4.4 0 .4-.2.8-.6.9-.9.2-2.2-.3-3-.7-.4-.2-.9-.1-1.3.2-.7.5-.8 1.5-.2 2.2.5.6 1.5 1.1 2.7 1.5 1 .4 1.8.8 1.9 1.6.1.5-.2 1.2-.8 2.1-1.5 2.4-4 5.5-7.4 6.6-.7.2-1.1.9-1 1.6.2 1.2 1.9 2.1 5.1 2.6.5.1.8.5.9 1 .2.8.5 1.5 1.1 1.7.6.2 1.6-.1 2.9-.1 1.4 0 2.6.4 4.1 1.4 1.7 1.2 3.6 2.6 7.3 2.6s5.6-1.4 7.3-2.6c1.5-1 2.7-1.4 4.1-1.4 1.3 0 2.3.3 2.9.1.6-.2.9-.9 1.1-1.7.1-.5.4-.9.9-1 3.2-.5 4.9-1.4 5.1-2.6.1-.7-.3-1.4-1-1.6-3.4-1.1-5.9-4.2-7.4-6.6-.6-.9-.9-1.6-.8-2.1.1-.8.9-1.2 1.9-1.6 1.2-.4 2.2-.9 2.7-1.5.6-.7.5-1.7-.2-2.2-.4-.3-.9-.4-1.3-.2-.8.4-2.1.9-3 .7-.4-.1-.6-.5-.6-.9.2-1.3.4-3 .4-4.4 0-7-5.3-12.1-12.1-12.1Z"
+          fill="#FFFFFF"
+          stroke="#111111"
+          strokeWidth="3.2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    </div>
+  );
+}
+

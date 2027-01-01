@@ -615,12 +615,12 @@ export function LiveChatView({
   };
 
   const loadServerThread = async () => {
-    if (!accountId || firebaseActiveRef.current) return;
+    if (!accountId) return;
     try {
       const res = await fetch(
         `/api/support/messages?accountId=${encodeURIComponent(accountId)}`
       );
-      if (!res.ok || firebaseActiveRef.current) return;
+      if (!res.ok) return;
       const json = (await res.json()) as {
         status: 'success' | 'error';
         data?: StoredServerMsg[];
@@ -630,7 +630,7 @@ export function LiveChatView({
       // Never wipe chat based on an empty ephemeral server response on Vercel cold starts
       if (json.data.length === 0) return;
 
-      const serverMsgs: LiveChatMessage[] = json.data.map((m) => {
+      const mappedServerMsgs: LiveChatMessage[] = json.data.map((m) => {
         const ms = Date.parse(m.createdAt) || Date.now();
         return {
           id: m.id,
@@ -642,8 +642,25 @@ export function LiveChatView({
           isLocalOnly: false,
         };
       });
-      serverMessagesRef.current = serverMsgs;
-      syncStageFromRemoteAdminMessages(serverMsgs);
+
+      // When Firestore is live, only merge WhatsApp-bridged admin replies (wa_*) so
+      // customer replies from WhatsApp appear immediately as admin messages without duplicating Firestore records.
+      const nextServerMsgs = firebaseActiveRef.current
+        ? mappedServerMsgs.filter((m) => m.from === 'admin' && m.id.startsWith('wa_'))
+        : mappedServerMsgs;
+
+      if (firebaseActiveRef.current && nextServerMsgs.length === 0) return;
+
+      const prevSig = serverMessagesRef.current
+        .map((m) => `${m.id}:${m.createdAtMs}:${m.text}`)
+        .join('|');
+      const nextSig = nextServerMsgs
+        .map((m) => `${m.id}:${m.createdAtMs}:${m.text}`)
+        .join('|');
+      if (prevSig === nextSig) return;
+
+      serverMessagesRef.current = nextServerMsgs;
+      syncStageFromRemoteAdminMessages(nextServerMsgs);
       syncMergedMessages(false);
     } catch {
       // Keep current chat state on transient network failure
@@ -674,17 +691,21 @@ export function LiveChatView({
           isLocalOnly: false,
         }));
         fbMessagesRef.current = mapped;
-        // Clear any server fallback copy that mirrors a Firestore message ID
+        // Clear any server fallback copy that mirrors a Firestore message ID,
+        // while keeping WhatsApp-bridged admin replies (wa_*) synced from the server.
         const fbIds = new Set(mapped.map((m) => m.id));
         const filteredLocal = localMessagesRef.current.filter((m) => !fbIds.has(m.id));
         if (filteredLocal.length !== localMessagesRef.current.length) {
           localMessagesRef.current = filteredLocal;
           saveLocalLog(accountId, filteredLocal);
         }
-        if (serverMessagesRef.current.length > 0) {
-          serverMessagesRef.current = [];
-        }
-        syncStageFromRemoteAdminMessages(mapped);
+        const preservedWaMsgs = serverMessagesRef.current.filter(
+          (m) => m.from === 'admin' && m.id.startsWith('wa_') && !fbIds.has(m.id)
+        );
+        serverMessagesRef.current = preservedWaMsgs;
+        const combinedRemote =
+          preservedWaMsgs.length > 0 ? [...mapped, ...preservedWaMsgs] : mapped;
+        syncStageFromRemoteAdminMessages(combinedRemote);
         syncMergedMessages(false);
       },
       () => {
@@ -693,9 +714,12 @@ export function LiveChatView({
       }
     );
 
-    // Fallback poll only runs if Firestore live subscription is not active
+    // Fetch once on mount so any WhatsApp replies sent while away appear immediately
+    void loadServerThread();
+
+    // Poll every 5s while visible to pull incoming WhatsApp admin replies (and full fallback when Firestore is offline)
     const interval = window.setInterval(() => {
-      if (!document.hidden && !firebaseActiveRef.current) {
+      if (!document.hidden) {
         void loadServerThread();
       }
     }, 5_000);
@@ -709,7 +733,8 @@ export function LiveChatView({
   const postToAgent = async (
     trimmed: string,
     localRefMsg?: { id: string; createdAtMs: number } | null,
-    silentOnError = false
+    silentOnError = false,
+    notifyWhatsApp = false
   ): Promise<boolean> => {
     const isFreshSend = !localRefMsg;
     if (isFreshSend) {
@@ -741,6 +766,7 @@ export function LiveChatView({
           email: userEmail,
           phone: userPhone,
           text: trimmed,
+          notifyWhatsApp,
         }),
       }).catch(() => null);
 
@@ -1156,9 +1182,9 @@ export function LiveChatView({
       setStage(effectiveStage);
     }
 
-    // Connected to human agent: forward every message directly to Firebase & Admin Panel
+    // Connected to human agent: forward every message directly to Firebase, Admin Panel & WhatsApp
     if (effectiveStage === 'connected') {
-      void postToAgent(trimmed);
+      void postToAgent(trimmed, null, false, true);
       return;
     }
 

@@ -31,6 +31,7 @@ import {
   Wifi,
 } from 'lucide-react';
 import { AdminSecurityTab } from './AdminSecurityTab';
+import { AtigoLogo, MtnLogo, TelecelLogo } from './BrandLogos';
 import { BUNDLE_PLANS, NETWORK_META } from '../data/catalog';
 import { DeliveryTrackerData, formatNetworkCode } from '../lib/datamartApi';
 import {
@@ -3435,24 +3436,21 @@ export function AdminPanelView({
                     id: 'MTN' as VerifiedNetworkName,
                     name: 'MTN',
                     subtitle: 'MTN Ghana Non-Expiry',
-                    emblemBg: 'bg-[#ffcc00] text-[#0c1424]',
-                    emblemText: 'MTN',
+                    logo: <MtnLogo compact />,
                     ringColor: 'ring-[#ffcc00]',
                   },
                   {
                     id: 'ATigo' as VerifiedNetworkName,
                     name: 'AirtelTigo (AT)',
                     subtitle: 'iShare & BigTime Bundles',
-                    emblemBg: 'bg-[#0057b8] text-white',
-                    emblemText: 'AT',
+                    logo: <AtigoLogo compact />,
                     ringColor: 'ring-[#3898ff]',
                   },
                   {
                     id: 'Telecel' as VerifiedNetworkName,
                     name: 'Telecel',
                     subtitle: 'Telecel Ghana Data Bundles',
-                    emblemBg: 'bg-[#e60000] text-white',
-                    emblemText: 'T',
+                    logo: <TelecelLogo compact />,
                     ringColor: 'ring-[#e60000]',
                   },
                 ]
@@ -3475,11 +3473,7 @@ export function AdminPanelView({
                     }`}
                   >
                     <div className="flex items-start justify-between gap-3">
-                      <div
-                        className={`dm-keep-dark w-12 h-12 rounded-2xl ${net.emblemBg} font-black text-sm tracking-tight flex items-center justify-center shadow-md shrink-0`}
-                      >
-                        {net.emblemText}
-                      </div>
+                      <div className={isInStock ? '' : 'opacity-70'}>{net.logo}</div>
                       <span
                         className={`dm-keep-dark inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-extrabold shrink-0 ${
                           isInStock
@@ -3523,25 +3517,22 @@ export function AdminPanelView({
             {selectedAvailNetwork ? (() => {
               const infoMap: Record<
                 VerifiedNetworkName,
-                { name: string; fullName: string; emblemBg: string; emblemText: string }
+                { name: string; fullName: string; logo: React.ReactNode }
               > = {
                 MTN: {
                   name: 'MTN',
                   fullName: 'MTN Ghana Non-Expiry',
-                  emblemBg: 'bg-[#ffcc00] text-[#0c1424]',
-                  emblemText: 'MTN',
+                  logo: <MtnLogo compact />,
                 },
                 ATigo: {
                   name: 'AirtelTigo (AT)',
                   fullName: 'AirtelTigo iShare & BigTime',
-                  emblemBg: 'bg-[#0057b8] text-white',
-                  emblemText: 'AT',
+                  logo: <AtigoLogo compact />,
                 },
                 Telecel: {
                   name: 'Telecel',
                   fullName: 'Telecel Ghana Data Bundles',
-                  emblemBg: 'bg-[#e60000] text-white',
-                  emblemText: 'T',
+                  logo: <TelecelLogo compact />,
                 },
               };
               const net = infoMap[selectedAvailNetwork];
@@ -3551,10 +3542,8 @@ export function AdminPanelView({
                 <div className="rounded-[18px] bg-[#0c1526] border border-white/[0.1] p-5 space-y-4">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                     <div className="flex items-center gap-3.5 min-w-0">
-                      <div
-                        className={`dm-keep-dark w-12 h-12 rounded-2xl ${net.emblemBg} font-black text-sm flex items-center justify-center shrink-0`}
-                      >
-                        {net.emblemText}
+                      <div className={isInStock ? 'shrink-0' : 'shrink-0 opacity-70'}>
+                        {net.logo}
                       </div>
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
