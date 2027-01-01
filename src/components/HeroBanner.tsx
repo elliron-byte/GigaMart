@@ -13,6 +13,7 @@ import {
   Check,
   SearchCheck,
   Crown,
+  Lock,
 } from 'lucide-react';
 import { AccentTheme, ActiveView, UserProfile } from '../types';
 
@@ -24,6 +25,7 @@ interface HeroBannerProps {
   onNavigate: (view: ActiveView) => void;
   onOpenVerifyNumber: () => void;
   onOpenHelp: () => void;
+  depositsFrozen?: boolean;
 }
 
 const THEME_OPTIONS: { id: AccentTheme; label: string; swatch: string }[] = [
@@ -49,6 +51,7 @@ export function HeroBanner({
   onNavigate,
   onOpenVerifyNumber,
   onOpenHelp,
+  depositsFrozen = false,
 }: HeroBannerProps) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const paletteRef = useRef<HTMLDivElement>(null);
@@ -151,11 +154,26 @@ export function HeroBanner({
       <div className="mt-4 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 sm:gap-3">
         <button
           type="button"
-          onClick={onOpenDeposit}
-          className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#00c853] hover:bg-[#00b248] text-white text-[13px] font-bold shadow-sm shadow-black/15 transition-all active:scale-[0.98] whitespace-nowrap cursor-pointer"
+          disabled={depositsFrozen}
+          onClick={depositsFrozen ? undefined : onOpenDeposit}
+          title={depositsFrozen ? 'Deposits are temporarily frozen' : 'Deposit funds to wallet'}
+          className={`w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl text-[13px] font-bold shadow-sm shadow-black/15 transition-all whitespace-nowrap ${
+            depositsFrozen
+              ? 'bg-slate-600/70 text-slate-300 border border-slate-500/40 cursor-not-allowed opacity-75'
+              : 'bg-[#00c853] hover:bg-[#00b248] text-white active:scale-[0.98] cursor-pointer'
+          }`}
         >
-          <CreditCard className="w-3.5 h-3.5 shrink-0" strokeWidth={2.2} />
-          Deposit Now
+          {depositsFrozen ? (
+            <>
+              <Lock className="w-3.5 h-3.5 shrink-0" strokeWidth={2.2} />
+              Deposits Frozen
+            </>
+          ) : (
+            <>
+              <CreditCard className="w-3.5 h-3.5 shrink-0" strokeWidth={2.2} />
+              Deposit Now
+            </>
+          )}
         </button>
 
         <button

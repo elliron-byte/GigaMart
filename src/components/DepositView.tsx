@@ -11,6 +11,7 @@ import {
   Smartphone,
   CreditCard,
   Wallet,
+  Lock,
 } from 'lucide-react';
 import { ServiceAvailabilitySnapshot } from '../types';
 import { MtnLogo, TelecelLogo, AtigoLogo } from './BrandLogos';
@@ -38,6 +39,8 @@ interface DepositViewProps {
     phone: string;
     reference?: string;
   }) => void;
+  onDepositCelebration?: (info: { amount: number; method: string; reference?: string }) => void;
+  depositsFrozen?: boolean;
 }
 
 const DEPOSIT_CHIPS = [10, 20, 30, 50, 100, 200];
@@ -91,6 +94,8 @@ export function DepositView({
   onOpenChat,
   onOpenWhatsApp,
   onConfirmDeposit,
+  onDepositCelebration,
+  depositsFrozen = false,
 }: DepositViewProps) {
   const [step, setStep] = useState<'method' | 'amount'>('method');
   const [amountStr, setAmountStr] = useState('');
@@ -219,6 +224,11 @@ export function DepositView({
     e.preventDefault();
     setError('');
 
+    if (depositsFrozen) {
+      setError('Deposits are temporarily frozen by the admin. Please try again later.');
+      return;
+    }
+
     if (!hasValidNumber || amountValue < MIN_DEPOSIT) {
       setError(`Minimum deposit via Paystack is GH₵ ${MIN_DEPOSIT.toFixed(2)}.`);
       return;
@@ -304,12 +314,20 @@ export function DepositView({
             phone: d.customerEmail || trimmedEmail || 'Paystack Checkout',
             reference: d.reference,
           });
-          setDoneInfo({
-            amount: d.amount,
-            method: methodLabel,
-            reference: d.reference,
-            simulated: false,
-          });
+          if (onDepositCelebration) {
+            onDepositCelebration({
+              amount: d.amount,
+              method: methodLabel,
+              reference: d.reference,
+            });
+          } else {
+            setDoneInfo({
+              amount: d.amount,
+              method: methodLabel,
+              reference: d.reference,
+              simulated: false,
+            });
+          }
         }
       } catch {
         // Keep polling on transient network hiccups
@@ -323,7 +341,7 @@ export function DepositView({
       cancelled = true;
       clearInterval(interval);
     };
-  }, [waitingForPaystack, paystackInit, doneInfo, trimmedEmail, onConfirmDeposit]);
+  }, [waitingForPaystack, paystackInit, doneInfo, trimmedEmail, onConfirmDeposit, onDepositCelebration]);
 
   const handleCopyReference = async () => {
     if (!paystackInit?.reference) return;
@@ -375,8 +393,41 @@ export function DepositView({
         </button>
       </div>
 
-      {/* Completed state */}
-      {doneInfo ? (
+      {/* Frozen deposits banner & guard */}
+      {depositsFrozen && !doneInfo ? (
+        <section className="rounded-[22px] bg-[#141d2e] border border-amber-500/35 p-6 sm:p-8 text-center space-y-4 shadow-xl shadow-black/25">
+          <div className="w-16 h-16 rounded-full bg-amber-500/15 border border-amber-400/35 text-amber-300 flex items-center justify-center mx-auto">
+            <Lock className="w-8 h-8" />
+          </div>
+          <div className="space-y-1.5">
+            <h2 className="text-xl font-extrabold text-white">Deposits Temporarily Frozen</h2>
+            <p className="text-sm text-slate-300 max-w-[360px] mx-auto leading-relaxed">
+              Wallet deposits are currently paused by the administrator. Please check back shortly
+              or contact customer support if you need help.
+            </p>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5 pt-2">
+            <button
+              type="button"
+              onClick={onOpenChat}
+              className="py-3 rounded-xl bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.08] text-white text-sm font-bold cursor-pointer"
+            >
+              Contact Support
+            </button>
+            <button
+              type="button"
+              onClick={onBack}
+              className="py-3 rounded-xl text-sm font-extrabold hover:brightness-105 cursor-pointer"
+              style={{
+                backgroundColor: 'var(--dm-accent-solid)',
+                color: 'var(--dm-accent-ink)',
+              }}
+            >
+              Dashboard
+            </button>
+          </div>
+        </section>
+      ) : doneInfo ? (
         <section className="rounded-[22px] bg-[#141d2e] border border-white/[0.08] p-6 sm:p-8 text-center shadow-xl shadow-black/25">
           <div className="w-16 h-16 rounded-full bg-[#00c853]/15 text-[#00c853] flex items-center justify-center mx-auto">
             <CheckCircle2 className="w-9 h-9" />

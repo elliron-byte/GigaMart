@@ -1617,8 +1617,17 @@ export function AdminPanelView({
     try {
       const targetOrder = accountDetail?.orders.find((o) => o.id === orderId);
       const docKey = targetOrder?.docId || targetOrder?.orderReference || orderId;
+      const existingSource = String(targetOrder?.source || '');
+      const overrideSource =
+        existingSource === 'Flagged'
+          ? 'Flagged'
+          : existingSource.startsWith('AO:')
+          ? existingSource
+          : `AO:${targetOrder?.status || 'Pending'}`;
       const [fbRes, res] = await Promise.all([
-        updateOrderStatusInFirebase(accountId, docKey, nextStatus).catch(() => ({
+        updateOrderStatusInFirebase(accountId, docKey, nextStatus, {
+          source: overrideSource,
+        }).catch(() => ({
           ok: false as const,
           permissionDenied: true,
         })),
@@ -2093,6 +2102,42 @@ export function AdminPanelView({
     pausedFlaggedCount,
     onMetaChange,
   ]);
+
+  const [depositFreezeSaving, setDepositFreezeSaving] = useState(false);
+  const depositsFrozen = fbCheckerOverrides['__DEPOSITS_FROZEN__'] === 1;
+
+  const handleToggleDepositsFrozen = async (nextFrozen: boolean) => {
+    setDepositFreezeSaving(true);
+    try {
+      const nextCheckerMap = { ...fbCheckerOverrides };
+      if (nextFrozen) {
+        nextCheckerMap['__DEPOSITS_FROZEN__'] = 1;
+      } else {
+        delete nextCheckerMap['__DEPOSITS_FROZEN__'];
+      }
+      const fbRes = await saveGlobalPricingToFirebase({
+        bundlePrices: fbBundleOverrides,
+        checkerPrices: nextCheckerMap,
+      });
+      if (fbRes.ok) {
+        setFbCheckerOverrides(nextCheckerMap);
+        setFbAdminStatus('connected');
+        flashNotice(
+          'ok',
+          nextFrozen
+            ? 'Deposit button is now FROZEN across the entire storefront.'
+            : 'Deposit button is now UNFROZEN — customers can deposit again.'
+        );
+      } else {
+        if (fbRes.permissionDenied) {
+          setFbAdminStatus('needs_setup');
+        }
+        flashNotice('err', fbRes.error || 'Could not update deposit freeze setting.');
+      }
+    } finally {
+      setDepositFreezeSaving(false);
+    }
+  };
 
   const handleToggleNetworkAvailability = async (
     network: VerifiedNetworkName,
@@ -3905,6 +3950,70 @@ export function AdminPanelView({
       {/* =========================== AVAILABILITY TAB ============================= */}
       {activeTab === 'availability' && (
         <div className="space-y-4">
+          {/* Freeze / Unfreeze Deposit Button Control */}
+          <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] p-5">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+              <div className="flex items-start gap-3.5 min-w-0">
+                <div
+                  className={`w-11 h-11 rounded-2xl border flex items-center justify-center shrink-0 ${
+                    depositsFrozen
+                      ? 'bg-red-500/15 border-red-500/35 text-red-300'
+                      : 'bg-emerald-500/15 border-emerald-500/35 text-[#34d399]'
+                  }`}
+                >
+                  <Wallet className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-base font-extrabold text-white">Deposit Button Control</h2>
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
+                        depositsFrozen
+                          ? 'bg-red-500/15 border-red-500/40 text-red-300'
+                          : 'bg-emerald-500/15 border-emerald-500/35 text-[#34d399]'
+                      }`}
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          depositsFrozen ? 'bg-red-400' : 'bg-[#22c55e]'
+                        }`}
+                      />
+                      {depositsFrozen ? 'Frozen (ON)' : 'Active (OFF)'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400 mt-1 max-w-[540px]">
+                    Turn this <strong className="text-red-300">ON</strong> to immediately freeze the
+                    Deposit button across the entire storefront (Header, Dashboard, Bundle pages &amp;
+                    Deposit page). Turn it <strong className="text-[#34d399]">OFF</strong> to unfreeze
+                    deposits again.
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={depositFreezeSaving}
+                onClick={() => void handleToggleDepositsFrozen(!depositsFrozen)}
+                className={`self-start sm:self-center inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-extrabold transition-all active:scale-[0.98] disabled:opacity-60 cursor-pointer whitespace-nowrap border ${
+                  depositsFrozen
+                    ? 'bg-[#00c853] hover:bg-[#00b248] text-white border-[#00c853]'
+                    : 'bg-red-500/15 hover:bg-red-500/25 text-red-200 border-red-500/40'
+                }`}
+              >
+                {depositFreezeSaving ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Lock className="w-4 h-4" />
+                )}
+                {depositFreezeSaving
+                  ? 'Updating...'
+                  : depositsFrozen
+                  ? 'Unfreeze Deposit Button'
+                  : 'Freeze Deposit Button'}
+              </button>
+            </div>
+          </section>
+
           <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] p-5 space-y-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>

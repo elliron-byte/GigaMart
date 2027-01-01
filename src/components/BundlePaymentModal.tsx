@@ -44,6 +44,8 @@ interface BundlePaymentModalProps {
     message?: string;
   }>;
   onCustomerOrderFulfilled?: (summary: CustomerOrderSummary) => void;
+  onViewOrders?: (info?: { paused?: boolean; message?: string }) => void;
+  depositsFrozen?: boolean;
 }
 
 const FEE_RATE = 0.03;
@@ -84,6 +86,8 @@ export function BundlePaymentModal({
   onOpenDeposit,
   onDirectOwnerOrder,
   onCustomerOrderFulfilled,
+  onViewOrders,
+  depositsFrozen = false,
 }: BundlePaymentModalProps) {
   const [step, setStep] = useState<'select' | 'confirm-momo' | 'waiting' | 'done'>('select');
   const [email, setEmail] = useState(defaultEmail);
@@ -177,12 +181,18 @@ export function BundlePaymentModal({
         typeof res.balanceAfter === 'number' && Number.isFinite(res.balanceAfter)
           ? res.balanceAfter
           : Number(Math.max(0, balance - charged).toFixed(2));
+      const walletMsg = res.flagged
+        ? res.message ||
+          `This duplicate ${networkDisplayName} ${plan.label} order for ${phoneNumber} was flagged automatically and paused before processing. GH₵ ${charged.toFixed(2)} is held from your wallet. Please contact customer support.`
+        : `${networkDisplayName} ${plan.label} has been sent to ${phoneNumber}. GH₵ ${charged.toFixed(2)} deducted from your GigaMart wallet.`;
+      if (onViewOrders) {
+        onViewOrders({ paused: Boolean(res.flagged), message: walletMsg });
+        onClose();
+        return;
+      }
       setDoneInfo({
         title: res.flagged ? 'Order Paused' : 'Successful!',
-        subtitle: res.flagged
-          ? res.message ||
-            `This duplicate ${networkDisplayName} ${plan.label} order for ${phoneNumber} was flagged automatically and paused before processing. GH₵ ${charged.toFixed(2)} is held from your wallet. Please contact customer support.`
-          : `${networkDisplayName} ${plan.label} has been sent to ${phoneNumber}. GH₵ ${charged.toFixed(2)} deducted from your GigaMart wallet.`,
+        subtitle: walletMsg,
         reference: res.orderReference,
         remainingBalance: nextBal,
         paused: Boolean(res.flagged),
@@ -308,11 +318,17 @@ export function BundlePaymentModal({
             Boolean(res.payload.data.flagged) ||
             res.payload.data.status === 'paused' ||
             res.payload.data.orderStatus === 'paused';
+          const momoMsg = isPaused
+            ? `This duplicate ${res.payload.data.capacity}GB ${networkDisplayName} order for ${res.payload.data.phoneNumber} was flagged automatically and paused before processing. Please contact customer support.`
+            : `${res.payload.data.capacity}GB ${networkDisplayName} queued for ${res.payload.data.phoneNumber}.`;
+          if (onViewOrders) {
+            onViewOrders({ paused: isPaused, message: momoMsg });
+            onClose();
+            return;
+          }
           setDoneInfo({
             title: isPaused ? 'Order Paused' : 'Payment Confirmed!',
-            subtitle: isPaused
-              ? `This duplicate ${res.payload.data.capacity}GB ${networkDisplayName} order for ${res.payload.data.phoneNumber} was flagged automatically and paused before processing. Please contact customer support.`
-              : `${res.payload.data.capacity}GB ${networkDisplayName} queued for ${res.payload.data.phoneNumber}.`,
+            subtitle: momoMsg,
             reference: res.payload.data.orderReference || res.payload.data.reference,
             paused: isPaused,
           });
@@ -330,7 +346,7 @@ export function BundlePaymentModal({
       cancelled = true;
       clearInterval(interval);
     };
-  }, [step, paystackInit, networkDisplayName, onCustomerOrderFulfilled]);
+  }, [step, paystackInit, networkDisplayName, onCustomerOrderFulfilled, onViewOrders, onClose]);
 
   const handleCopyRef = async () => {
     if (!paystackInit?.reference) return;
@@ -455,26 +471,32 @@ export function BundlePaymentModal({
                     </div>
                   ) : (
                     <div className="mt-2.5 pt-2.5 border-t border-white/[0.06] flex items-center justify-center gap-2 text-[12px] font-semibold text-rose-300">
-                      <span>Insufficient balance — top up first</span>
-                      <span
-                        role="button"
-                        tabIndex={0}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onClose();
-                          onOpenDeposit();
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
+                      <span>
+                        {depositsFrozen
+                          ? 'Insufficient balance — deposits temporarily frozen'
+                          : 'Insufficient balance — top up first'}
+                      </span>
+                      {!depositsFrozen && (
+                        <span
+                          role="button"
+                          tabIndex={0}
+                          onClick={(e) => {
                             e.stopPropagation();
                             onClose();
                             onOpenDeposit();
-                          }
-                        }}
-                        className="underline font-bold text-amber-300 hover:text-amber-200 cursor-pointer pointer-events-auto"
-                      >
-                        Deposit
-                      </span>
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.stopPropagation();
+                              onClose();
+                              onOpenDeposit();
+                            }
+                          }}
+                          className="underline font-bold text-amber-300 hover:text-amber-200 cursor-pointer pointer-events-auto"
+                        >
+                          Deposit
+                        </span>
+                      )}
                     </div>
                   )}
                 </button>

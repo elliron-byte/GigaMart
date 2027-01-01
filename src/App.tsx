@@ -67,6 +67,11 @@ import {
   type NetworkAvailabilitySnapshot,
 } from './lib/firebaseSync';
 import { formatRelativeTime, parseTimestampMs } from './lib/timeAgo';
+import { resolveMergedOrderStatus } from './lib/orderStatusMerge';
+import {
+  DepositConfettiOverlay,
+  type DepositCelebrationInfo,
+} from './components/DepositConfettiOverlay';
 import { AuthPage } from './components/AuthPage';
 import { GigaMartLogo } from './components/BrandLogos';
 import { Header } from './components/Header';
@@ -377,6 +382,13 @@ export default function App() {
   }, []);
   const [selectedNetwork, setSelectedNetwork] = useState<NetworkId | null>(null);
   const openDepositPage = () => {
+    if (depositsFrozen) {
+      setCustomerNotice({
+        kind: 'error',
+        text: 'Deposits are temporarily frozen by the admin. Please try again later.',
+      });
+      return;
+    }
     setWhatsAppOpen(false);
     setSelectedNetwork(null);
     navigateToView('deposit');
@@ -414,6 +426,8 @@ export default function App() {
   const [checkerPriceMap, setCheckerPriceMap] = useState<Record<string, number>>({});
   const [fbBundlePriceMap, setFbBundlePriceMap] = useState<Record<string, number>>({});
   const [fbCheckerPriceMap, setFbCheckerPriceMap] = useState<Record<string, number>>({});
+  const depositsFrozen = fbCheckerPriceMap['__DEPOSITS_FROZEN__'] === 1;
+  const [depositCelebration, setDepositCelebration] = useState<DepositCelebrationInfo | null>(null);
   const [guestAccountId] = useState<string>(loadOrCreateGuestId);
   const [checkerProducts, setCheckerProducts] = useState<CheckerProduct[]>([]);
   const [customerNotice, setCustomerNotice] = useState<{
@@ -1027,7 +1041,11 @@ export default function App() {
           if (!existing) {
             orderMap.set(key, liveOrder);
             changed = true;
-          } else if (existing.status !== liveOrder.status) {
+          } else if (
+            existing.status !== liveOrder.status ||
+            existing.source !== liveOrder.source ||
+            (liveOrder.updatedAt && existing.updatedAt !== liveOrder.updatedAt)
+          ) {
             // If admin rejected/refunded a flagged wallet order, automatically refund it once
             const wasFlagged =
               existing.source === 'Flagged' || existing.flagged || liveOrder.source === 'Flagged';
@@ -1058,6 +1076,7 @@ export default function App() {
             orderMap.set(key, {
               ...existing,
               status: liveOrder.status,
+              source: liveOrder.source,
               flagged: liveOrder.status === 'Paused',
               purchaseId: liveOrder.purchaseId ?? existing.purchaseId,
               updatedAt: liveOrder.updatedAt ?? existing.updatedAt,
@@ -1118,15 +1137,17 @@ export default function App() {
         .then((res) => {
           const d = res.payload.data;
           if (res.ok && d?.paid && d.currency === 'GHS') {
+            const methodLabel = `Paystack (${d.channel === 'card' ? 'Card' : 'MoMo'})`;
             handleConfirmDeposit({
               amount: d.amount,
-              method: `Paystack (${d.channel === 'card' ? 'Card' : 'MoMo'})`,
+              method: methodLabel,
               phone: d.customerEmail || 'Paystack Checkout',
               reference: d.reference,
             });
-            setCustomerNotice({
-              kind: 'success',
-              text: `Deposit confirmed! GH₵ ${d.amount.toFixed(2)} has been added to your GigaMart wallet.`,
+            setDepositCelebration({
+              amount: d.amount,
+              method: methodLabel,
+              reference: d.reference,
             });
           } else {
             setCustomerNotice({
@@ -1148,13 +1169,24 @@ export default function App() {
       fulfillCustomerOrder(callbackRef)
         .then((res) => {
           if (res.ok && res.payload.data) {
-            handleCustomerOrderFulfilled(res.payload.data);
+            const d = res.payload.data;
+            const isPaused =
+              Boolean(d.flagged) || d.status === 'paused' || d.orderStatus === 'paused';
+            handleCustomerOrderFulfilled(d);
             setCustomerNotice({
-              kind: 'success',
-              text: `Payment confirmed! ${res.payload.data.capacity}GB ${res.payload.data.network} queued for ${res.payload.data.phoneNumber}.`,
+              kind: isPaused ? 'error' : 'success',
+              text: isPaused
+                ? `Order paused: duplicate ${d.capacity}GB ${d.network} for ${d.phoneNumber} was flagged automatically. Please contact customer support.`
+                : `Payment confirmed! ${d.capacity}GB ${d.network} queued for ${d.phoneNumber}.`,
             });
+            cleanupUrl();
+            navigateToView('orders');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
           } else if (res.payload.message) {
             setCustomerNotice({ kind: 'error', text: res.payload.message });
+            cleanupUrl();
+          } else {
+            cleanupUrl();
           }
         })
         .catch(() => {
@@ -1162,8 +1194,8 @@ export default function App() {
             kind: 'error',
             text: `Could not verify order ${callbackRef} automatically. Check Orders or retry.`,
           });
-        })
-        .finally(cleanupUrl);
+          cleanupUrl();
+        });
     }
   }, [paystackConfigured, authReady, firebaseUser, googleAuthPending]);
 
@@ -1512,11 +1544,13 @@ export default function App() {
           : existing.recipient && existing.recipient !== '—'
           ? existing.recipient
           : live.recipient;
+        const decision = resolveMergedOrderStatus(existing, live.status, live.updatedAt);
         const merged: OrderRecord = {
           ...existing,
           recipient,
-          status: live.status,
-          updatedAt: live.updatedAt || existing.updatedAt,
+          status: decision.status,
+          source: decision.source,
+          updatedAt: decision.updatedAt || existing.updatedAt,
           orderReference: live.orderReference || existing.orderReference,
           purchaseId: live.purchaseId || existing.purchaseId,
           transactionReference: live.transactionReference || existing.transactionReference,
@@ -2210,17 +2244,22 @@ export default function App() {
           (data.reference && order.orderReference?.toLowerCase() === data.reference.toLowerCase()) ||
           (data.orderId && order.purchaseId === data.orderId);
         if (!matches) return order;
+        const incomingStatus = mapOrderStatusLabel(data.orderStatus);
+        const decision = resolveMergedOrderStatus(order, incomingStatus, data.updatedAt);
         const updatedOrder: OrderRecord = {
           ...order,
-          status: mapOrderStatusLabel(data.orderStatus),
+          status: decision.status,
+          source: decision.source,
           processingMethod: data.processingMethod ?? order.processingMethod,
-          updatedAt: data.updatedAt ?? new Date().toISOString(),
+          updatedAt: decision.updatedAt ?? order.updatedAt ?? new Date().toISOString(),
           orderReference: data.reference || order.orderReference,
           purchaseId: data.orderId || order.purchaseId,
           amount: Number.isFinite(data.price) ? data.price : order.amount,
           gb: Number.isFinite(data.capacity) ? data.capacity : order.gb,
         };
-        void syncOrderToCloud(updatedOrder);
+        if (!decision.keptExistingStatus) {
+          void syncOrderToCloud(updatedOrder);
+        }
         return updatedOrder;
       }),
     }));
@@ -2376,6 +2415,7 @@ export default function App() {
           navigateToView(view);
         }}
         onOpenDeposit={() => openDepositPage()}
+        depositsFrozen={depositsFrozen}
         onOpenProfile={openProfilePage}
         onOpenVerifyNumber={() => setVerifyNumberOpen(true)}
         onOpenHelp={() => setHelpOpen(true)}
@@ -2428,6 +2468,7 @@ export default function App() {
               theme={state.theme}
               onChangeTheme={handleChangeTheme}
               onOpenDeposit={() => openDepositPage()}
+              depositsFrozen={depositsFrozen}
               onNavigate={navigateToView}
               onOpenVerifyNumber={() => setVerifyNumberOpen(true)}
               onOpenHelp={() => setHelpOpen(true)}
@@ -2469,9 +2510,20 @@ export default function App() {
             serviceStatus={effectiveServiceAvailability.networks.MTN}
             onRefreshAvailability={handleRefreshServiceAvailability}
             onOpenDeposit={() => openDepositPage()}
+            depositsFrozen={depositsFrozen}
             onOpenHelp={() => setHelpOpen(true)}
             onRefreshAccount={refreshLiveAccountData}
             onCustomerOrderFulfilled={handleCustomerOrderFulfilled}
+            onViewOrders={(info) => {
+              if (info?.message) {
+                setCustomerNotice({
+                  kind: info.paused ? 'error' : 'success',
+                  text: info.message,
+                });
+              }
+              navigateToView('orders');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
             onSubmitOrder={({ plan, recipient, idempotencyKey }) =>
               handleSubmitOrder({ network: 'MTN', plan, recipient, quantity: 1, idempotencyKey })
             }
@@ -2490,9 +2542,20 @@ export default function App() {
             serviceStatus={effectiveServiceAvailability.networks.ATigo}
             onRefreshAvailability={handleRefreshServiceAvailability}
             onOpenDeposit={() => openDepositPage()}
+            depositsFrozen={depositsFrozen}
             onOpenHelp={() => setHelpOpen(true)}
             onRefreshAccount={refreshLiveAccountData}
             onCustomerOrderFulfilled={handleCustomerOrderFulfilled}
+            onViewOrders={(info) => {
+              if (info?.message) {
+                setCustomerNotice({
+                  kind: info.paused ? 'error' : 'success',
+                  text: info.message,
+                });
+              }
+              navigateToView('orders');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
             onSubmitOrder={({ plan, recipient, idempotencyKey }) =>
               handleSubmitOrder({ network: 'ATigo', plan, recipient, quantity: 1, idempotencyKey })
             }
@@ -2511,9 +2574,20 @@ export default function App() {
             serviceStatus={effectiveServiceAvailability.networks.Telecel}
             onRefreshAvailability={handleRefreshServiceAvailability}
             onOpenDeposit={() => openDepositPage()}
+            depositsFrozen={depositsFrozen}
             onOpenHelp={() => setHelpOpen(true)}
             onRefreshAccount={refreshLiveAccountData}
             onCustomerOrderFulfilled={handleCustomerOrderFulfilled}
+            onViewOrders={(info) => {
+              if (info?.message) {
+                setCustomerNotice({
+                  kind: info.paused ? 'error' : 'success',
+                  text: info.message,
+                });
+              }
+              navigateToView('orders');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
             onSubmitOrder={({ plan, recipient, idempotencyKey }) =>
               handleSubmitOrder({ network: 'Telecel', plan, recipient, quantity: 1, idempotencyKey })
             }
@@ -2583,6 +2657,8 @@ export default function App() {
               setWhatsAppOpen(true);
             }}
             onConfirmDeposit={handleConfirmDeposit}
+            onDepositCelebration={(info) => setDepositCelebration(info)}
+            depositsFrozen={depositsFrozen}
           />
         )}
 
@@ -2700,6 +2776,18 @@ export default function App() {
       />
 
       {whatsAppOpen && <WhatsAppPopover onClose={() => setWhatsAppOpen(false)} />}
+
+      {depositCelebration && (
+        <DepositConfettiOverlay
+          info={depositCelebration}
+          durationSeconds={7}
+          onFinish={() => {
+            setDepositCelebration(null);
+            navigateToView('dashboard');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+        />
+      )}
 
       {selectedNetwork && (
         <OrderModal

@@ -13,6 +13,7 @@ import {
   Loader2,
   ShieldCheck,
   AlertTriangle,
+  Clock,
 } from 'lucide-react';
 import { BundlePlan, NetworkServiceStatus } from '../types';
 import { BUNDLE_PLANS, NETWORK_META } from '../data/catalog';
@@ -26,6 +27,7 @@ import {
 } from '../lib/datamartApi';
 import { InlineBundleDropdown } from './InlineBundleDropdown';
 import { BundlePaymentModal } from './BundlePaymentModal';
+import { computeDeliveryDurationLabel } from '../lib/deliveryDuration';
 import { NetworkMaintenanceNotice } from './NetworkMaintenanceNotice';
 
 interface MtnBundlesViewProps {
@@ -55,6 +57,8 @@ interface MtnBundlesViewProps {
     message?: string;
   }>;
   onCustomerOrderFulfilled?: (summary: CustomerOrderSummary) => void;
+  onViewOrders?: (info?: { paused?: boolean; message?: string }) => void;
+  depositsFrozen?: boolean;
 }
 
 export function MtnBundlesView({
@@ -72,6 +76,8 @@ export function MtnBundlesView({
   onRefreshAccount,
   onSubmitOrder,
   onCustomerOrderFulfilled,
+  onViewOrders,
+  depositsFrozen = false,
 }: MtnBundlesViewProps) {
   const [refreshing, setRefreshing] = useState(false);
   const isMaintenance = serviceStatus?.status === 'maintenance';
@@ -302,8 +308,14 @@ export function MtnBundlesView({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={onOpenDeposit}
-              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-black/15 hover:bg-black/25 text-white text-xs font-extrabold tabular-nums transition-colors cursor-pointer"
+              disabled={depositsFrozen}
+              onClick={depositsFrozen ? undefined : onOpenDeposit}
+              title={depositsFrozen ? 'Deposits are temporarily paused' : 'Top up wallet'}
+              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-white text-xs font-extrabold tabular-nums transition-colors ${
+                depositsFrozen
+                  ? 'bg-black/25 opacity-60 cursor-not-allowed'
+                  : 'bg-black/15 hover:bg-black/25 cursor-pointer'
+              }`}
             >
               <CreditCard className="w-3.5 h-3.5" />
               ₵{balance.toFixed(2)}
@@ -516,21 +528,35 @@ export function MtnBundlesView({
 
         {trackerData ? (
           <div className="space-y-2.5">
-            {trackerData.lastDelivered?.summary && (
-              <div className="rounded-lg bg-[#06181a]/90 border border-[#00c853]/15 px-3.5 py-2.5 flex flex-wrap items-start justify-between gap-2">
-                <div className="min-w-0 flex-1">
-                  <p className="text-[12.5px] font-bold text-[#34d399]">Last delivered</p>
-                  <p className="text-[11.5px] text-[#34d399]/85 font-mono mt-0.5 whitespace-normal break-words leading-relaxed">
-                    {trackerData.lastDelivered.summary}
-                  </p>
+            {trackerData.lastDelivered?.summary && (() => {
+              const durationLabel = computeDeliveryDurationLabel(
+                trackerData.lastDelivered.summary,
+                trackerData.lastDelivered.duration
+              );
+              return (
+                <div className="rounded-lg bg-[#06181a]/90 border border-[#00c853]/15 px-3.5 py-2.5 space-y-1.5">
+                  {durationLabel && (
+                    <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#ffc107]/15 border border-[#ffc107]/40 text-[#ffc107] text-[11.5px] font-extrabold">
+                      <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>Delivery time: {durationLabel}</span>
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <p className="text-[12.5px] font-bold text-[#34d399]">Last delivered</p>
+                      <p className="text-[11.5px] text-[#34d399]/85 font-mono mt-0.5 whitespace-normal break-words leading-relaxed">
+                        {trackerData.lastDelivered.summary}
+                      </p>
+                    </div>
+                    {trackerData.lastDelivered.trackingId && (
+                      <span className="px-2 py-0.5 rounded bg-[#065f46]/60 text-[#6ee7b7] font-mono text-[11px] font-bold shrink-0">
+                        #{trackerData.lastDelivered.trackingId}
+                      </span>
+                    )}
+                  </div>
                 </div>
-                {trackerData.lastDelivered.trackingId && (
-                  <span className="px-2 py-0.5 rounded bg-[#065f46]/60 text-[#6ee7b7] font-mono text-[11px] font-bold shrink-0">
-                    #{trackerData.lastDelivered.trackingId}
-                  </span>
-                )}
-              </div>
-            )}
+              );
+            })()}
 
             {trackerData.checkingNow?.summary && (
               <div className="rounded-lg bg-[#06181a]/90 border border-blue-500/15 px-3.5 py-2.5 flex items-start justify-between gap-3">
@@ -731,6 +757,8 @@ export function MtnBundlesView({
           onOpenDeposit={onOpenDeposit}
           onDirectOwnerOrder={onSubmitOrder}
           onCustomerOrderFulfilled={onCustomerOrderFulfilled}
+          onViewOrders={onViewOrders}
+          depositsFrozen={depositsFrozen}
         />
       )}
 

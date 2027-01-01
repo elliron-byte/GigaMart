@@ -43,6 +43,8 @@ interface AtigoBundlesViewProps {
     message?: string;
   }>;
   onCustomerOrderFulfilled?: (summary: CustomerOrderSummary) => void;
+  onViewOrders?: (info?: { paused?: boolean; message?: string }) => void;
+  depositsFrozen?: boolean;
 }
 
 export function AtigoBundlesView({
@@ -60,6 +62,8 @@ export function AtigoBundlesView({
   onRefreshAccount,
   onSubmitOrder,
   onCustomerOrderFulfilled,
+  onViewOrders,
+  depositsFrozen = false,
 }: AtigoBundlesViewProps) {
   const [refreshing, setRefreshing] = useState(false);
   const [infoModal, setInfoModal] = useState<'info' | 'details' | null>(null);
@@ -179,8 +183,14 @@ export function AtigoBundlesView({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={onOpenDeposit}
-              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-white/[0.1] hover:bg-white/[0.16] text-white text-xs font-extrabold tabular-nums transition-colors cursor-pointer"
+              disabled={depositsFrozen}
+              onClick={depositsFrozen ? undefined : onOpenDeposit}
+              title={depositsFrozen ? 'Deposits are temporarily paused' : 'Top up wallet'}
+              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-white text-xs font-extrabold tabular-nums transition-colors ${
+                depositsFrozen
+                  ? 'bg-white/[0.06] opacity-55 cursor-not-allowed'
+                  : 'bg-white/[0.1] hover:bg-white/[0.16] cursor-pointer'
+              }`}
             >
               <CreditCard className="w-3.5 h-3.5" />
               ₵{balance.toFixed(2)}
@@ -335,6 +345,8 @@ export function AtigoBundlesView({
           onOpenDeposit={onOpenDeposit}
           onDirectOwnerOrder={onSubmitOrder}
           onCustomerOrderFulfilled={onCustomerOrderFulfilled}
+          onViewOrders={onViewOrders}
+          depositsFrozen={depositsFrozen}
         />
       )}
 

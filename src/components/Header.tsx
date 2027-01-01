@@ -18,6 +18,7 @@ import {
   ShieldCheck,
   SearchCheck,
   Crown,
+  Lock,
 } from 'lucide-react';
 import { GigaMartLogo, WhatsAppGlyph } from './BrandLogos';
 import { ActiveView, ColorMode, NotificationItem } from '../types';
@@ -36,6 +37,7 @@ interface HeaderProps {
   balance: number;
   userName: string;
   onSignOut?: () => void;
+  depositsFrozen?: boolean;
 }
 
 const INFO_VIEW_IDS: ActiveView[] = [
@@ -86,6 +88,7 @@ export function Header({
   balance,
   userName,
   onSignOut,
+  depositsFrozen = false,
 }: HeaderProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
 
@@ -184,12 +187,21 @@ export function Header({
             {/* Wallet Shortcut */}
             <button
               type="button"
-              onClick={onOpenDeposit}
-              className="hidden sm:flex w-9 h-9 sm:w-10 sm:h-10 rounded-xl items-center justify-center text-slate-200 hover:bg-white/[0.07] transition-colors cursor-pointer"
-              aria-label="Deposit to wallet"
-              title="Deposit to wallet"
+              disabled={depositsFrozen}
+              onClick={depositsFrozen ? undefined : onOpenDeposit}
+              className={`hidden sm:flex w-9 h-9 sm:w-10 sm:h-10 rounded-xl items-center justify-center transition-colors ${
+                depositsFrozen
+                  ? 'text-slate-500 opacity-60 cursor-not-allowed'
+                  : 'text-slate-200 hover:bg-white/[0.07] cursor-pointer'
+              }`}
+              aria-label={depositsFrozen ? 'Deposits temporarily frozen' : 'Deposit to wallet'}
+              title={depositsFrozen ? 'Deposits temporarily frozen' : 'Deposit to wallet'}
             >
-              <CreditCard className="w-[19px] h-[19px]" strokeWidth={1.85} />
+              {depositsFrozen ? (
+                <Lock className="w-[18px] h-[18px]" strokeWidth={2} />
+              ) : (
+                <CreditCard className="w-[19px] h-[19px]" strokeWidth={1.85} />
+              )}
             </button>
 
             {/* Dark / Light Mode Toggle */}
@@ -255,14 +267,30 @@ export function Header({
                 </div>
                 <button
                   type="button"
+                  disabled={depositsFrozen}
                   onClick={() => {
+                    if (depositsFrozen) return;
                     setDrawerOpen(false);
                     onOpenDeposit();
                   }}
-                  className="px-3 py-1.5 rounded-lg bg-[#00c853] hover:bg-[#00b248] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                  title={depositsFrozen ? 'Deposits are temporarily frozen' : 'Deposit to wallet'}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 ${
+                    depositsFrozen
+                      ? 'bg-slate-600/60 text-slate-300 cursor-not-allowed opacity-75'
+                      : 'bg-[#00c853] hover:bg-[#00b248] text-white cursor-pointer'
+                  }`}
                 >
-                  <Wallet className="w-3.5 h-3.5" />
-                  Deposit
+                  {depositsFrozen ? (
+                    <>
+                      <Lock className="w-3.5 h-3.5" />
+                      Frozen
+                    </>
+                  ) : (
+                    <>
+                      <Wallet className="w-3.5 h-3.5" />
+                      Deposit
+                    </>
+                  )}
                 </button>
               </div>
             </div>

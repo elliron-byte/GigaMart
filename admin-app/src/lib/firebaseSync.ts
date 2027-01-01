@@ -1325,7 +1325,7 @@ export async function updateOrderStatusInFirebase(
   accountId: string,
   orderIdOrRef: string,
   nextStatus: string,
-  extra?: { purchaseId?: string }
+  extra?: { purchaseId?: string; source?: string }
 ): Promise<FirebaseOpResult> {
   const safeUserId = sanitizeDocId(accountId);
   const safeOrderDocId = sanitizeDocId(orderIdOrRef);
@@ -1341,6 +1341,9 @@ export async function updateOrderStatusInFirebase(
     };
     if (typeof extra?.purchaseId === 'string' && extra.purchaseId.trim()) {
       patch.purchaseId = extra.purchaseId.trim().slice(0, 120);
+    }
+    if (typeof extra?.source === 'string' && extra.source.trim()) {
+      patch.source = extra.source.trim().slice(0, 24);
     }
     await updateDoc(doc(db, 'users', safeUserId, 'orders', safeOrderDocId), patch);
     return { ok: true };

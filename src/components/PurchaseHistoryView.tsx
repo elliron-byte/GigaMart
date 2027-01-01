@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import {
   ArrowLeft,
   RefreshCw,
@@ -41,6 +41,8 @@ import {
   formatNetworkCode,
   mapOrderStatusLabel,
 } from '../lib/datamartApi';
+import { resolveMergedOrderStatus } from '../lib/orderStatusMerge';
+import { computeDeliveryDurationLabel } from '../lib/deliveryDuration';
 
 interface PurchaseHistoryViewProps {
   orders: OrderRecord[];
@@ -423,11 +425,13 @@ export function PurchaseHistoryView({
           ? existing.recipient
           : incomingPhone || '—';
 
+        const decision = resolveMergedOrderStatus(existing, status, updatedAt);
         const merged: HistoryOrderItem = {
           ...existing,
           recipient,
-          status,
-          updatedAt,
+          status: decision.status,
+          source: decision.source,
+          updatedAt: decision.updatedAt ?? existing.updatedAt,
           createdAt: existing.createdAt || createdAt,
           orderReference: resolvedRef || existing.orderReference,
           purchaseId: raw._id || raw.id || existing.purchaseId,
@@ -465,6 +469,54 @@ export function PurchaseHistoryView({
       (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
     );
   }, [orders, liveHistory]);
+
+  // Persist to Firestore when DataMart genuinely moves past a manual admin status override
+  const syncedOverrideKeysRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!onUpdateOrderStatus || orders.length === 0 || liveHistory.length === 0) return;
+    for (const order of orders) {
+      if (typeof order.source !== 'string' || !order.source.startsWith('AO:')) continue;
+      const orderRef = (order.orderReference || order.id || '').trim().toLowerCase();
+      const orderPid = (order.purchaseId || '').trim().toLowerCase();
+      const matchedRaw = liveHistory.find((raw) => {
+        const keys = [
+          raw.orderReference,
+          raw.reference,
+          raw.geonetReference,
+          raw.originalReference,
+          raw._id,
+          raw.id,
+          raw.transactionReference,
+        ]
+          .filter((v): v is string => Boolean(v && v.trim()))
+          .map((v) => v.trim().toLowerCase());
+        return (orderRef && keys.includes(orderRef)) || (orderPid && keys.includes(orderPid));
+      });
+      if (!matchedRaw) continue;
+      const dmStatus = mapOrderStatusLabel(String(matchedRaw.orderStatus ?? matchedRaw.status ?? 'pending'));
+      const dmUpdatedAt =
+        matchedRaw.deliveredAt || matchedRaw.completedAt || matchedRaw.updatedAt || matchedRaw.createdAt;
+      const decision = resolveMergedOrderStatus(order, dmStatus, dmUpdatedAt);
+      if (!decision.clearedAdminOverride) continue;
+      const syncKey = `${order.id}:${dmStatus}`;
+      if (syncedOverrideKeysRef.current.has(syncKey)) continue;
+      syncedOverrideKeysRef.current.add(syncKey);
+      onUpdateOrderStatus(order.orderReference || order.id, {
+        orderId: String(matchedRaw._id || matchedRaw.id || order.purchaseId || order.id),
+        reference: String(
+          matchedRaw.orderReference || matchedRaw.reference || order.orderReference || order.id
+        ),
+        network: String(matchedRaw.network || order.network),
+        capacity: Number(matchedRaw.capacity ?? order.gb),
+        phoneNumber: String(matchedRaw.phoneNumber || matchedRaw.recipient || order.recipient),
+        price: Number(matchedRaw.price ?? matchedRaw.amount ?? order.amount),
+        orderStatus: String(matchedRaw.orderStatus ?? matchedRaw.status ?? dmStatus),
+        processingMethod: matchedRaw.processingMethod,
+        createdAt: matchedRaw.createdAt || order.createdAt,
+        updatedAt: dmUpdatedAt || new Date().toISOString(),
+      });
+    }
+  }, [orders, liveHistory, onUpdateOrderStatus]);
 
   const activeFilterCount =
     (networkFilter !== 'ALL' ? 1 : 0) +
@@ -743,6 +795,18 @@ export function PurchaseHistoryView({
 
   const fastLane = trackerData?.fastLane ?? trackerData?.lastDelivered ?? null;
   const standardQueue = trackerData?.standardQueue ?? null;
+  const fastLaneDurationLabel = computeDeliveryDurationLabel(
+    fastLane?.summary,
+    fastLane?.duration
+  );
+  const standardDurationLabel = computeDeliveryDurationLabel(
+    standardQueue?.summary,
+    standardQueue?.duration
+  );
+  const lastDeliveredDurationLabel = computeDeliveryDurationLabel(
+    trackerData?.lastDelivered?.summary,
+    trackerData?.lastDelivered?.duration
+  );
   const totalLabel = historyPagination?.totalItems
     ? Math.max(allOrders.length, historyPagination.totalItems)
     : allOrders.length;
@@ -839,14 +903,17 @@ export function PurchaseHistoryView({
         {(fastLane || standardQueue || trackerData?.lastDelivered?.summary) && (
           <div className="rounded-[14px] overflow-hidden border border-white/[0.08] divide-y divide-white/[0.06]">
             {fastLane?.summary && (
-              <div className="bg-emerald-500/[0.09] px-4 py-3.5 space-y-1">
+              <div className="bg-emerald-500/[0.09] px-4 py-3.5 space-y-1.5">
+                {fastLaneDurationLabel && (
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#ffc107]/15 border border-[#ffc107]/40 text-[#ffc107] text-[12px] font-extrabold">
+                    <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>Delivery time: {fastLaneDurationLabel}</span>
+                  </div>
+                )}
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-[14px] font-extrabold text-[#34d399]">
                     <Zap className="w-4 h-4 text-amber-400 fill-amber-400 shrink-0" />
-                    <span>
-                      {trackerData?.fastLane ? 'Fast lane' : 'Last delivered'}
-                      {fastLane.duration ? ` · ${fastLane.duration}` : ''}
-                    </span>
+                    <span>{trackerData?.fastLane ? 'Fast lane' : 'Last delivered'}</span>
                   </div>
                   {fastLane.trackingId && (
                     <span className="px-2.5 py-0.5 rounded-lg bg-emerald-500/20 border border-emerald-400/25 text-[#6ee7b7] font-mono text-[12px] font-bold shrink-0">
@@ -861,13 +928,17 @@ export function PurchaseHistoryView({
             )}
 
             {standardQueue?.summary && (
-              <div className="bg-sky-500/[0.09] px-4 py-3.5 space-y-1">
+              <div className="bg-sky-500/[0.09] px-4 py-3.5 space-y-1.5">
+                {standardDurationLabel && (
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-400/15 border border-sky-400/35 text-sky-200 text-[12px] font-extrabold">
+                    <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>Delivery time: {standardDurationLabel}</span>
+                  </div>
+                )}
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-[14px] font-extrabold text-sky-300">
                     <Clock className="w-4 h-4 text-sky-400 shrink-0" />
-                    <span>
-                      Standard queue{standardQueue.duration ? ` · ${standardQueue.duration}` : ''}
-                    </span>
+                    <span>Standard queue</span>
                   </div>
                   {standardQueue.trackingId && (
                     <span className="px-2.5 py-0.5 rounded-lg bg-sky-500/20 border border-sky-400/25 text-sky-200 font-mono text-[12px] font-bold shrink-0">
@@ -884,7 +955,13 @@ export function PurchaseHistoryView({
             {trackerData?.lastDelivered?.summary &&
               trackerData?.fastLane?.summary &&
               trackerData.lastDelivered.summary !== trackerData.fastLane.summary && (
-                <div className="bg-emerald-500/[0.06] px-4 py-3.5 space-y-1">
+                <div className="bg-emerald-500/[0.06] px-4 py-3.5 space-y-1.5">
+                  {lastDeliveredDurationLabel && (
+                    <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#ffc107]/15 border border-[#ffc107]/40 text-[#ffc107] text-[12px] font-extrabold">
+                      <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>Delivery time: {lastDeliveredDurationLabel}</span>
+                    </div>
+                  )}
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 text-[13.5px] font-extrabold text-[#34d399]">
                       <CheckCircle2 className="w-4 h-4 text-[#34d399] shrink-0" />

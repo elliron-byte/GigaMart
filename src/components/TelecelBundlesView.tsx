@@ -5,6 +5,7 @@ import {
   CreditCard,
   HelpCircle,
   X,
+  Clock,
 } from 'lucide-react';
 import { BundlePlan, NetworkServiceStatus } from '../types';
 import { BUNDLE_PLANS, NETWORK_META } from '../data/catalog';
@@ -18,6 +19,7 @@ import {
 import { InlineBundleDropdown } from './InlineBundleDropdown';
 import { BundlePaymentModal } from './BundlePaymentModal';
 import { NetworkMaintenanceNotice } from './NetworkMaintenanceNotice';
+import { computeDeliveryDurationLabel } from '../lib/deliveryDuration';
 
 interface TelecelBundlesViewProps {
   balance: number;
@@ -46,6 +48,8 @@ interface TelecelBundlesViewProps {
     message?: string;
   }>;
   onCustomerOrderFulfilled?: (summary: CustomerOrderSummary) => void;
+  onViewOrders?: (info?: { paused?: boolean; message?: string }) => void;
+  depositsFrozen?: boolean;
 }
 
 export function TelecelBundlesView({
@@ -63,6 +67,8 @@ export function TelecelBundlesView({
   onRefreshAccount,
   onSubmitOrder,
   onCustomerOrderFulfilled,
+  onViewOrders,
+  depositsFrozen = false,
 }: TelecelBundlesViewProps) {
   const [refreshing, setRefreshing] = useState(false);
   const [infoModal, setInfoModal] = useState<'info' | 'delay' | 'terms' | null>(null);
@@ -212,8 +218,14 @@ export function TelecelBundlesView({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={onOpenDeposit}
-              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-black/15 hover:bg-black/25 text-white text-xs font-extrabold tabular-nums transition-colors cursor-pointer"
+              disabled={depositsFrozen}
+              onClick={depositsFrozen ? undefined : onOpenDeposit}
+              title={depositsFrozen ? 'Deposits are temporarily paused' : 'Top up wallet'}
+              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-white text-xs font-extrabold tabular-nums transition-colors ${
+                depositsFrozen
+                  ? 'bg-black/25 opacity-60 cursor-not-allowed'
+                  : 'bg-black/15 hover:bg-black/25 cursor-pointer'
+              }`}
             >
               <CreditCard className="w-3.5 h-3.5" />
               ₵{balance.toFixed(2)}
@@ -321,21 +333,35 @@ export function TelecelBundlesView({
               </div>
             )}
 
-            {trackerData.lastDelivered?.summary && (
-              <div className="rounded-lg bg-[#06181a]/90 border border-[#00c853]/15 px-3.5 py-2.5 flex items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <p className="text-[12.5px] font-bold text-[#34d399]">Last delivered</p>
-                  <p className="text-[11px] text-[#34d399]/80 font-mono mt-0.5 truncate sm:whitespace-normal">
-                    {trackerData.lastDelivered.summary}
-                  </p>
+            {trackerData.lastDelivered?.summary && (() => {
+              const durationLabel = computeDeliveryDurationLabel(
+                trackerData.lastDelivered.summary,
+                trackerData.lastDelivered.duration
+              );
+              return (
+                <div className="rounded-lg bg-[#06181a]/90 border border-[#00c853]/15 px-3.5 py-2.5 space-y-1.5">
+                  {durationLabel && (
+                    <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#ffc107]/15 border border-[#ffc107]/40 text-[#ffc107] text-[11.5px] font-extrabold">
+                      <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>Delivery time: {durationLabel}</span>
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-[12.5px] font-bold text-[#34d399]">Last delivered</p>
+                      <p className="text-[11px] text-[#34d399]/80 font-mono mt-0.5 truncate sm:whitespace-normal">
+                        {trackerData.lastDelivered.summary}
+                      </p>
+                    </div>
+                    {trackerData.lastDelivered.trackingId && (
+                      <span className="px-2 py-0.5 rounded bg-[#065f46]/60 text-[#6ee7b7] font-mono text-[11px] font-bold shrink-0">
+                        #{trackerData.lastDelivered.trackingId}
+                      </span>
+                    )}
+                  </div>
                 </div>
-                {trackerData.lastDelivered.trackingId && (
-                  <span className="px-2 py-0.5 rounded bg-[#065f46]/60 text-[#6ee7b7] font-mono text-[11px] font-bold shrink-0">
-                    #{trackerData.lastDelivered.trackingId}
-                  </span>
-                )}
-              </div>
-            )}
+              );
+            })()}
 
             {trackerData.yourOrders?.inCurrentBatch &&
               trackerData.yourOrders.inCurrentBatch.length > 0 && (
@@ -491,6 +517,8 @@ export function TelecelBundlesView({
           onOpenDeposit={onOpenDeposit}
           onDirectOwnerOrder={onSubmitOrder}
           onCustomerOrderFulfilled={onCustomerOrderFulfilled}
+          onViewOrders={onViewOrders}
+          depositsFrozen={depositsFrozen}
         />
       )}
 
