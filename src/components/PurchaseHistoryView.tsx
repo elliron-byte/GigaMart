@@ -1417,7 +1417,7 @@ export function PurchaseHistoryView({
                     </p>
                   </div>
                   {isPausedOrder ? (
-                    <p className="text-[12.5px] font-medium text-orange-100/95 mt-1 leading-relaxed">
+                    <p className="text-[12.5px] font-semibold text-orange-100 mt-1.5 leading-relaxed">
                       This order was flagged automatically as a duplicate (same network, package, and
                       number within 10 minutes) and paused before delivery. Please contact customer
                       support for assistance.
@@ -1469,10 +1469,10 @@ export function PurchaseHistoryView({
                   <button
                     type="button"
                     onClick={onOpenChat}
-                    className="w-full py-2.5 rounded-xl bg-orange-500/20 hover:bg-orange-500/30 border border-orange-400/40 text-xs sm:text-[13px] font-extrabold text-orange-200 inline-flex items-center justify-center gap-2 cursor-pointer"
+                    className="w-full py-3 rounded-[13px] bg-orange-500/20 hover:bg-orange-500/30 border border-orange-500/45 text-xs sm:text-[13.5px] font-extrabold text-orange-100 inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
                   >
-                    <MessageSquare className="w-4 h-4" />
-                    Contact Customer Support
+                    <MessageSquare className="w-4 h-4 shrink-0" />
+                    <span>Contact Customer Support</span>
                   </button>
                 )}
 

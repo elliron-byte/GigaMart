@@ -1676,13 +1676,6 @@ export default function App() {
         return prev;
       }
 
-      const wholesaleNote =
-        typeof summary.wholesaleCost === 'number'
-          ? ` (wholesale ₵${summary.wholesaleCost.toFixed(2)}${
-              typeof summary.profit === 'number' ? ` · profit ₵${summary.profit.toFixed(2)}` : ''
-            })`
-          : '';
-
       return {
         ...prev,
         orders: [orderRecord, ...prev.orders],
@@ -1692,7 +1685,7 @@ export default function App() {
             title: isPaused ? 'Order Paused (Flagged)' : 'Customer Order Fulfilled',
             message: isPaused
               ? `${summary.network} ${summary.capacity}GB to ${summary.phoneNumber} was flagged automatically as a duplicate and paused. Please contact customer support.`
-              : `${summary.network} ${summary.capacity}GB paid ₵${summary.paidAmount.toFixed(2)}${wholesaleNote}.`,
+              : `${summary.network} ${summary.capacity}GB paid ₵${summary.paidAmount.toFixed(2)}.`,
             time: 'Just now',
             createdAt: new Date().toISOString(),
             source: 'order',
@@ -2217,22 +2210,28 @@ export default function App() {
         balance: Number(Math.max(0, prev.balance - chargedAmount).toFixed(2)),
         orders: [orderRecord, ...prev.orders],
         transactions: [tx, ...prev.transactions],
-        ...(isServerFlagged
-          ? {
-              notifications: [
-                {
-                  id: generateId('N'),
-                  title: 'Order Paused (Flagged)',
-                  message: `${network} ${d.capacity}GB to ${recipient} was flagged automatically as a duplicate and paused. Please contact customer support.`,
-                  time: 'Just now',
-                  createdAt: now,
-                  source: 'order' as const,
-                  read: false,
-                },
-                ...prev.notifications.slice(0, 9),
-              ],
-            }
-          : {}),
+        notifications: [
+          isServerFlagged
+            ? {
+                id: generateId('N'),
+                title: 'Order Paused (Flagged)',
+                message: `${network} ${d.capacity}GB to ${recipient} was flagged automatically as a duplicate and paused. Please contact customer support.`,
+                time: 'Just now',
+                createdAt: now,
+                source: 'order' as const,
+                read: false,
+              }
+            : {
+                id: generateId('N'),
+                title: 'Order Placed',
+                message: `${network} ${d.capacity}GB paid ₵${chargedAmount.toFixed(2)}.`,
+                time: 'Just now',
+                createdAt: now,
+                source: 'order' as const,
+                read: false,
+              },
+          ...prev.notifications.slice(0, 9),
+        ],
       }));
 
       void syncOrderToCloud(orderRecord);
@@ -2412,6 +2411,7 @@ export default function App() {
       if (LEGACY_STATIC_NOTIFICATION_IDS.has(n.id)) continue;
       items.push({
         ...n,
+        message: n.message.replace(/\s*\(wholesale[^)]*\)/gi, ''),
         time: n.createdAt ? formatRelativeTime(n.createdAt) : n.time,
         source: n.source ?? 'order',
         read: n.read || readSet.has(n.id),
