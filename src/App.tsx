@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { ArrowLeft } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import {
@@ -104,10 +104,45 @@ import {
   InfoDocModal,
 } from './components/ActionModals';
 
-const STORAGE_KEY = 'datamart_gh_state_v1';
+const LEGACY_STORAGE_KEY = 'datamart_gh_state_v1';
+const ACTIVE_UID_HINT_KEY = 'gigamart_active_uid_v1';
 const COLOR_MODE_KEY = 'datamart_color_mode_v1';
 const GUEST_ID_KEY = 'gigamart_guest_id_v1';
 const LEGACY_STATIC_NOTIFICATION_IDS = new Set(['n-1', 'n-2', 'n-3', 'welcome']);
+const VALID_ACCENT_THEMES = new Set<AccentTheme>([
+  'gold',
+  'pink',
+  'rose',
+  'crimson',
+  'orange',
+  'purple',
+  'indigo',
+  'ocean',
+  'cyan',
+  'teal',
+  'emerald',
+  'lime',
+]);
+
+function getUserStateStorageKey(uid: string): string {
+  return `gigamart_state_v2_${uid}`;
+}
+
+function loadLastActiveTheme(): AccentTheme {
+  try {
+    const uid = localStorage.getItem(ACTIVE_UID_HINT_KEY);
+    if (!uid) return 'gold';
+    const raw = localStorage.getItem(getUserStateStorageKey(uid));
+    if (!raw) return 'gold';
+    const parsed = JSON.parse(raw) as { theme?: unknown };
+    if (typeof parsed.theme === 'string' && VALID_ACCENT_THEMES.has(parsed.theme as AccentTheme)) {
+      return parsed.theme as AccentTheme;
+    }
+    return 'gold';
+  } catch {
+    return 'gold';
+  }
+}
 
 function getReadNotifsStorageKey(uid: string): string {
   return `gigamart_read_notifs_${uid}`;
@@ -234,9 +269,8 @@ function findDuplicateRecentOrder(
   return null;
 }
 
-function loadInitialState(): AppState {
+function parseStoredState(raw: string | null): AppState {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_STATE;
     const parsed = JSON.parse(raw) as Partial<AppState>;
     const normalizedTxs = Array.isArray(parsed.transactions)
@@ -275,6 +309,7 @@ function loadInitialState(): AppState {
     return {
       ...DEFAULT_STATE,
       ...parsed,
+      balance: Number.isFinite(Number(parsed.balance)) ? Math.max(0, Number(parsed.balance)) : 0,
       profile: { ...DEFAULT_STATE.profile, ...(parsed.profile ?? {}) },
       store: normalizedStore,
       orders: Array.isArray(parsed.orders) ? parsed.orders : [],
@@ -283,6 +318,25 @@ function loadInitialState(): AppState {
     };
   } catch {
     return DEFAULT_STATE;
+  }
+}
+
+function loadUserLocalCache(uid: string | null): AppState {
+  if (!uid) return DEFAULT_STATE;
+  try {
+    return parseStoredState(localStorage.getItem(getUserStateStorageKey(uid)));
+  } catch {
+    return DEFAULT_STATE;
+  }
+}
+
+function saveUserLocalCache(uid: string | null, nextState: AppState): void {
+  if (!uid) return;
+  try {
+    localStorage.setItem(ACTIVE_UID_HINT_KEY, uid);
+    localStorage.setItem(getUserStateStorageKey(uid), JSON.stringify(nextState));
+  } catch {
+    // Ignore storage quota errors
   }
 }
 
@@ -335,7 +389,10 @@ function mapHistoryItemToOrderRecord(raw: PurchaseHistoryItem): OrderRecord | nu
 }
 
 export default function App() {
-  const [state, setState] = useState<AppState>(loadInitialState);
+  const [state, setState] = useState<AppState>(() => ({
+    ...DEFAULT_STATE,
+    theme: loadLastActiveTheme(),
+  }));
   const [colorMode, setColorMode] = useState<ColorMode>(loadInitialColorMode);
   const INFO_PAGES: InfoPageId[] = ['about', 'faqs', 'terms', 'privacy', 'refund-policy'];
   const HASH_PAGES: ActiveView[] = [...INFO_PAGES, 'notifications', 'profile', 'subscriptions', 'chat'];
@@ -396,7 +453,6 @@ export default function App() {
     void getApiConfigStatus().then((status) => {
       setApiConfigured(status.configured);
       setWithdrawalConfigured(status.withdrawalConfigured);
-      setWebhookConfigured(status.webhookConfigured);
       setPaystackConfigured(status.paystackConfigured);
       setPaystackMode(status.paystackMode);
     });
@@ -416,7 +472,6 @@ export default function App() {
   const [infoDoc, setInfoDoc] = useState<'refer' | 'blog' | 'terms' | 'privacy' | null>(null);
   const [apiConfigured, setApiConfigured] = useState(false);
   const [withdrawalConfigured, setWithdrawalConfigured] = useState(false);
-  const [webhookConfigured, setWebhookConfigured] = useState(false);
   const [paystackConfigured, setPaystackConfigured] = useState(false);
   const [paystackMode, setPaystackMode] = useState<'test' | 'live' | null>(null);
   const [datamartUserId, setDatamartUserId] = useState('');
@@ -426,7 +481,7 @@ export default function App() {
   const [checkerPriceMap, setCheckerPriceMap] = useState<Record<string, number>>({});
   const [fbBundlePriceMap, setFbBundlePriceMap] = useState<Record<string, number>>({});
   const [fbCheckerPriceMap, setFbCheckerPriceMap] = useState<Record<string, number>>({});
-  const depositsFrozen = fbCheckerPriceMap['__DEPOSITS_FROZEN__'] === 1;
+  const depositsFrozen = fbCheckerPriceMap['DEPOSITS_FROZEN'] === 1;
   const [depositCelebration, setDepositCelebration] = useState<DepositCelebrationInfo | null>(null);
   const [guestAccountId] = useState<string>(loadOrCreateGuestId);
   const [checkerProducts, setCheckerProducts] = useState<CheckerProduct[]>([]);
@@ -446,6 +501,7 @@ export default function App() {
   const [switchToSignupSignal, setSwitchToSignupSignal] = useState(0);
   const [firebaseSyncError, setFirebaseSyncError] = useState<string | null>(null);
   const firebaseUidRef = useRef<string | null>(null);
+  const hydratedUidRef = useRef<string | null>(null);
   const [cloudAccountCreatedAt, setCloudAccountCreatedAt] = useState<string | null>(null);
   const [broadcastNotifications, setBroadcastNotifications] = useState<BroadcastNotification[]>([]);
   const [readNotificationIds, setReadNotificationIds] = useState<string[]>([]);
@@ -596,12 +652,16 @@ export default function App() {
     setFirebaseSyncError(null);
     try {
       await signOutFirebaseAccount();
+      hydratedUidRef.current = null;
+      lastSyncRef.current = '';
       navigateToView('dashboard');
-      localStorage.removeItem(STORAGE_KEY);
-      setState((prev) => ({
-        ...DEFAULT_STATE,
-        balance: apiConfigured ? prev.balance : 0,
-      }));
+      localStorage.removeItem(LEGACY_STORAGE_KEY);
+      localStorage.removeItem(ACTIVE_UID_HINT_KEY);
+      setLiveAccountOrders([]);
+      setCloudAccountCreatedAt(null);
+      setCustomerNotice(null);
+      setDepositCelebration(null);
+      setState(DEFAULT_STATE);
     } catch (err) {
       setFirebaseSyncError(
         formatFirebaseAuthError(err, 'Sign-out failed. Please try again.')
@@ -678,7 +738,7 @@ export default function App() {
       setDatamartUserId(resolvedUserId);
     }
 
-    if (resolvedUserId) {
+    if (resolvedUserId && state.orders.length > 0) {
       void loadLiveAccountOrders(resolvedUserId);
     }
 
@@ -814,7 +874,6 @@ export default function App() {
       if (cancelled) return;
       setApiConfigured(status.configured);
       setWithdrawalConfigured(status.withdrawalConfigured);
-      setWebhookConfigured(status.webhookConfigured);
       setPaystackConfigured(status.paystackConfigured);
       setPaystackMode(status.paystackMode);
       if (status.configured && attempt === 0) {
@@ -854,8 +913,14 @@ export default function App() {
     };
   }, []);
 
+  const activeAuthUid =
+    !authReady || googleAuthPending ? null : (firebaseUser?.uid ?? null);
+
   useEffect(() => {
-    if (!apiConfigured || !datamartUserId) return;
+    if (!apiConfigured || !datamartUserId || !activeAuthUid || state.orders.length === 0) {
+      setLiveAccountOrders([]);
+      return;
+    }
     void loadLiveAccountOrders(datamartUserId);
     const ordersInterval = setInterval(() => {
       if (!document.hidden) {
@@ -863,21 +928,18 @@ export default function App() {
       }
     }, 30_000);
     return () => clearInterval(ordersInterval);
-  }, [apiConfigured, datamartUserId]);
+  }, [apiConfigured, datamartUserId, activeAuthUid, state.orders.length]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [state]);
+    if (!activeAuthUid || hydratedUidRef.current !== activeAuthUid) return;
+    saveUserLocalCache(activeAuthUid, state);
+  }, [state, activeAuthUid]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.documentElement.setAttribute('data-theme', state.theme);
   }, [state.theme]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.documentElement.setAttribute('data-color-mode', colorMode);
     try {
       localStorage.setItem(COLOR_MODE_KEY, colorMode);
@@ -894,6 +956,21 @@ export default function App() {
     void testFirestoreConnection();
     const unsubscribe = subscribeFirebaseAuth((user) => {
       firebaseUidRef.current = user?.uid ?? null;
+      if (user?.uid) {
+        try {
+          localStorage.setItem(ACTIVE_UID_HINT_KEY, user.uid);
+        } catch {
+          // Ignore storage quota errors
+        }
+        setState(loadUserLocalCache(user.uid));
+      } else {
+        try {
+          localStorage.removeItem(ACTIVE_UID_HINT_KEY);
+        } catch {
+          // Ignore storage errors
+        }
+        setState(DEFAULT_STATE);
+      }
       setFirebaseUser(user);
       setAuthReady(true);
     });
@@ -901,9 +978,25 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!authReady || !firebaseUser || googleAuthPending) return;
+    localStorage.removeItem(LEGACY_STORAGE_KEY);
+
+    if (!activeAuthUid || !firebaseUser) {
+      hydratedUidRef.current = null;
+      lastSyncRef.current = '';
+      localStorage.removeItem(ACTIVE_UID_HINT_KEY);
+      setLiveAccountOrders([]);
+      setCloudAccountCreatedAt(null);
+      setState(DEFAULT_STATE);
+      return;
+    }
+
     let cancelled = false;
-    const uid = firebaseUser.uid;
+    const uid = activeAuthUid;
+    hydratedUidRef.current = null;
+    lastSyncRef.current = '';
+    setLiveAccountOrders([]);
+    setCloudAccountCreatedAt(null);
+    setState(loadUserLocalCache(uid));
 
     const loadCloudData = async () => {
       try {
@@ -926,87 +1019,99 @@ export default function App() {
         const resolvedFallbackEmail = pendingSignup?.email || firebaseUser.email || '';
         const resolvedFallbackPhone = pendingSignup?.phone || '';
 
+        const baseLocal = loadUserLocalCache(uid);
+
         if (!cloudSettings) {
           const initialProfile: UserProfile = {
             name: resolvedFallbackName,
             email: resolvedFallbackEmail,
             phone: resolvedFallbackPhone,
-            greetingStyle: state.profile.greetingStyle || 'twi',
+            greetingStyle: baseLocal.profile.greetingStyle || 'twi',
           };
-          void syncSettingsToCloud(initialProfile, state.theme);
+          void syncSettingsToCloud(initialProfile, baseLocal.theme);
         }
-        setState((prev) => {
-          const orderMap = new Map<string, OrderRecord>();
-          for (const localOrder of prev.orders) {
-            const key = (localOrder.orderReference || localOrder.id).toLowerCase();
-            orderMap.set(key, localOrder);
-          }
-          for (const cloudOrder of cloudOrders) {
-            const key = (cloudOrder.orderReference || cloudOrder.id).toLowerCase();
-            if (!orderMap.has(key)) {
-              orderMap.set(key, cloudOrder);
-            } else {
-              const existing = orderMap.get(key)!;
-              orderMap.set(key, {
-                ...cloudOrder,
-                ...existing,
-                status: cloudOrder.updatedAt && (!existing.updatedAt || cloudOrder.updatedAt > existing.updatedAt)
+
+        const orderMap = new Map<string, OrderRecord>();
+        for (const localOrder of baseLocal.orders) {
+          const key = (localOrder.orderReference || localOrder.id).toLowerCase();
+          orderMap.set(key, localOrder);
+        }
+        for (const cloudOrder of cloudOrders) {
+          const key = (cloudOrder.orderReference || cloudOrder.id).toLowerCase();
+          if (!orderMap.has(key)) {
+            orderMap.set(key, cloudOrder);
+          } else {
+            const existing = orderMap.get(key)!;
+            orderMap.set(key, {
+              ...cloudOrder,
+              ...existing,
+              status:
+                cloudOrder.updatedAt &&
+                (!existing.updatedAt || cloudOrder.updatedAt > existing.updatedAt)
                   ? cloudOrder.status
                   : existing.status,
-              });
-            }
+            });
           }
-          const mergedOrders = Array.from(orderMap.values()).sort(
-            (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-          );
+        }
+        const mergedOrders = Array.from(orderMap.values()).sort(
+          (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        );
 
-          const txMap = new Map<string, TransactionRecord>();
-          for (const localTx of prev.transactions) {
-            const key = (localTx.reference || localTx.id).toLowerCase();
-            txMap.set(key, localTx);
+        const txMap = new Map<string, TransactionRecord>();
+        for (const localTx of baseLocal.transactions) {
+          const key = (localTx.reference || localTx.id).toLowerCase();
+          txMap.set(key, localTx);
+        }
+        for (const cloudTx of cloudTransactions) {
+          const key = (cloudTx.reference || cloudTx.id).toLowerCase();
+          if (!txMap.has(key)) {
+            txMap.set(key, {
+              ...cloudTx,
+              method: replaceDatamartBrand(cloudTx.method),
+              description: replaceDatamartBrand(cloudTx.description),
+            });
           }
-          for (const cloudTx of cloudTransactions) {
-            const key = (cloudTx.reference || cloudTx.id).toLowerCase();
-            if (!txMap.has(key)) {
-              txMap.set(key, {
-                ...cloudTx,
-                method: replaceDatamartBrand(cloudTx.method),
-                description: replaceDatamartBrand(cloudTx.description),
-              });
-            }
-          }
-          const mergedTransactions = Array.from(txMap.values()).sort(
-            (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-          );
+        }
+        const mergedTransactions = Array.from(txMap.values()).sort(
+          (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        );
 
-          const hasDepositTx = mergedTransactions.some((t) => t.type === 'deposit');
-          const resolvedBalance = hasDepositTx
+        const resolvedBalance =
+          mergedTransactions.length > 0
             ? computeWalletBalanceFromTransactions(mergedTransactions)
-            : prev.balance;
+            : baseLocal.balance;
 
-          return {
-            ...prev,
-            balance: resolvedBalance,
-            theme: cloudSettings?.theme ?? prev.theme,
-            profile: cloudSettings
-              ? {
-                  name: cloudSettings.name || resolvedFallbackName,
-                  email: cloudSettings.email || resolvedFallbackEmail,
-                  phone: cloudSettings.phone || prev.profile.phone,
-                  greetingStyle: cloudSettings.greetingStyle ?? prev.profile.greetingStyle,
-                }
-              : {
-                  ...prev.profile,
-                  name: resolvedFallbackName,
-                  email: resolvedFallbackEmail,
-                  phone: resolvedFallbackPhone || prev.profile.phone,
-                },
-            orders: mergedOrders,
-            transactions: mergedTransactions,
-          };
-        });
+        const nextTheme = cloudSettings?.theme ?? baseLocal.theme;
+        const nextProfile: UserProfile = cloudSettings
+          ? {
+              name: cloudSettings.name || resolvedFallbackName,
+              email: cloudSettings.email || resolvedFallbackEmail,
+              phone: cloudSettings.phone || baseLocal.profile.phone,
+              greetingStyle: cloudSettings.greetingStyle ?? baseLocal.profile.greetingStyle,
+            }
+          : {
+              ...baseLocal.profile,
+              name: resolvedFallbackName,
+              email: resolvedFallbackEmail,
+              phone: resolvedFallbackPhone || baseLocal.profile.phone,
+            };
+
+        const hydratedState: AppState = {
+          ...DEFAULT_STATE,
+          ...baseLocal,
+          balance: resolvedBalance,
+          theme: nextTheme,
+          profile: nextProfile,
+          orders: mergedOrders,
+          transactions: mergedTransactions,
+        };
+
+        hydratedUidRef.current = uid;
+        saveUserLocalCache(uid, hydratedState);
+        setState(hydratedState);
       } catch (err) {
         if (!cancelled) {
+          hydratedUidRef.current = uid;
           setFirebaseSyncError(
             extractFirebaseErrorMessage(
               err,
@@ -1109,7 +1214,8 @@ export default function App() {
       cancelled = true;
       unsubOrders();
     };
-  }, [authReady, firebaseUser, googleAuthPending]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeAuthUid]);
 
   // Verify Paystack redirect callbacks only after Firebase Auth is ready so deposits
   // are guaranteed to save to the signed-in user's Firestore ledger and balance.
@@ -1337,7 +1443,7 @@ export default function App() {
   };
 
   const syncAccountSnapshotToServer = async (force = false) => {
-    if (!supportAccountId) return;
+    if (!supportAccountId || !activeAuthUid || hydratedUidRef.current !== activeAuthUid) return;
     const hasMeaningfulIdentity = Boolean(
       firebaseUser?.uid ||
       state.profile.email.trim() ||
@@ -1384,13 +1490,13 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!authReady) return;
+    if (!activeAuthUid || hydratedUidRef.current !== activeAuthUid) return;
     const timer = window.setTimeout(() => {
       void syncAccountSnapshotToServer(false);
     }, 350);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authReady, supportAccountId, state.profile.name, state.profile.email, state.profile.phone, state.orders, state.transactions]);
+  }, [activeAuthUid, supportAccountId, state.profile.name, state.profile.email, state.profile.phone, state.orders, state.transactions]);
 
   const mergedRetailPriceMap = useMemo(
     () => ({ ...retailPriceMap, ...fbBundlePriceMap }),
@@ -1498,6 +1604,7 @@ export default function App() {
   };
 
   const allAccountOrders = useMemo<OrderRecord[]>(() => {
+    if (state.orders.length === 0) return [];
     const mergedMap = new Map<string, OrderRecord>();
     const refToKey = new Map<string, string>();
 
@@ -1558,10 +1665,6 @@ export default function App() {
         };
         mergedMap.set(existingKey, merged);
         registerKeys(merged, existingKey);
-      } else {
-        const key = (live.orderReference || live.id).toLowerCase();
-        mergedMap.set(key, live);
-        registerKeys(live, key);
       }
     }
 
@@ -1690,6 +1793,13 @@ export default function App() {
     // Live Result Checkers purchase (single or bulk 1-20) when DATAMART_API_KEY is configured
     if (network === 'Checkers' && apiConfigured) {
       const checkerType = plan.label.toUpperCase().includes('BECE') ? 'BECE' : 'WAEC';
+      const expectedTotal = Number((plan.price * quantity).toFixed(2));
+      if (state.balance < expectedTotal) {
+        return {
+          ok: false,
+          error: `Insufficient wallet balance (Balance: ₵${state.balance.toFixed(2)}, Required: ₵${expectedTotal.toFixed(2)}).`,
+        };
+      }
 
       if (quantity === 1) {
         const res = await purchaseCheckerCard({
@@ -1706,13 +1816,17 @@ export default function App() {
         }
         const card = res.payload.data;
         const now = card.createdAt || new Date().toISOString();
+        const chargedAmount =
+          Number.isFinite(Number(plan.price)) && plan.price > 0
+            ? Number(plan.price.toFixed(2))
+            : Number(card.price ?? plan.price);
         const orderRecord: OrderRecord = {
           id: card.reference || card.purchaseId || generateId('CHK'),
           network: 'Checkers',
           planLabel: `${card.checkerType} Checker`,
           recipient,
           gb: 0,
-          amount: Number(card.price ?? plan.price),
+          amount: chargedAmount,
           status: 'Completed',
           createdAt: now,
           source: 'Checker',
@@ -1721,15 +1835,13 @@ export default function App() {
           purchaseId: card.purchaseId,
           transactionReference: card.transactionId,
         };
-        const nextBalance = Number.isFinite(Number(card.balanceAfter))
-          ? Number(card.balanceAfter)
-          : state.balance;
+        const nextBalance = Number(Math.max(0, state.balance - chargedAmount).toFixed(2));
         const tx: TransactionRecord = {
           id: generateId('TX'),
           type: 'order',
           method: 'GigaMart Checkers',
           description: `${card.checkerType} Checker → ${recipient}`,
-          amount: Number(card.price ?? plan.price),
+          amount: chargedAmount,
           balanceAfter: nextBalance,
           createdAt: now,
           reference: card.reference || card.transactionId || orderRecord.id,
@@ -1738,7 +1850,7 @@ export default function App() {
         // Persist BEFORE returning card to UI
         setState((prev) => ({
           ...prev,
-          balance: nextBalance,
+          balance: Number(Math.max(0, prev.balance - chargedAmount).toFixed(2)),
           orders: [orderRecord, ...prev.orders],
           transactions: [tx, ...prev.transactions],
         }));
@@ -1749,7 +1861,8 @@ export default function App() {
         return {
           ok: true,
           orderReference: card.reference,
-          chargedAmount: Number(card.price ?? plan.price),
+          chargedAmount,
+          balanceAfter: nextBalance,
           cards: [card],
         };
       }
@@ -1774,13 +1887,18 @@ export default function App() {
       const d = res.payload.data;
       const now = new Date().toISOString();
       const cards = d.cards ?? [];
+      const unitPrice =
+        Number.isFinite(Number(plan.price)) && plan.price > 0
+          ? Number(plan.price.toFixed(2))
+          : Number(d.pricePerCard ?? plan.price);
+      const chargedTotal = Number((unitPrice * Math.max(cards.length, quantity)).toFixed(2));
       const newOrders: OrderRecord[] = cards.map((card) => ({
         id: card.reference || card.purchaseId || generateId('CHK'),
         network: 'Checkers',
         planLabel: `${card.checkerType} Checker`,
         recipient,
         gb: 0,
-        amount: Number(card.price ?? d.pricePerCard),
+        amount: unitPrice,
         status: 'Completed',
         createdAt: card.createdAt || now,
         source: 'Checker',
@@ -1788,15 +1906,13 @@ export default function App() {
         orderReference: card.reference,
         purchaseId: card.purchaseId,
       }));
-      const nextBalance = Number.isFinite(Number(d.balanceAfter))
-        ? Number(d.balanceAfter)
-        : state.balance;
+      const nextBalance = Number(Math.max(0, state.balance - chargedTotal).toFixed(2));
       const tx: TransactionRecord = {
         id: generateId('TX'),
         type: 'order',
         method: 'GigaMart Checkers',
         description: `${quantity}x ${d.checkerType} Checker → ${recipient}`,
-        amount: Number(d.totalCost),
+        amount: chargedTotal,
         balanceAfter: nextBalance,
         createdAt: now,
         reference: cards[0]?.reference || generateId('CHKB'),
@@ -1804,7 +1920,7 @@ export default function App() {
 
       setState((prev) => ({
         ...prev,
-        balance: nextBalance,
+        balance: Number(Math.max(0, prev.balance - chargedTotal).toFixed(2)),
         orders: [...newOrders, ...prev.orders],
         transactions: [tx, ...prev.transactions],
       }));
@@ -1817,7 +1933,8 @@ export default function App() {
       return {
         ok: true,
         orderReference: cards[0]?.reference,
-        chargedAmount: Number(d.totalCost),
+        chargedAmount: chargedTotal,
+        balanceAfter: nextBalance,
         cards,
       };
     }
@@ -2374,7 +2491,10 @@ export default function App() {
 
   const handleResetDemoData = () => {
     setState(DEFAULT_STATE);
-    localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(LEGACY_STORAGE_KEY);
+    if (firebaseUser?.uid) {
+      localStorage.removeItem(getUserStateStorageKey(firebaseUser.uid));
+    }
     navigateToView('dashboard');
   };
 
@@ -2382,7 +2502,7 @@ export default function App() {
     return (
       <div className="min-h-screen bg-[#09111f] text-white flex flex-col items-center justify-center gap-4 px-4">
         <GigaMartLogo size="lg" />
-        <div className="w-7 h-7 rounded-full border-2 border-[#ffc107] border-t-transparent animate-spin" />
+        <div className="w-7 h-7 rounded-full border-2 border-[var(--dm-accent-solid)] border-t-transparent animate-spin" />
       </div>
     );
   }
@@ -2602,7 +2722,6 @@ export default function App() {
           <PurchaseHistoryView
             orders={state.orders}
             apiConfigured={apiConfigured}
-            webhookConfigured={webhookConfigured}
             datamartUserId={datamartUserId}
             storeName={state.store.storeName}
             supportWhatsapp={state.store.whatsapp}
@@ -2624,8 +2743,6 @@ export default function App() {
             transactions={state.transactions}
             orders={allAccountOrders}
             balance={state.balance}
-            datamartUserId={datamartUserId}
-            apiConfigured={apiConfigured}
             onBack={() => setActiveView('dashboard')}
             onRefreshAccount={refreshLiveAccountData}
           />

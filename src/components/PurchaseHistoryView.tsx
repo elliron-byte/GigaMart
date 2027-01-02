@@ -25,11 +25,9 @@ import {
 import { NetworkId, OrderRecord } from '../types';
 import { MtnLogo, AtigoLogo, TelecelLogo, CheckersLogo } from './BrandLogos';
 import { CustomerReceiptModal } from './CustomerReceiptModal';
-import { WebhookEventsCard } from './WebhookEventsCard';
 import {
   DeliveryTrackerData,
   PurchaseHistoryItem,
-  AccountPagination,
   OrderStatusData,
   CancelOrderData,
   fetchDeliveryTracker,
@@ -47,7 +45,6 @@ import { computeDeliveryDurationLabel } from '../lib/deliveryDuration';
 interface PurchaseHistoryViewProps {
   orders: OrderRecord[];
   apiConfigured?: boolean;
-  webhookConfigured?: boolean;
   datamartUserId?: string;
   storeName?: string;
   supportWhatsapp?: string;
@@ -76,14 +73,6 @@ type StatusFilterValue =
   | 'Refunded';
 
 type DateRangeValue = 'ALL' | 'TODAY' | '7D' | '30D';
-
-function mapApiNetworkToId(raw?: string): NetworkId {
-  const upper = String(raw || '').toUpperCase();
-  if (upper === 'TELECEL') return 'Telecel';
-  if (upper === 'AT_PREMIUM' || upper === 'ATIGO' || upper === 'AT') return 'ATigo';
-  if (upper.includes('CHECK') || upper.includes('WAEC') || upper.includes('BECE')) return 'Checkers';
-  return 'MTN';
-}
 
 function formatShortDateTime(iso?: string): string {
   if (!iso) return '—';
@@ -208,7 +197,6 @@ function deriveShortTrackId(order: HistoryOrderItem): string {
 export function PurchaseHistoryView({
   orders,
   apiConfigured = false,
-  webhookConfigured = false,
   datamartUserId = '',
   storeName = 'GigaMart',
   supportWhatsapp = '',
@@ -224,11 +212,9 @@ export function PurchaseHistoryView({
   const [lastCheckedAt, setLastCheckedAt] = useState<Date | null>(null);
   const [trackerError, setTrackerError] = useState('');
 
-  // Full account purchase history from DataMart API
+  // Status refresh data from DataMart API (used strictly to sync statuses on this user's own orders)
   const [liveHistory, setLiveHistory] = useState<PurchaseHistoryItem[]>([]);
-  const [historyPagination, setHistoryPagination] = useState<AccountPagination | null>(null);
   const [loadingHistory, setLoadingHistory] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
   const [historyError, setHistoryError] = useState('');
   const [refreshingAll, setRefreshingAll] = useState(false);
 
@@ -288,43 +274,39 @@ export function PurchaseHistoryView({
     }
   };
 
-  const loadHistoryPage = async (page: number, append = false) => {
-    if (!apiConfigured) return;
+  const loadHistoryForOwnOrders = async () => {
+    if (!apiConfigured || orders.length === 0) {
+      setLiveHistory([]);
+      return;
+    }
     if (!datamartUserId) {
       await onRefreshAccount?.();
       return;
     }
-    if (append) {
-      setLoadingMore(true);
-    } else {
-      setLoadingHistory(true);
-    }
+    setLoadingHistory(true);
     setHistoryError('');
     try {
-      const res = await fetchPurchaseHistory(datamartUserId, page, 50);
+      const res = await fetchPurchaseHistory(datamartUserId, 1, 50);
       if (res.ok && res.payload.data) {
         const d = res.payload.data;
         const items = Array.isArray(d)
           ? d
           : d.purchases ?? d.history ?? d.orders ?? [];
-        const pagination = Array.isArray(d) ? null : d.pagination ?? null;
-        setLiveHistory((prev) => (append ? [...prev, ...items] : items));
-        setHistoryPagination(pagination);
+        setLiveHistory(items);
       } else {
-        setHistoryError(res.payload.message || 'Could not load account purchase history.');
+        setHistoryError(res.payload.message || 'Could not load live order status updates.');
       }
     } catch {
-      setHistoryError('Could not reach purchase history server.');
+      setHistoryError('Could not reach order status server.');
     } finally {
       setLoadingHistory(false);
-      setLoadingMore(false);
     }
   };
 
   const handleRefreshAll = async () => {
     if (refreshingAll) return;
     setRefreshingAll(true);
-    await Promise.all([loadTracker(), loadHistoryPage(1, false)]);
+    await Promise.all([loadTracker(), loadHistoryForOwnOrders()]);
     setTimeout(() => setRefreshingAll(false), 400);
   };
 
@@ -340,16 +322,21 @@ export function PurchaseHistoryView({
   }, [apiConfigured]);
 
   useEffect(() => {
+    if (orders.length === 0) {
+      setLiveHistory([]);
+      return;
+    }
     if (apiConfigured && datamartUserId) {
-      void loadHistoryPage(1, false);
+      void loadHistoryForOwnOrders();
     } else if (apiConfigured && !datamartUserId) {
       void onRefreshAccount?.();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [apiConfigured, datamartUserId]);
+  }, [apiConfigured, datamartUserId, orders.length]);
 
-  // Merge live DataMart account history + local/Paystack orders without duplicates
+  // Show strictly this user's own orders, matching live DataMart records only to sync delivery status
   const allOrders = useMemo<HistoryOrderItem[]>(() => {
+    if (orders.length === 0) return [];
     const mergedMap = new Map<string, HistoryOrderItem>();
     const refToKey = new Map<string, string>();
 
@@ -359,7 +346,7 @@ export function PurchaseHistoryView({
         .forEach((v) => refToKey.set(v.trim().toLowerCase(), canonicalKey));
     };
 
-    // 1. Add local/Paystack orders first
+    // 1. Add only this user's own cloud/local orders
     for (const order of orders) {
       const key = (order.orderReference || order.id).toLowerCase();
       const item: HistoryOrderItem = { ...order };
@@ -367,16 +354,13 @@ export function PurchaseHistoryView({
       registerKeys(item, key);
     }
 
-    // 2. Overlay live DataMart account history (all orders since account creation)
+    // 2. Match live DataMart status updates strictly against orders already in mergedMap
     for (const raw of liveHistory) {
       const resolvedRef = String(
         raw.orderReference || raw.reference || raw.geonetReference || raw.originalReference || ''
       ).trim();
       const id = String(resolvedRef || raw._id || raw.id || '').trim();
       if (!id) continue;
-      const network = mapApiNetworkToId(raw.network);
-      const gb = Number(raw.capacity ?? 0);
-      const amount = Number(raw.price ?? raw.amount ?? 0);
       const createdAt = raw.createdAt || new Date().toISOString();
       const updatedAt = raw.deliveredAt || raw.completedAt || raw.updatedAt || createdAt;
       const status = mapOrderStatusLabel(String(raw.orderStatus ?? raw.status ?? 'pending'));
@@ -441,27 +425,6 @@ export function PurchaseHistoryView({
         };
         mergedMap.set(existingKey, merged);
         registerKeys(merged, existingKey);
-      } else {
-        const canonicalKey = id.toLowerCase();
-        const item: HistoryOrderItem = {
-          id,
-          network,
-          planLabel: network === 'Checkers' ? `${raw.network || 'Checker'}` : `${gb}GB`,
-          recipient: String(raw.phoneNumber || raw.recipient || '—'),
-          gb,
-          amount: Number.isFinite(amount) ? amount : 0,
-          status,
-          createdAt,
-          updatedAt,
-          processingMethod: raw.processingMethod,
-          source: network === 'Checkers' ? 'Checker' : 'Single',
-          orderReference: resolvedRef || id,
-          purchaseId: raw._id || raw.id,
-          transactionReference: raw.transactionReference,
-          trackingId,
-        };
-        mergedMap.set(canonicalKey, item);
-        registerKeys(item, canonicalKey);
       }
     }
 
@@ -807,11 +770,7 @@ export function PurchaseHistoryView({
     trackerData?.lastDelivered?.summary,
     trackerData?.lastDelivered?.duration
   );
-  const totalLabel = historyPagination?.totalItems
-    ? Math.max(allOrders.length, historyPagination.totalItems)
-    : allOrders.length;
-  const hasMorePages =
-    historyPagination !== null && historyPagination.currentPage < historyPagination.totalPages;
+  const totalLabel = allOrders.length;
 
   return (
     <div className="space-y-4 max-w-[780px] mx-auto">
@@ -981,65 +940,83 @@ export function PurchaseHistoryView({
           </div>
         )}
 
-        {/* Your Orders Currently in Batch (uncompleted) */}
-        {trackerData?.yourOrders?.inCurrentBatch &&
-          trackerData.yourOrders.inCurrentBatch.length > 0 && (
-            <div className="rounded-xl bg-[#0c1526] border border-white/[0.08] p-3 space-y-1.5">
-              <p className="text-[11px] font-bold text-slate-300 uppercase tracking-wide">
-                Your Orders in Current Batch
-              </p>
-              <div className="divide-y divide-white/[0.06]">
-                {trackerData.yourOrders.inCurrentBatch.map((item, idx) => (
-                  <div
-                    key={`cur-${item.phone}-${idx}`}
-                    className="py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs"
-                  >
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="font-mono font-bold text-white whitespace-nowrap">
-                        {item.phone}
-                      </span>
-                      <span className="text-slate-400">
-                        · {formatNetworkCode(item.network)} {item.capacity}GB
-                      </span>
-                    </div>
-                    <span className="font-bold text-amber-300 shrink-0 capitalize">
-                      {item.deliveryStatus}
-                    </span>
+        {/* Your Orders Currently in Batch (strictly matching this user's own orders) */}
+        {(() => {
+          const ownPhones = new Set(
+            orders
+              .map((o) => String(o.recipient || '').replace(/\D/g, '').slice(-9))
+              .filter((d) => d.length >= 9)
+          );
+          const ownInCurrent = (trackerData?.yourOrders?.inCurrentBatch ?? []).filter((item) => {
+            if (ownPhones.size === 0) return false;
+            const d = String(item.phone || '').replace(/\D/g, '').slice(-9);
+            return d.length >= 9 && ownPhones.has(d);
+          });
+          const ownInLast = (trackerData?.yourOrders?.inLastDeliveredBatch ?? []).filter((item) => {
+            if (ownPhones.size === 0) return false;
+            const d = String(item.phone || '').replace(/\D/g, '').slice(-9);
+            return d.length >= 9 && ownPhones.has(d);
+          });
+          return (
+            <>
+              {ownInCurrent.length > 0 && (
+                <div className="rounded-xl bg-[#0c1526] border border-white/[0.08] p-3 space-y-1.5">
+                  <p className="text-[11px] font-bold text-slate-300 uppercase tracking-wide">
+                    Your Orders in Current Batch
+                  </p>
+                  <div className="divide-y divide-white/[0.06]">
+                    {ownInCurrent.map((item, idx) => (
+                      <div
+                        key={`cur-${item.phone}-${idx}`}
+                        className="py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="font-mono font-bold text-white whitespace-nowrap">
+                            {item.phone}
+                          </span>
+                          <span className="text-slate-400">
+                            · {formatNetworkCode(item.network)} {item.capacity}GB
+                          </span>
+                        </div>
+                        <span className="font-bold text-amber-300 shrink-0 capitalize">
+                          {item.deliveryStatus}
+                        </span>
+                      </div>
+                    ))}
                   </div>
-                ))}
-              </div>
-            </div>
-          )}
+                </div>
+              )}
 
-        {/* Your Orders in Last Delivered Batch (completed) */}
-        {trackerData?.yourOrders?.inLastDeliveredBatch &&
-          trackerData.yourOrders.inLastDeliveredBatch.length > 0 && (
-            <div className="rounded-xl bg-[#0c1526] border border-emerald-500/20 p-3 space-y-1.5">
-              <p className="text-[11px] font-bold text-[#34d399] uppercase tracking-wide">
-                Your Completed Orders (Last Batch)
-              </p>
-              <div className="divide-y divide-white/[0.06]">
-                {trackerData.yourOrders.inLastDeliveredBatch.map((item, idx) => (
-                  <div
-                    key={`done-${item.phone}-${idx}`}
-                    className="py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs"
-                  >
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="font-mono font-bold text-white whitespace-nowrap">
-                        {item.phone}
-                      </span>
-                      <span className="text-slate-400">
-                        · {formatNetworkCode(item.network)} {item.capacity}GB
-                      </span>
-                    </div>
-                    <span className="font-bold text-[#34d399] shrink-0 capitalize">
-                      {item.deliveryStatus}
-                    </span>
+              {ownInLast.length > 0 && (
+                <div className="rounded-xl bg-[#0c1526] border border-emerald-500/20 p-3 space-y-1.5">
+                  <p className="text-[11px] font-bold text-[#34d399] uppercase tracking-wide">
+                    Your Completed Orders (Last Batch)
+                  </p>
+                  <div className="divide-y divide-white/[0.06]">
+                    {ownInLast.map((item, idx) => (
+                      <div
+                        key={`done-${item.phone}-${idx}`}
+                        className="py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="font-mono font-bold text-white whitespace-nowrap">
+                            {item.phone}
+                          </span>
+                          <span className="text-slate-400">
+                            · {formatNetworkCode(item.network)} {item.capacity}GB
+                          </span>
+                        </div>
+                        <span className="font-bold text-[#34d399] shrink-0 capitalize">
+                          {item.deliveryStatus}
+                        </span>
+                      </div>
+                    ))}
                   </div>
-                ))}
-              </div>
-            </div>
-          )}
+                </div>
+              )}
+            </>
+          );
+        })()}
 
         {/* Checking Now line */}
         {trackerData?.checkingNow?.summary && (
@@ -1521,31 +1498,6 @@ export function PurchaseHistoryView({
             );
           })}
         </div>
-      )}
-
-      {/* Load Older Orders button for accounts with >50 orders */}
-      {hasMorePages && historyPagination && (
-        <div className="pt-1">
-          <button
-            type="button"
-            disabled={loadingMore}
-            onClick={() => void loadHistoryPage(historyPagination.currentPage + 1, true)}
-            className="w-full py-3 rounded-[14px] bg-[#141d2e] hover:bg-white/[0.06] border border-white/10 text-xs font-extrabold text-white inline-flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
-          >
-            {loadingMore && <Loader2 className="w-4 h-4 animate-spin" />}
-            {loadingMore
-              ? 'Loading older orders...'
-              : `Load Older Orders (Page ${historyPagination.currentPage + 1} of ${historyPagination.totalPages})`}
-          </button>
-        </div>
-      )}
-
-      {/* Live Webhook Stream (shown when configured) */}
-      {webhookConfigured && (
-        <WebhookEventsCard
-          webhookConfigured={webhookConfigured}
-          onApplyOrderUpdate={onUpdateOrderStatus}
-        />
       )}
 
       {/* Customer Receipt Modal */}

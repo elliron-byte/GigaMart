@@ -2086,7 +2086,7 @@ export function AdminPanelView({
   );
 
   const [depositFreezeSaving, setDepositFreezeSaving] = useState(false);
-  const depositsFrozen = fbCheckerOverrides['__DEPOSITS_FROZEN__'] === 1;
+  const depositsFrozen = fbCheckerOverrides['DEPOSITS_FROZEN'] === 1;
 
   useEffect(() => {
     if (!token) return;
@@ -2115,10 +2115,11 @@ export function AdminPanelView({
     setDepositFreezeSaving(true);
     try {
       const nextCheckerMap = { ...fbCheckerOverrides };
+      delete nextCheckerMap['__DEPOSITS_FROZEN__'];
       if (nextFrozen) {
-        nextCheckerMap['__DEPOSITS_FROZEN__'] = 1;
+        nextCheckerMap['DEPOSITS_FROZEN'] = 1;
       } else {
-        delete nextCheckerMap['__DEPOSITS_FROZEN__'];
+        delete nextCheckerMap['DEPOSITS_FROZEN'];
       }
       const fbRes = await saveGlobalPricingToFirebase({
         bundlePrices: fbBundleOverrides,

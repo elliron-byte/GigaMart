@@ -13,8 +13,30 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+    <script>
+      (function () {
+        try {
+          var mode = localStorage.getItem('datamart_color_mode_v1');
+          document.documentElement.setAttribute('data-color-mode', mode === 'light' ? 'light' : 'dark');
+          var uid = localStorage.getItem('gigamart_active_uid_v1');
+          if (uid) {
+            var raw = localStorage.getItem('gigamart_state_v2_' + uid);
+            if (raw) {
+              var parsed = JSON.parse(raw);
+              var valid = {
+                gold: 1, pink: 1, rose: 1, crimson: 1, orange: 1, purple: 1,
+                indigo: 1, ocean: 1, cyan: 1, teal: 1, emerald: 1, lime: 1
+              };
+              if (parsed && typeof parsed.theme === 'string' && valid[parsed.theme]) {
+                document.documentElement.setAttribute('data-theme', parsed.theme);
+              }
+            }
+          }
+        } catch (e) {}
+      })();
+    </script>
   </head>
-  <body class="bg-[#09111f] text-white antialiased selection:bg-[#ffc107] selection:text-[#0b1220]">
+  <body class="bg-[#09111f] text-white antialiased selection:bg-[var(--dm-accent-solid)] selection:text-[var(--dm-accent-ink)]">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

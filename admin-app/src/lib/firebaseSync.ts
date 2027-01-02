@@ -590,17 +590,21 @@ export async function saveGlobalPricingToFirebase(params: {
   if (!uid) {
     return { ok: false, error: 'Sign in with your Firebase admin account first.' };
   }
+  const isValidMapKey = (key: string) => {
+    const trimmed = key.trim().slice(0, 40);
+    return Boolean(trimmed) && !(trimmed.startsWith('__') && trimmed.endsWith('__'));
+  };
   const bundlePrices: Record<string, number> = {};
   for (const [k, v] of Object.entries(params.bundlePrices)) {
     const n = Number(v);
-    if (k.trim() && Number.isFinite(n) && n > 0 && n <= 100_000) {
+    if (isValidMapKey(k) && Number.isFinite(n) && n > 0 && n <= 100_000) {
       bundlePrices[k.trim().slice(0, 40)] = Number(n.toFixed(2));
     }
   }
   const checkerPrices: Record<string, number> = {};
   for (const [k, v] of Object.entries(params.checkerPrices)) {
     const n = Number(v);
-    if (k.trim() && Number.isFinite(n) && n > 0 && n <= 100_000) {
+    if (isValidMapKey(k) && Number.isFinite(n) && n > 0 && n <= 100_000) {
       checkerPrices[k.trim().slice(0, 40)] = Number(n.toFixed(2));
     }
   }

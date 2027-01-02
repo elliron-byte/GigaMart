@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useMemo } from 'react';
 import {
   ChevronLeft,
   RefreshCw,
@@ -12,19 +12,11 @@ import {
   X,
 } from 'lucide-react';
 import { OrderRecord, TransactionRecord } from '../types';
-import {
-  AccountTransactionItem,
-  PurchaseHistoryItem,
-  fetchAccountTransactions,
-  fetchPurchaseHistory,
-} from '../lib/datamartApi';
 
 interface CustomerTransactionsViewProps {
   transactions: TransactionRecord[];
   orders: OrderRecord[];
   balance: number;
-  datamartUserId?: string;
-  apiConfigured?: boolean;
   onBack: () => void;
   onRefreshAccount?: () => Promise<void>;
 }
@@ -88,41 +80,19 @@ function extractPhoneFromDescription(desc?: string, fallbackPhone?: string): str
   return undefined;
 }
 
-function normalizeStatus(raw?: string): NormalizedTx['status'] {
-  const s = String(raw || '').toLowerCase();
-  if (s === 'completed' || s === 'delivered' || s === 'success') return 'completed';
-  if (s === 'refunded') return 'refunded';
-  if (s === 'failed' || s === 'cancelled') return 'failed';
-  return 'pending';
+function mapOrderStatusToTxStatus(status: OrderRecord['status']): NormalizedTx['status'] {
+  if (status === 'Refunded') return 'refunded';
+  if (status === 'Failed' || status === 'Cancelled') return 'failed';
+  if (status === 'Pending' || status === 'Waiting' || status === 'Processing' || status === 'Paused') {
+    return 'pending';
+  }
+  return 'completed';
 }
 
-function normalizeApiTx(item: AccountTransactionItem, index: number): NormalizedTx {
-  const t = String(item.type || '').toLowerCase();
-  const kind: NormalizedTx['kind'] =
-    t === 'deposit'
-      ? 'deposit'
-      : t === 'refund'
-      ? 'refund'
-      : t === 'withdrawal'
-      ? 'withdrawal'
-      : 'purchase';
-
-  return {
-    id: item._id || item.id || item.reference || `api-tx-${index}`,
-    kind,
-    amount: Number(item.amount || 0),
-    status: normalizeStatus(item.status),
-    reference: item.reference || '',
-    description: item.description || '',
-    gateway: item.gateway,
-    network: detectNetworkFromText(item.relatedPurchase?.network, item.description),
-    phoneNumber: extractPhoneFromDescription(item.description, item.relatedPurchase?.phoneNumber),
-    capacityGb: item.relatedPurchase?.capacity,
-    createdAt: item.createdAt,
-  };
-}
-
-function normalizeLocalTx(tx: TransactionRecord): NormalizedTx {
+function normalizeLocalTx(
+  tx: TransactionRecord,
+  orderLookup: Map<string, OrderRecord>
+): NormalizedTx {
   const kind: NormalizedTx['kind'] =
     tx.type === 'deposit'
       ? 'deposit'
@@ -132,16 +102,22 @@ function normalizeLocalTx(tx: TransactionRecord): NormalizedTx {
       ? 'withdrawal'
       : 'purchase';
 
+  const matchedOrder = tx.reference ? orderLookup.get(tx.reference.trim().toLowerCase()) : undefined;
+
   return {
     id: tx.id,
     kind,
     amount: Number(tx.amount || 0),
-    status: 'completed',
+    status:
+      kind === 'purchase' && matchedOrder
+        ? mapOrderStatusToTxStatus(matchedOrder.status)
+        : 'completed',
     reference: tx.reference || '',
     description: tx.description || '',
     gateway: tx.method,
-    network: detectNetworkFromText(undefined, tx.description),
-    phoneNumber: extractPhoneFromDescription(tx.description),
+    network: matchedOrder?.network ?? detectNetworkFromText(undefined, tx.description),
+    phoneNumber: extractPhoneFromDescription(tx.description, matchedOrder?.recipient),
+    capacityGb: matchedOrder?.gb,
     createdAt: tx.createdAt,
   };
 }
@@ -180,8 +156,6 @@ export function CustomerTransactionsView({
   transactions,
   orders,
   balance,
-  datamartUserId = '',
-  apiConfigured = false,
   onBack,
   onRefreshAccount,
 }: CustomerTransactionsViewProps) {
@@ -190,87 +164,33 @@ export function CustomerTransactionsView({
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedId, setExpandedId] = useState<string | null>(null);
-
   const [loading, setLoading] = useState(false);
-  const [apiTxs, setApiTxs] = useState<AccountTransactionItem[]>([]);
-  const [apiPurchases, setApiPurchases] = useState<PurchaseHistoryItem[]>([]);
 
-  const loadAllLedgerData = useCallback(async () => {
-    if (!apiConfigured) return;
+  const handleRefresh = async () => {
+    if (loading) return;
     setLoading(true);
     try {
-      const firstTx = await fetchAccountTransactions(1, 100);
-      let allTxItems: AccountTransactionItem[] = [];
-
-      if (firstTx.ok && firstTx.payload.data) {
-        allTxItems = [...(firstTx.payload.data.transactions ?? [])];
-        const totalPages = firstTx.payload.data.pagination?.totalPages ?? 1;
-        if (totalPages > 1) {
-          const extraPages = await Promise.all(
-            Array.from({ length: Math.min(totalPages - 1, 9) }, (_, i) =>
-              fetchAccountTransactions(i + 2, 100).catch(() => null)
-            )
-          );
-          for (const pg of extraPages) {
-            if (pg?.ok && pg.payload.data?.transactions) {
-              allTxItems.push(...pg.payload.data.transactions);
-            }
-          }
-        }
-      }
-
-      let allPurchaseItems: PurchaseHistoryItem[] = [];
-      if (datamartUserId.trim()) {
-        const firstPur = await fetchPurchaseHistory(datamartUserId, 1, 100).catch(() => null);
-        if (firstPur?.ok && firstPur.payload.data) {
-          const d = firstPur.payload.data;
-          const items = Array.isArray(d) ? d : d.purchases ?? d.history ?? d.orders ?? [];
-          allPurchaseItems = [...items];
-          const totalPurPages = Array.isArray(d) ? 1 : d.pagination?.totalPages ?? 1;
-          if (totalPurPages > 1) {
-            const extraPur = await Promise.all(
-              Array.from({ length: Math.min(totalPurPages - 1, 9) }, (_, i) =>
-                fetchPurchaseHistory(datamartUserId, i + 2, 100).catch(() => null)
-              )
-            );
-            for (const pg of extraPur) {
-              if (pg?.ok && pg.payload.data) {
-                const pd = pg.payload.data;
-                const pItems = Array.isArray(pd)
-                  ? pd
-                  : pd.purchases ?? pd.history ?? pd.orders ?? [];
-                allPurchaseItems.push(...pItems);
-              }
-            }
-          }
-        }
-      }
-
-      setApiTxs(allTxItems);
-      setApiPurchases(allPurchaseItems);
+      await onRefreshAccount?.();
     } finally {
       setLoading(false);
     }
-  }, [apiConfigured, datamartUserId]);
-
-  useEffect(() => {
-    void loadAllLedgerData();
-  }, [loadAllLedgerData]);
-
-  const handleRefresh = async () => {
-    await Promise.all([loadAllLedgerData(), onRefreshAccount?.()]);
   };
 
-  // Merge API transactions with any local transactions not yet in API ledger
+  // Build transactions strictly from this user's own wallet ledger
   const mergedTransactions = useMemo<NormalizedTx[]>(() => {
+    const orderLookup = new Map<string, OrderRecord>();
+    for (const order of orders) {
+      if (order.orderReference) {
+        orderLookup.set(order.orderReference.trim().toLowerCase(), order);
+      }
+      if (order.id) {
+        orderLookup.set(order.id.trim().toLowerCase(), order);
+      }
+    }
+
     const map = new Map<string, NormalizedTx>();
-    apiTxs.forEach((raw, idx) => {
-      const norm = normalizeApiTx(raw, idx);
-      const key = (norm.reference || norm.id).toLowerCase();
-      map.set(key, norm);
-    });
     for (const local of transactions) {
-      const norm = normalizeLocalTx(local);
+      const norm = normalizeLocalTx(local, orderLookup);
       const key = (norm.reference || norm.id).toLowerCase();
       if (!map.has(key)) {
         map.set(key, norm);
@@ -279,9 +199,9 @@ export function CustomerTransactionsView({
     return Array.from(map.values()).sort(
       (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
     );
-  }, [apiTxs, transactions]);
+  }, [transactions, orders]);
 
-  // Compute exact account summary stats matching the DataMart ledger
+  // Compute account summary stats strictly from this user's own ledger and orders
   const stats = useMemo(() => {
     const completedDeposits = mergedTransactions.filter(
       (t) => t.kind === 'deposit' && t.status === 'completed'
@@ -293,7 +213,6 @@ export function CustomerTransactionsView({
     const refundsList = mergedTransactions.filter((t) => t.kind === 'refund');
     const refundsTotal = Number(refundsList.reduce((s, t) => s + t.amount, 0).toFixed(2));
 
-    // Order breakdown by status from full purchase history (falls back to merged purchase txns)
     const statusBuckets: Record<
       'Completed' | 'Processing' | 'Pending' | 'Refunded' | 'Failed',
       { count: number; total: number }
@@ -305,28 +224,7 @@ export function CustomerTransactionsView({
       Failed: { count: 0, total: 0 },
     };
 
-    if (apiPurchases.length > 0) {
-      for (const p of apiPurchases) {
-        const rawSt = String(p.orderStatus ?? p.status ?? '').toLowerCase();
-        const amt = Number(p.price ?? p.amount ?? 0);
-        if (rawSt === 'completed' || rawSt === 'delivered') {
-          statusBuckets.Completed.count += 1;
-          statusBuckets.Completed.total += amt;
-        } else if (rawSt === 'refunded') {
-          statusBuckets.Refunded.count += 1;
-          statusBuckets.Refunded.total += amt;
-        } else if (rawSt === 'processing') {
-          statusBuckets.Processing.count += 1;
-          statusBuckets.Processing.total += amt;
-        } else if (rawSt === 'pending' || rawSt === 'waiting') {
-          statusBuckets.Pending.count += 1;
-          statusBuckets.Pending.total += amt;
-        } else if (rawSt === 'failed') {
-          statusBuckets.Failed.count += 1;
-          statusBuckets.Failed.total += amt;
-        }
-      }
-    } else if (orders.length > 0) {
+    if (orders.length > 0) {
       for (const o of orders) {
         const amt = Number(o.amount || 0);
         if (o.status === 'Completed' || o.status === 'Delivered') {
@@ -338,30 +236,24 @@ export function CustomerTransactionsView({
         } else if (o.status === 'Processing') {
           statusBuckets.Processing.count += 1;
           statusBuckets.Processing.total += amt;
-        } else if (o.status === 'Pending' || o.status === 'Waiting') {
+        } else if (o.status === 'Pending' || o.status === 'Waiting' || o.status === 'Paused') {
           statusBuckets.Pending.count += 1;
           statusBuckets.Pending.total += amt;
-        } else if (o.status === 'Failed') {
+        } else if (o.status === 'Failed' || o.status === 'Cancelled') {
           statusBuckets.Failed.count += 1;
           statusBuckets.Failed.total += amt;
         }
       }
-    } else {
-      const purchaseTxs = mergedTransactions.filter((t) => t.kind === 'purchase');
-      for (const p of purchaseTxs) {
-        if (p.status === 'refunded') {
-          statusBuckets.Refunded.count += 1;
-          statusBuckets.Refunded.total += p.amount;
-        } else {
-          statusBuckets.Completed.count += 1;
-          statusBuckets.Completed.total += p.amount;
-        }
-      }
     }
 
-    const spentTotal = Number(statusBuckets.Completed.total.toFixed(2));
-    const spentOrdersCount = statusBuckets.Completed.count;
-    const expectedBalance = Number((depositedTotal - spentTotal + refundsTotal).toFixed(2));
+    const walletSpendTxs = mergedTransactions.filter(
+      (t) => t.kind === 'purchase' || t.kind === 'withdrawal'
+    );
+    const spentTotal = Number(walletSpendTxs.reduce((s, t) => s + t.amount, 0).toFixed(2));
+    const spentOrdersCount = mergedTransactions.filter((t) => t.kind === 'purchase').length;
+    const expectedBalance = Number(
+      Math.max(0, depositedTotal - spentTotal + refundsTotal).toFixed(2)
+    );
     const actualBalance = Number(balance.toFixed(2));
 
     return {
@@ -375,7 +267,7 @@ export function CustomerTransactionsView({
       expectedBalance,
       actualBalance,
     };
-  }, [mergedTransactions, apiPurchases, orders, balance]);
+  }, [mergedTransactions, orders, balance]);
 
   const visibleList = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
