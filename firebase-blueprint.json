@@ -169,6 +169,25 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "title", "message", "createdBy", "createdAtIso", "createdAtMs", "updatedAt"]
+    },
+    "VerifiedNumber": {
+      "title": "VerifiedNumber",
+      "description": "Admin-verified or delivered Ghanaian recipient phone number entry",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "phone": { "type": "string", "pattern": "^0\\d{9}$", "maxLength": 10 },
+        "network": { "type": "string", "enum": ["MTN", "ATigo", "Telecel"] },
+        "verifiedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "source": { "type": "string", "enum": ["admin", "delivered"] },
+        "note": { "type": "string", "maxLength": 240 },
+        "customerName": { "type": "string", "maxLength": 100 },
+        "lastPlan": { "type": "string", "maxLength": 60 },
+        "verifiedAtIso": { "type": "string", "maxLength": 40 },
+        "verifiedAtMs": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "phone", "network", "verifiedBy", "source", "verifiedAtIso", "verifiedAtMs", "updatedAt"]
     }
   },
   "firestore": {
@@ -211,6 +230,10 @@
     "/notifications/{notificationId}": {
       "schema": { "$ref": "#/entities/BroadcastNotification" },
       "description": "Admin-posted broadcast notifications shown in real time to all signed-in accounts"
+    },
+    "/verifiedNumbers/{entryId}": {
+      "schema": { "$ref": "#/entities/VerifiedNumber" },
+      "description": "Admin-verified customer recipient phone numbers directory"
     }
   }
 }

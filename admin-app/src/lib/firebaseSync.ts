@@ -1015,6 +1015,41 @@ export async function clearSupportThreadInFirebase(
   }
 }
 
+async function deleteSubcollectionDocs(pathSegments: [string, ...string[]]): Promise<void> {
+  const colRef = collection(db, ...pathSegments);
+  while (true) {
+    const snap = await getDocs(query(colRef, limit(400)));
+    if (snap.empty) break;
+    const batch = writeBatch(db);
+    for (const itemDoc of snap.docs) {
+      batch.delete(itemDoc.ref);
+    }
+    await batch.commit();
+    if (snap.docs.length < 400) break;
+  }
+}
+
+export async function deleteFirebaseAccount(accountId: string): Promise<FirebaseOpResult> {
+  const safeId = sanitizeDocId(accountId);
+  if (!auth.currentUser || !safeId) {
+    return { ok: false, error: 'Invalid account ID.' };
+  }
+  try {
+    await deleteSubcollectionDocs(['users', safeId, 'orders']);
+    await deleteSubcollectionDocs(['users', safeId, 'transactions']);
+    await deleteSubcollectionDocs(['supportThreads', safeId, 'messages']).catch(() => undefined);
+    await deleteDoc(doc(db, 'supportThreads', safeId)).catch(() => undefined);
+    await deleteDoc(doc(db, 'users', safeId));
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      permissionDenied: isPermissionDeniedError(err),
+      error: formatFsError(err, 'Could not delete account from Firebase.'),
+    };
+  }
+}
+
 export async function loadAllFirebaseAccounts(): Promise<
   FirebaseOpResult<FirebaseAdminAccountSummary[]>
 > {

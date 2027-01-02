@@ -17,8 +17,15 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function isBootstrappedAdmin() {
+      return isSignedIn()
+        && request.auth.token.email == 'bentumbenedict1@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
     function isAdmin() {
-      return isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+      return isBootstrappedAdmin()
+        || (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
     }
 
     function incoming() {
@@ -32,12 +39,13 @@ service cloud.firestore {
     function isValidUserSettings(data, userId) {
       return data.keys().hasAll(['ownerId', 'name', 'greetingStyle', 'theme', 'updatedAt'])
         && data.keys().hasOnly(['ownerId', 'name', 'email', 'phone', 'greetingStyle', 'theme', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
         && data.ownerId == userId
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
         && (!('email' in data) || (data.email is string && data.email.size() <= 160))
         && (!('phone' in data) || (data.phone is string && data.phone.size() <= 15))
-        && data.greetingStyle in ['twi', 'english']
-        && data.theme in ['gold', 'pink', 'rose', 'crimson', 'orange', 'purple', 'indigo', 'ocean', 'cyan', 'teal', 'emerald', 'lime']
+        && data.greetingStyle is string && data.greetingStyle in ['twi', 'english']
+        && data.theme is string && data.theme in ['gold', 'pink', 'rose', 'crimson', 'orange', 'purple', 'indigo', 'ocean', 'cyan', 'teal', 'emerald', 'lime']
         && data.updatedAt == request.time;
     }
 
@@ -48,14 +56,15 @@ service cloud.firestore {
           'status', 'source', 'orderReference', 'purchaseId', 'transactionReference',
           'paystackReference', 'createdAtIso', 'updatedAtIso', 'createdAtMs', 'updatedAt'
         ])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
         && data.ownerId == userId
         && data.orderId is string && data.orderId.size() >= 1 && data.orderId.size() <= 120
-        && data.network in ['MTN', 'ATigo', 'Telecel', 'Checkers']
+        && data.network is string && data.network in ['MTN', 'ATigo', 'Telecel', 'Checkers']
         && (!('planLabel' in data) || (data.planLabel is string && data.planLabel.size() <= 60))
         && data.recipient is string && data.recipient.size() >= 1 && data.recipient.size() <= 24
         && (!('gb' in data) || (data.gb is number && data.gb >= 0 && data.gb <= 1000))
         && data.amount is number && data.amount >= 0 && data.amount <= 100000
-        && data.status in ['Pending', 'Processing', 'Waiting', 'Delivered', 'Completed', 'Failed', 'Refunded', 'Cancelled']
+        && data.status is string && data.status in ['Pending', 'Processing', 'Waiting', 'Delivered', 'Completed', 'Failed', 'Refunded', 'Cancelled']
         && (!('source' in data) || (data.source is string && data.source.size() <= 24))
         && (!('orderReference' in data) || (data.orderReference is string && data.orderReference.size() <= 120))
         && (!('purchaseId' in data) || (data.purchaseId is string && data.purchaseId.size() <= 120))
@@ -73,9 +82,10 @@ service cloud.firestore {
           'ownerId', 'txId', 'type', 'method', 'description', 'amount',
           'balanceAfter', 'reference', 'createdAtIso', 'createdAtMs', 'updatedAt'
         ])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
         && data.ownerId == userId
         && data.txId is string && data.txId.size() >= 1 && data.txId.size() <= 120
-        && data.type in ['deposit', 'order', 'refund', 'withdrawal']
+        && data.type is string && data.type in ['deposit', 'order', 'refund', 'withdrawal']
         && (!('method' in data) || (data.method is string && data.method.size() <= 60))
         && (!('description' in data) || (data.description is string && data.description.size() <= 200))
         && data.amount is number && data.amount >= 0 && data.amount <= 100000
@@ -91,6 +101,7 @@ service cloud.firestore {
         && data.keys().hasOnly(['bundlePrices', 'checkerPrices', 'updatedBy', 'updatedAt'])
         && data.bundlePrices is map && data.bundlePrices.size() <= 150
         && data.checkerPrices is map && data.checkerPrices.size() <= 50
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128
         && data.updatedBy == request.auth.uid
         && data.updatedAt == request.time;
     }
@@ -102,6 +113,7 @@ service cloud.firestore {
         && data.ATigo is bool
         && data.Telecel is bool
         && (!('updatedAtIso' in data) || (data.updatedAtIso is string && data.updatedAtIso.size() <= 40))
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128
         && data.updatedBy == request.auth.uid
         && data.updatedAt == request.time;
     }
@@ -112,8 +124,10 @@ service cloud.firestore {
         && data.username is string && data.username.size() >= 2 && data.username.size() <= 64
         && data.salt is string && data.salt.size() >= 16 && data.salt.size() <= 128
         && data.passwordHash is string && data.passwordHash.size() >= 32 && data.passwordHash.size() <= 256
-        && data.hashAlgo == 'pbkdf2-sha256'
+        && data.hashAlgo is string && data.hashAlgo == 'pbkdf2-sha256'
         && data.securityQuestions is list && data.securityQuestions.size() <= 5
+        && (data.securityQuestions.size() == 0 || data.securityQuestions[0] is map)
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128
         && data.updatedBy == request.auth.uid
         && data.updatedAtIso is string && data.updatedAtIso.size() <= 40
         && data.updatedAt == request.time;
@@ -125,13 +139,15 @@ service cloud.firestore {
           'accountId', 'ownerId', 'name', 'email', 'phone', 'lastMessage',
           'lastSender', 'unreadForAdmin', 'messageCount', 'createdAtIso', 'updatedAtIso', 'updatedAt'
         ])
+        && data.accountId is string && data.accountId.size() >= 1 && data.accountId.size() <= 128
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
         && data.accountId == accountId
         && data.ownerId == accountId
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
         && (!('email' in data) || (data.email is string && data.email.size() <= 160))
         && (!('phone' in data) || (data.phone is string && data.phone.size() <= 24))
         && data.lastMessage is string && data.lastMessage.size() <= 1000
-        && data.lastSender in ['user', 'admin']
+        && data.lastSender is string && data.lastSender in ['user', 'admin']
         && data.unreadForAdmin is number && data.unreadForAdmin >= 0 && data.unreadForAdmin <= 10000
         && data.messageCount is number && data.messageCount >= 0 && data.messageCount <= 100000
         && (!('createdAtIso' in data) || (data.createdAtIso is string && data.createdAtIso.size() <= 40))
@@ -143,8 +159,10 @@ service cloud.firestore {
       return data.keys().hasAll(['messageId', 'accountId', 'sender', 'senderUid', 'text', 'createdAtIso', 'createdAtMs', 'updatedAt'])
         && data.keys().hasOnly(['messageId', 'accountId', 'sender', 'senderUid', 'text', 'createdAtIso', 'createdAtMs', 'updatedAt'])
         && data.messageId is string && data.messageId.size() >= 1 && data.messageId.size() <= 120
+        && data.accountId is string && data.accountId.size() >= 1 && data.accountId.size() <= 128
         && data.accountId == accountId
-        && data.sender in ['user', 'admin']
+        && data.sender is string && data.sender in ['user', 'admin']
+        && data.senderUid is string && data.senderUid.size() >= 1 && data.senderUid.size() <= 128
         && data.senderUid == request.auth.uid
         && data.text is string && data.text.size() >= 1 && data.text.size() <= 1500
         && data.createdAtIso is string && data.createdAtIso.size() <= 40
@@ -155,9 +173,11 @@ service cloud.firestore {
     function isValidBroadcastNotification(data, notificationId) {
       return data.keys().hasAll(['id', 'title', 'message', 'createdBy', 'createdAtIso', 'createdAtMs', 'updatedAt'])
         && data.keys().hasOnly(['id', 'title', 'message', 'createdBy', 'createdAtIso', 'createdAtMs', 'updatedAt'])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 120
         && data.id == notificationId
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
         && data.message is string && data.message.size() >= 1 && data.message.size() <= 1500
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
         && data.createdBy == request.auth.uid
         && data.createdAtIso is string && data.createdAtIso.size() >= 1 && data.createdAtIso.size() <= 40
         && data.createdAtMs is number && data.createdAtMs > 0
@@ -170,11 +190,13 @@ service cloud.firestore {
           'id', 'phone', 'network', 'verifiedBy', 'source', 'note',
           'customerName', 'lastPlan', 'verifiedAtIso', 'verifiedAtMs', 'updatedAt'
         ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 64
         && data.id == entryId
-        && data.phone is string && data.phone.matches('^0\\d{9}$')
-        && data.network in ['MTN', 'ATigo', 'Telecel']
+        && data.phone is string && data.phone.size() == 10 && data.phone.matches('^0\\d{9}$')
+        && data.network is string && data.network in ['MTN', 'ATigo', 'Telecel']
+        && data.verifiedBy is string && data.verifiedBy.size() >= 1 && data.verifiedBy.size() <= 128
         && data.verifiedBy == request.auth.uid
-        && data.source in ['admin', 'delivered']
+        && data.source is string && data.source in ['admin', 'delivered']
         && (!('note' in data) || (data.note is string && data.note.size() <= 240))
         && (!('customerName' in data) || (data.customerName is string && data.customerName.size() <= 100))
         && (!('lastPlan' in data) || (data.lastPlan is string && data.lastPlan.size() <= 60))
@@ -185,17 +207,29 @@ service cloud.firestore {
 
     // Admin roster: managed exclusively in Firebase Console (never writable from clients)
     match /admins/{uid} {
-      allow get: if isValidId(uid) && isOwner(uid);
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
       allow list, create, update, delete: if false;
     }
 
     // Global regulated pricing & network availability (public read) and admin auth config (admin-only read/write)
     match /appConfig/{docId} {
-      allow get: if docId == 'pricing' || docId == 'availability' || (docId == 'adminAuth' && isAdmin());
-      allow create, update: if isAdmin() && (
+      allow get: if isValidId(docId) && (docId == 'pricing' || docId == 'availability' || (docId == 'adminAuth' && isAdmin()));
+      allow list, delete: if false;
+      allow create: if isValidId(docId) && isAdmin() && (
         (docId == 'pricing' && isValidPricingConfig(incoming()))
         || (docId == 'availability' && isValidAvailabilityConfig(incoming()))
         || (docId == 'adminAuth' && isValidAdminAuthConfig(incoming()))
+      );
+      allow update: if isValidId(docId) && isAdmin() && (
+        (docId == 'pricing'
+          && isValidPricingConfig(incoming())
+          && incoming().diff(existing()).affectedKeys().hasOnly(['bundlePrices', 'checkerPrices', 'updatedBy', 'updatedAt']))
+        || (docId == 'availability'
+          && isValidAvailabilityConfig(incoming())
+          && incoming().diff(existing()).affectedKeys().hasOnly(['MTN', 'ATigo', 'Telecel', 'updatedBy', 'updatedAtIso', 'updatedAt']))
+        || (docId == 'adminAuth'
+          && isValidAdminAuthConfig(incoming())
+          && incoming().diff(existing()).affectedKeys().hasOnly(['username', 'salt', 'passwordHash', 'hashAlgo', 'securityQuestions', 'updatedBy', 'updatedAtIso', 'updatedAt']))
       );
     }
 
@@ -211,6 +245,7 @@ service cloud.firestore {
         && incoming().ownerId == existing().ownerId
         && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
         && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'phone', 'greetingStyle', 'theme', 'updatedAt']);
+      allow delete: if isValidId(userId) && isAdmin();
 
       match /orders/{orderDocId} {
         allow get: if isValidId(userId) && isValidId(orderDocId) && (isOwner(userId) || isAdmin());
@@ -220,19 +255,26 @@ service cloud.firestore {
         );
         allow create: if isValidId(userId) && isValidId(orderDocId) && isOwner(userId)
           && isValidUserOrder(incoming(), userId);
-        allow update: if isValidId(userId) && isValidId(orderDocId) && (
-          (isOwner(userId)
-            && isValidUserOrder(incoming(), userId)
-            && incoming().ownerId == existing().ownerId
-            && incoming().orderId == existing().orderId
-            && incoming().createdAtMs == existing().createdAtMs)
-          || (isAdmin()
-            && isValidUserOrder(incoming(), userId)
-            && incoming().ownerId == existing().ownerId
-            && incoming().orderId == existing().orderId
-            && incoming().createdAtMs == existing().createdAtMs
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAtIso', 'updatedAt']))
-        );
+        allow update: if isValidId(userId) && isValidId(orderDocId)
+          && isValidUserOrder(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().orderId == existing().orderId
+          && incoming().createdAtMs == existing().createdAtMs
+          && (
+            (isOwner(userId)
+              && (!(existing().status in ['Delivered', 'Completed', 'Refunded', 'Cancelled'])
+                || incoming().status == existing().status)
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'network', 'planLabel', 'recipient', 'gb', 'amount', 'status', 'source',
+                'orderReference', 'purchaseId', 'transactionReference', 'paystackReference',
+                'createdAtIso', 'updatedAtIso', 'updatedAt'
+              ]))
+            || (isAdmin()
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'purchaseId', 'source', 'updatedAtIso', 'updatedAt'
+              ]))
+          );
+        allow delete: if isValidId(userId) && isValidId(orderDocId) && isAdmin();
       }
 
       match /transactions/{txDocId} {
@@ -247,7 +289,12 @@ service cloud.firestore {
           && isValidUserTransaction(incoming(), userId)
           && incoming().ownerId == existing().ownerId
           && incoming().txId == existing().txId
-          && incoming().createdAtMs == existing().createdAtMs;
+          && incoming().createdAtMs == existing().createdAtMs
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'type', 'method', 'description', 'amount', 'balanceAfter',
+            'reference', 'createdAtIso', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(txDocId) && isAdmin();
       }
     }
 
@@ -263,6 +310,7 @@ service cloud.firestore {
       allow update: if isValidId(accountId) && isValidSupportThread(incoming(), accountId)
         && incoming().accountId == existing().accountId
         && incoming().ownerId == existing().ownerId
+        && (!('createdAtIso' in existing()) || incoming().createdAtIso == existing().createdAtIso)
         && (
           (isOwner(accountId)
             && incoming().lastSender == 'user'
@@ -289,23 +337,37 @@ service cloud.firestore {
             (isOwner(accountId) && incoming().sender == 'user')
             || (isAdmin() && incoming().sender == 'admin')
           );
+        allow update: if false;
         allow delete: if isValidId(accountId) && isValidId(messageId) && isAdmin();
       }
     }
 
     // Admin-posted broadcast notifications: readable by every signed-in user, writable only by admins
     match /notifications/{notificationId} {
-      allow get, list: if isSignedIn();
+      allow get: if isValidId(notificationId) && isSignedIn();
+      allow list: if isSignedIn();
       allow create: if isValidId(notificationId)
         && isAdmin()
         && isValidBroadcastNotification(incoming(), notificationId);
+      allow update: if false;
       allow delete: if isValidId(notificationId) && isAdmin();
     }
 
     // Admin verified phone numbers directory (admin-only read/write)
     match /verifiedNumbers/{entryId} {
-      allow get, list: if isValidId(entryId) && isAdmin();
-      allow create, update: if isValidId(entryId) && isAdmin() && isValidVerifiedNumber(incoming(), entryId);
+      allow get: if isValidId(entryId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(entryId)
+        && isAdmin()
+        && isValidVerifiedNumber(incoming(), entryId);
+      allow update: if isValidId(entryId)
+        && isAdmin()
+        && isValidVerifiedNumber(incoming(), entryId)
+        && incoming().id == existing().id
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'phone', 'network', 'verifiedBy', 'source', 'note',
+          'customerName', 'lastPlan', 'verifiedAtIso', 'verifiedAtMs', 'updatedAt'
+        ]);
       allow delete: if isValidId(entryId) && isAdmin();
     }
   }

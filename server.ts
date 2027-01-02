@@ -5047,6 +5047,25 @@ app.get('/api/admin/accounts/:accountId', requireAdmin, (req, res) => {
   });
 });
 
+// Admin: permanently delete an account and its chat messages from server store
+app.delete('/api/admin/accounts/:accountId', requireAdmin, (req, res) => {
+  const accountId = sanitizeAccountId(req.params.accountId);
+  if (!accountId) {
+    res.status(400).json({ status: 'error', message: 'Invalid account ID.' });
+    return;
+  }
+  const existed = Boolean(adminStore.accounts[accountId] || adminStore.messages[accountId]);
+  delete adminStore.accounts[accountId];
+  delete adminStore.messages[accountId];
+  if (existed) {
+    saveAdminStore();
+  }
+  res.json({
+    status: 'success',
+    data: { accountId, deleted: true },
+  });
+});
+
 // Admin: manually override an order's status
 app.patch('/api/admin/accounts/:accountId/orders/:orderId/status', requireAdmin, (req, res) => {
   const accountId = sanitizeAccountId(req.params.accountId);
