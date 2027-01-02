@@ -409,6 +409,33 @@ export default function App() {
     () => readPageFromHash() ?? 'dashboard'
   );
 
+  const scrollToPageTop = () => {
+    const startY =
+      window.scrollY ||
+      document.documentElement.scrollTop ||
+      document.body.scrollTop ||
+      0;
+    try {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch {
+      window.scrollTo(0, 0);
+    }
+    if (startY > 10) {
+      window.setTimeout(() => {
+        const currentY =
+          window.scrollY ||
+          document.documentElement.scrollTop ||
+          document.body.scrollTop ||
+          0;
+        if (currentY >= startY * 0.85) {
+          window.scrollTo(0, 0);
+          document.documentElement.scrollTop = 0;
+          document.body.scrollTop = 0;
+        }
+      }, 260);
+    }
+  };
+
   const navigateToView = (view: ActiveView) => {
     setActiveView(view);
     if (isHashPage(view)) {
@@ -419,14 +446,24 @@ export default function App() {
     } else if (readPageFromHash()) {
       window.history.pushState(null, '', `${window.location.pathname}${window.location.search}`);
     }
+    window.requestAnimationFrame(() => {
+      scrollToPageTop();
+    });
   };
+
+  useEffect(() => {
+    const rafId = window.requestAnimationFrame(() => {
+      scrollToPageTop();
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [activeView]);
 
   useEffect(() => {
     const syncFromHash = () => {
       const hashPage = readPageFromHash();
       if (hashPage) {
         setActiveView(hashPage);
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+        window.requestAnimationFrame(() => scrollToPageTop());
       } else {
         setActiveView((prev) => (isHashPage(prev) ? 'dashboard' : prev));
       }
@@ -2713,6 +2750,7 @@ export default function App() {
             onOpenDeposit={() => openDepositPage()}
             depositsFrozen={depositsFrozen}
             onOpenHelp={() => setHelpOpen(true)}
+            onOpenInfoPolicies={() => navigateToView('terms')}
             onRefreshAccount={refreshLiveAccountData}
             onCustomerOrderFulfilled={handleCustomerOrderFulfilled}
             onViewOrders={(info) => {
@@ -2745,6 +2783,7 @@ export default function App() {
             onOpenDeposit={() => openDepositPage()}
             depositsFrozen={depositsFrozen}
             onOpenHelp={() => setHelpOpen(true)}
+            onOpenInfoPolicies={() => navigateToView('terms')}
             onRefreshAccount={refreshLiveAccountData}
             onCustomerOrderFulfilled={handleCustomerOrderFulfilled}
             onViewOrders={(info) => {
@@ -2777,6 +2816,7 @@ export default function App() {
             onOpenDeposit={() => openDepositPage()}
             depositsFrozen={depositsFrozen}
             onOpenHelp={() => setHelpOpen(true)}
+            onOpenInfoPolicies={() => navigateToView('terms')}
             onRefreshAccount={refreshLiveAccountData}
             onCustomerOrderFulfilled={handleCustomerOrderFulfilled}
             onViewOrders={(info) => {

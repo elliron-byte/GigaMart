@@ -27,7 +27,10 @@ import {
 } from '../lib/datamartApi';
 import { InlineBundleDropdown } from './InlineBundleDropdown';
 import { BundlePaymentModal } from './BundlePaymentModal';
-import { computeDeliveryDurationLabel } from '../lib/deliveryDuration';
+import {
+  computeDeliveryDurationLabel,
+  formatTrackerHeadline,
+} from '../lib/deliveryDuration';
 import { NetworkMaintenanceNotice } from './NetworkMaintenanceNotice';
 
 interface MtnBundlesViewProps {
@@ -58,6 +61,7 @@ interface MtnBundlesViewProps {
   }>;
   onCustomerOrderFulfilled?: (summary: CustomerOrderSummary) => void;
   onViewOrders?: (info?: { paused?: boolean; message?: string }) => void;
+  onOpenInfoPolicies?: () => void;
   depositsFrozen?: boolean;
 }
 
@@ -77,6 +81,7 @@ export function MtnBundlesView({
   onSubmitOrder,
   onCustomerOrderFulfilled,
   onViewOrders,
+  onOpenInfoPolicies,
   depositsFrozen = false,
 }: MtnBundlesViewProps) {
   const [refreshing, setRefreshing] = useState(false);
@@ -488,8 +493,10 @@ export function MtnBundlesView({
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div>
             <p className="text-[13.5px] sm:text-[14.5px] font-bold text-[#22c55e]">
-              {trackerData?.message ||
-                'MTN delivering fast right now — new orders arriving within minutes.'}
+              {formatTrackerHeadline(
+                trackerData?.message,
+                'MTN delivering fast right now — new orders arriving within minutes.'
+              )}
             </p>
             <button
               type="button"
@@ -558,14 +565,6 @@ export function MtnBundlesView({
               );
             })()}
 
-            {trackerData.checkingNow?.summary && (
-              <div className="rounded-lg bg-[#06181a]/90 border border-blue-500/15 px-3.5 py-2.5 flex items-start justify-between gap-3">
-                <p className="text-[12px] font-semibold text-[#93c5fd] font-mono whitespace-normal break-words leading-relaxed">
-                  {trackerData.checkingNow.summary}
-                </p>
-              </div>
-            )}
-
             {trackerData.yourOrders?.inCurrentBatch &&
               trackerData.yourOrders.inCurrentBatch.length > 0 && (
                 <div className="rounded-lg bg-[#06181a]/90 border border-white/[0.08] px-3.5 py-2.5 space-y-2">
@@ -629,6 +628,18 @@ export function MtnBundlesView({
         >
           Details
         </button>
+        {onOpenInfoPolicies && (
+          <>
+            {' · '}
+            <button
+              type="button"
+              onClick={onOpenInfoPolicies}
+              className="underline font-bold text-rose-100 hover:text-white cursor-pointer"
+            >
+              Info &amp; Policies
+            </button>
+          </>
+        )}
       </div>
 
       {/* 6. Bright Yellow MTN Bundle Cards Grid with Inline Dropdown */}
@@ -753,6 +764,20 @@ export function MtnBundlesView({
           balance={balance}
           defaultEmail={defaultEmail}
           paystackConfigured={paystackConfigured}
+          trackerDurationLabel={
+            computeDeliveryDurationLabel(
+              trackerData?.lastDelivered?.summary,
+              trackerData?.lastDelivered?.duration
+            ) ??
+            computeDeliveryDurationLabel(
+              trackerData?.fastLane?.summary,
+              trackerData?.fastLane?.duration
+            ) ??
+            computeDeliveryDurationLabel(
+              trackerData?.standardQueue?.summary,
+              trackerData?.standardQueue?.duration
+            )
+          }
           onClose={() => setPaymentTarget(null)}
           onOpenDeposit={onOpenDeposit}
           onDirectOwnerOrder={onSubmitOrder}
@@ -794,7 +819,19 @@ export function MtnBundlesView({
                 ? 'During peak network hours or carrier maintenance, orders move from the fast lane (2–5 min) into the standard queue (10–25 min). Please avoid placing duplicate orders while processing—same-size orders to the same number within 10 minutes are flagged and paused.'
                 : 'Delivery times vary depending on network load. Double-check recipient numbers carefully—wrong numbers cannot be refunded once dispatched. Ordering the same network, data package size, and recipient number again within 10 minutes will be automatically flagged as a duplicate and paused before processing.'}
             </p>
-            <div className="mt-4 flex justify-end">
+            <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
+              {onOpenInfoPolicies && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInfoModal(null);
+                    onOpenInfoPolicies();
+                  }}
+                  className="px-4 py-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] border border-white/10 text-white text-xs font-bold cursor-pointer"
+                >
+                  Info &amp; Policies
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setInfoModal(null)}

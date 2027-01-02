@@ -6,6 +6,7 @@ import {
   HelpCircle,
   X,
   Clock,
+  Loader2,
 } from 'lucide-react';
 import { BundlePlan, NetworkServiceStatus } from '../types';
 import { BUNDLE_PLANS, NETWORK_META } from '../data/catalog';
@@ -19,7 +20,10 @@ import {
 import { InlineBundleDropdown } from './InlineBundleDropdown';
 import { BundlePaymentModal } from './BundlePaymentModal';
 import { NetworkMaintenanceNotice } from './NetworkMaintenanceNotice';
-import { computeDeliveryDurationLabel } from '../lib/deliveryDuration';
+import {
+  computeDeliveryDurationLabel,
+  formatTrackerHeadline,
+} from '../lib/deliveryDuration';
 
 interface TelecelBundlesViewProps {
   balance: number;
@@ -49,6 +53,7 @@ interface TelecelBundlesViewProps {
   }>;
   onCustomerOrderFulfilled?: (summary: CustomerOrderSummary) => void;
   onViewOrders?: (info?: { paused?: boolean; message?: string }) => void;
+  onOpenInfoPolicies?: () => void;
   depositsFrozen?: boolean;
 }
 
@@ -68,6 +73,7 @@ export function TelecelBundlesView({
   onSubmitOrder,
   onCustomerOrderFulfilled,
   onViewOrders,
+  onOpenInfoPolicies,
   depositsFrozen = false,
 }: TelecelBundlesViewProps) {
   const [refreshing, setRefreshing] = useState(false);
@@ -77,6 +83,8 @@ export function TelecelBundlesView({
     null
   );
   const [trackerData, setTrackerData] = useState<DeliveryTrackerData | null>(null);
+  const [trackerLoading, setTrackerLoading] = useState(true);
+  const [trackerError, setTrackerError] = useState<string | null>(null);
   const isMaintenance = serviceStatus?.status === 'maintenance';
   const isOutOfStockNet = serviceStatus?.status === 'out_of_stock';
   const isNetworkBlocked = isMaintenance || isOutOfStockNet;
@@ -124,28 +132,29 @@ export function TelecelBundlesView({
   }, [plans]);
 
   const loadTracker = async () => {
-    if (!apiConfigured) return;
     try {
       const res = await fetchDeliveryTracker();
       if (res.ok && res.payload.data) {
         setTrackerData(res.payload.data);
+        setTrackerError(null);
+      } else if (res.payload.code === 'MISSING_API_KEY') {
+        setTrackerError('Live delivery tracker is temporarily offline.');
+      } else if (!res.ok) {
+        setTrackerError(res.payload.message || 'Live tracker temporarily unavailable.');
       }
     } catch {
-      // Keep last known tracker state on transient errors
+      setTrackerError('Could not reach live delivery tracker.');
+    } finally {
+      setTrackerLoading(false);
     }
   };
 
   useEffect(() => {
-    if (!apiConfigured) {
-      setTrackerData(null);
-      return;
-    }
-    loadTracker();
+    void loadTracker();
     const interval = setInterval(() => {
-      if (!document.hidden) loadTracker();
+      if (!document.hidden) void loadTracker();
     }, 20000);
     return () => clearInterval(interval);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [apiConfigured]);
 
   const handleRefresh = async () => {
@@ -275,64 +284,53 @@ export function TelecelBundlesView({
         refreshing={refreshing}
       />
 
-      {/* 2. Custom Green Live Delivery Tracker Box */}
+      {/* 2. Custom Green Live Delivery Tracker Box (matched with MTN tracker) */}
       <section className="dm-keep-dark rounded-[14px] bg-[#0a2224] border border-[#00c853]/35 p-4 sm:p-5 space-y-3">
-        <div>
-          <p className="text-[13.5px] sm:text-[14.5px] font-bold text-[#22c55e]">
-            {trackerData?.message ||
-              'Telecel delivering fast right now — new orders arriving within minutes.'}
-          </p>
-          <button
-            type="button"
-            onClick={() => setInfoModal('delay')}
-            className="mt-1 inline-flex items-center gap-1 text-[12px] font-semibold text-[#60a5fa] underline underline-offset-2 hover:text-blue-300 cursor-pointer"
-          >
-            Why does my bundle sometimes delay? →
-          </button>
-          <p className="text-[11px] text-slate-400 mt-1.5">
-            By placing an order you accept these conditions.
-          </p>
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <p className="text-[13.5px] sm:text-[14.5px] font-bold text-[#22c55e]">
+              {formatTrackerHeadline(
+                trackerData?.message,
+                'Telecel delivering fast right now — new orders arriving within minutes.'
+              )}
+            </p>
+            <button
+              type="button"
+              onClick={() => setInfoModal('delay')}
+              className="mt-1 inline-flex items-center gap-1 text-[12px] font-semibold text-[#60a5fa] underline underline-offset-2 hover:text-blue-300 cursor-pointer"
+            >
+              Why does my bundle sometimes delay? →
+            </button>
+            <p className="text-[11px] text-slate-400 mt-1.5">
+              By placing an order you accept these conditions.
+            </p>
+          </div>
+
+          {trackerData?.scanner && (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#06181a] border border-white/10 text-[11px] font-bold shrink-0">
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  trackerData.scanner.active
+                    ? 'bg-[#22c55e]'
+                    : trackerData.scanner.waiting
+                    ? 'bg-[#ffc107]'
+                    : 'bg-slate-500'
+                }`}
+                aria-hidden="true"
+              />
+              <span className="text-slate-200">
+                {trackerData.scanner.active
+                  ? 'Active'
+                  : trackerData.scanner.waiting
+                  ? `Waiting${trackerData.scanner.waitSeconds ? ` · ${trackerData.scanner.waitSeconds}s` : ''}`
+                  : 'Idle'}
+              </span>
+            </span>
+          )}
         </div>
 
         {trackerData ? (
           <div className="space-y-2.5">
-            {trackerData.stats && (
-              <div className="grid grid-cols-4 gap-2">
-                <div className="rounded-lg bg-[#06181a]/90 border border-[#00c853]/15 px-2 py-2 text-center">
-                  <span className="block text-[15px] font-extrabold text-[#34d399] tabular-nums leading-none">
-                    {trackerData.stats.delivered}
-                  </span>
-                  <span className="block text-[9.5px] font-bold text-slate-400 mt-1 tracking-wide">
-                    DELIVERED
-                  </span>
-                </div>
-                <div className="rounded-lg bg-[#06181a]/90 border border-amber-500/15 px-2 py-2 text-center">
-                  <span className="block text-[15px] font-extrabold text-[#ffc107] tabular-nums leading-none">
-                    {trackerData.stats.pending}
-                  </span>
-                  <span className="block text-[9.5px] font-bold text-slate-400 mt-1 tracking-wide">
-                    PENDING
-                  </span>
-                </div>
-                <div className="rounded-lg bg-[#06181a]/90 border border-orange-500/15 px-2 py-2 text-center">
-                  <span className="block text-[15px] font-extrabold text-orange-300 tabular-nums leading-none">
-                    {trackerData.stats.partial}
-                  </span>
-                  <span className="block text-[9.5px] font-bold text-slate-400 mt-1 tracking-wide">
-                    PARTIAL
-                  </span>
-                </div>
-                <div className="rounded-lg bg-[#06181a]/90 border border-blue-500/15 px-2 py-2 text-center">
-                  <span className="block text-[15px] font-extrabold text-[#93c5fd] tabular-nums leading-none">
-                    {trackerData.stats.checked}
-                  </span>
-                  <span className="block text-[9.5px] font-bold text-slate-400 mt-1 tracking-wide">
-                    CHECKED
-                  </span>
-                </div>
-              </div>
-            )}
-
             {trackerData.lastDelivered?.summary && (() => {
               const durationLabel = computeDeliveryDurationLabel(
                 trackerData.lastDelivered.summary,
@@ -346,10 +344,10 @@ export function TelecelBundlesView({
                       <span>Delivery time: {durationLabel}</span>
                     </div>
                   )}
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="min-w-0">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
                       <p className="text-[12.5px] font-bold text-[#34d399]">Last delivered</p>
-                      <p className="text-[11px] text-[#34d399]/80 font-mono mt-0.5 truncate sm:whitespace-normal">
+                      <p className="text-[11.5px] text-[#34d399]/85 font-mono mt-0.5 whitespace-normal break-words leading-relaxed">
                         {trackerData.lastDelivered.summary}
                       </p>
                     </div>
@@ -365,48 +363,53 @@ export function TelecelBundlesView({
 
             {trackerData.yourOrders?.inCurrentBatch &&
               trackerData.yourOrders.inCurrentBatch.length > 0 && (
-                <div className="rounded-lg bg-[#06181a]/90 border border-white/[0.08] px-3.5 py-2.5 space-y-1.5">
-                  {trackerData.yourOrders.inCurrentBatch.slice(0, 4).map((item, idx) => (
-                    <div
-                      key={`${item.phone}-${idx}`}
-                      className="flex items-center justify-between gap-2 text-[11.5px]"
-                    >
-                      <span className="font-mono text-slate-200 truncate">
-                        {item.phone} · {formatNetworkCode(item.network)} {item.capacity}GB
-                      </span>
-                      <span className="font-bold text-[#34d399] shrink-0">
-                        {item.deliveryStatus}
-                      </span>
-                    </div>
-                  ))}
+                <div className="rounded-lg bg-[#06181a]/90 border border-white/[0.08] px-3.5 py-2.5 space-y-2">
+                  <p className="text-[11px] font-bold text-slate-300 uppercase tracking-wide">
+                    Your Orders in Current Batch
+                  </p>
+                  <div className="divide-y divide-white/[0.06]">
+                    {trackerData.yourOrders.inCurrentBatch.slice(0, 5).map((item, idx) => (
+                      <div
+                        key={`${item.phone}-${idx}`}
+                        className="py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11.5px]"
+                      >
+                        <div className="font-mono text-slate-200 break-words">
+                          {item.phone}{' '}
+                          <span className="text-slate-400">
+                            · {formatNetworkCode(item.network)} {item.capacity}GB
+                          </span>
+                        </div>
+                        <span className="font-bold text-[#34d399] shrink-0">
+                          {item.deliveryStatus}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
           </div>
         ) : (
-          <div className="space-y-2">
-            <div className="rounded-lg bg-[#06181a]/90 border border-[#00c853]/15 px-3.5 py-2.5 flex items-center justify-between gap-3">
-              <div>
-                <p className="text-[12.5px] font-bold text-[#34d399]">Fast lane · 2 min</p>
-                <p className="text-[11px] text-[#34d399]/75 font-mono mt-0.5">
-                  placed 21 Dec, 02:43 am → delivered 21 Dec, 02:44 am
-                </p>
-              </div>
-              <span className="px-2 py-0.5 rounded bg-[#065f46]/60 text-[#6ee7b7] font-mono text-[11px] font-bold shrink-0">
-                #658267
-              </span>
+          <div className="rounded-lg bg-[#06181a]/90 border border-[#00c853]/15 px-3.5 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-xs text-slate-300">
+              {trackerLoading ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#22c55e] shrink-0" />
+                  <span>Loading live Telecel batch &amp; scanner status...</span>
+                </>
+              ) : (
+                <span>
+                  {trackerError ||
+                    'Live Telecel batch tracker is syncing. Click Refresh to check again.'}
+                </span>
+              )}
             </div>
-
-            <div className="rounded-lg bg-[#06181a]/90 border border-blue-500/15 px-3.5 py-2.5 flex items-center justify-between gap-3">
-              <div>
-                <p className="text-[12.5px] font-bold text-[#93c5fd]">Standard queue · 3 min</p>
-                <p className="text-[11px] text-[#60a5fa]/75 font-mono mt-0.5">
-                  placed 21 Dec, 12:24 am → delivered 21 Dec, 12:27 am
-                </p>
-              </div>
-              <span className="px-2 py-0.5 rounded bg-[#1d4ed8]/60 text-blue-100 font-mono text-[11px] font-bold shrink-0">
-                #2413254
-              </span>
-            </div>
+            <button
+              type="button"
+              onClick={() => void loadTracker()}
+              className="px-2.5 py-1 rounded-lg bg-[#065f46]/50 hover:bg-[#065f46]/80 text-[#6ee7b7] text-[11px] font-bold cursor-pointer"
+            >
+              Refresh Tracker
+            </button>
           </div>
         )}
       </section>
@@ -421,6 +424,18 @@ export function TelecelBundlesView({
         >
           Details
         </button>
+        {onOpenInfoPolicies && (
+          <>
+            {' · '}
+            <button
+              type="button"
+              onClick={onOpenInfoPolicies}
+              className="underline font-bold text-rose-100 hover:text-white cursor-pointer"
+            >
+              Info &amp; Policies
+            </button>
+          </>
+        )}
       </div>
 
       {/* 4. Bright Red Telecel Bundle Cards Grid with Inline Dropdown */}
@@ -513,6 +528,20 @@ export function TelecelBundlesView({
           balance={balance}
           defaultEmail={defaultEmail}
           paystackConfigured={paystackConfigured}
+          trackerDurationLabel={
+            computeDeliveryDurationLabel(
+              trackerData?.lastDelivered?.summary,
+              trackerData?.lastDelivered?.duration
+            ) ??
+            computeDeliveryDurationLabel(
+              trackerData?.fastLane?.summary,
+              trackerData?.fastLane?.duration
+            ) ??
+            computeDeliveryDurationLabel(
+              trackerData?.standardQueue?.summary,
+              trackerData?.standardQueue?.duration
+            )
+          }
           onClose={() => setPaymentTarget(null)}
           onOpenDeposit={onOpenDeposit}
           onDirectOwnerOrder={onSubmitOrder}
@@ -554,7 +583,19 @@ export function TelecelBundlesView({
                 ? 'During busy network periods or carrier updates, Telecel deliveries may move from the fast lane (2 min) into the standard queue. Avoid placing duplicate orders while one is processing—same-size orders to the same number within 10 minutes are flagged and paused.'
                 : 'Delivery times vary depending on network load. Double-check Telecel recipient numbers before confirming—wrong numbers cannot be refunded once dispatched. Ordering the exact same data size/package to the same number again within 10 minutes will be automatically flagged as a duplicate and paused before processing.'}
             </p>
-            <div className="mt-4 flex justify-end">
+            <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
+              {onOpenInfoPolicies && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInfoModal(null);
+                    onOpenInfoPolicies();
+                  }}
+                  className="px-4 py-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] border border-white/10 text-white text-xs font-bold cursor-pointer"
+                >
+                  Info &amp; Policies
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setInfoModal(null)}

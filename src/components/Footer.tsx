@@ -19,7 +19,23 @@ export function Footer({
 }: FooterProps) {
   const navigateToTop = (view: ActiveView) => {
     onNavigate(view);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.requestAnimationFrame(() => {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+  };
+
+  const selectNetworkToTop = (network: NetworkId) => {
+    onSelectNetwork(network);
+    window.requestAnimationFrame(() => {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+  };
+
+  const openProfileToTop = () => {
+    onOpenProfile();
+    window.requestAnimationFrame(() => {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
   };
 
   return (
@@ -92,7 +108,7 @@ export function Footer({
               <li>
                 <button
                   type="button"
-                  onClick={onOpenProfile}
+                  onClick={openProfileToTop}
                   className="hover:text-white transition-colors cursor-pointer"
                 >
                   Profile
@@ -179,7 +195,7 @@ export function Footer({
               <li>
                 <button
                   type="button"
-                  onClick={() => onSelectNetwork('MTN')}
+                  onClick={() => selectNetworkToTop('MTN')}
                   className="hover:text-white transition-colors cursor-pointer"
                 >
                   MTN UP2U
@@ -188,7 +204,7 @@ export function Footer({
               <li>
                 <button
                   type="button"
-                  onClick={() => onSelectNetwork('ATigo')}
+                  onClick={() => selectNetworkToTop('ATigo')}
                   className="hover:text-white transition-colors cursor-pointer"
                 >
                   AirtelTigo iShare
@@ -197,7 +213,7 @@ export function Footer({
               <li>
                 <button
                   type="button"
-                  onClick={() => onSelectNetwork('Telecel')}
+                  onClick={() => selectNetworkToTop('Telecel')}
                   className="inline-flex items-center gap-2 hover:text-white transition-colors cursor-pointer"
                 >
                   <span>Telecel Bundle</span>

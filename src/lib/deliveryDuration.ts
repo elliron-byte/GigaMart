@@ -121,3 +121,31 @@ export function computeDeliveryDurationLabel(
 
   return extractHumanDurationFromText(text);
 }
+
+/**
+ * Strips "batches queued for delivery" / "estimated delivery 1-2 hours" phrasing
+ * from live tracker messages and falls back to the network's clean headline.
+ */
+export function formatTrackerHeadline(
+  rawMessage?: string | null,
+  fallback = 'Delivering fast right now — new orders arriving within minutes.'
+): string {
+  const clean = typeof rawMessage === 'string' ? rawMessage.trim() : '';
+  if (!clean) return fallback;
+
+  const bannedPattern =
+    /batches?\s*queued|queued\s*for\s*delivery|check\s*estimated|estimated\s*delivery|1\s*[–-]\s*2\s*(?:hr|hrs|hour|hours)/i;
+
+  if (!bannedPattern.test(clean)) {
+    return clean;
+  }
+
+  const kept = clean
+    .split(/(?:[•|\n]|(?<=[.!?])\s+|\s+[—-]\s+)/)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0 && !bannedPattern.test(part));
+
+  if (kept.length === 0) return fallback;
+  return kept.join(' — ');
+}
+

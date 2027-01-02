@@ -19,7 +19,9 @@ import {
   CustomerOrderSummary,
   initializeCustomerOrder,
   fulfillCustomerOrder,
+  fetchDeliveryTracker,
 } from '../lib/datamartApi';
+import { computeDeliveryDurationLabel } from '../lib/deliveryDuration';
 
 interface BundlePaymentModalProps {
   network: 'MTN' | 'ATigo' | 'Telecel';
@@ -45,6 +47,7 @@ interface BundlePaymentModalProps {
   }>;
   onCustomerOrderFulfilled?: (summary: CustomerOrderSummary) => void;
   onViewOrders?: (info?: { paused?: boolean; message?: string }) => void;
+  trackerDurationLabel?: string | null;
   depositsFrozen?: boolean;
 }
 
@@ -87,6 +90,7 @@ export function BundlePaymentModal({
   onDirectOwnerOrder,
   onCustomerOrderFulfilled,
   onViewOrders,
+  trackerDurationLabel = null,
   depositsFrozen = false,
 }: BundlePaymentModalProps) {
   const [step, setStep] = useState<'select' | 'confirm-momo' | 'waiting' | 'done'>('select');
@@ -99,6 +103,8 @@ export function BundlePaymentModal({
   const lastInitEmailRef = useRef<string>('');
   const failedInitEmailRef = useRef<string>('');
   const inIframe = isRunningInIframe();
+  const [liveDurationLabel, setLiveDurationLabel] = useState<string | null>(trackerDurationLabel);
+  const [trackerChecked, setTrackerChecked] = useState<boolean>(Boolean(trackerDurationLabel));
   const [doneInfo, setDoneInfo] = useState<{
     title: string;
     subtitle: string;
@@ -106,6 +112,39 @@ export function BundlePaymentModal({
     remainingBalance?: number;
     paused?: boolean;
   } | null>(null);
+
+  useEffect(() => {
+    if (trackerDurationLabel) {
+      setLiveDurationLabel(trackerDurationLabel);
+      setTrackerChecked(true);
+    }
+  }, [trackerDurationLabel]);
+
+  useEffect(() => {
+    if (network === 'ATigo') return;
+    let cancelled = false;
+    void fetchDeliveryTracker()
+      .then((res) => {
+        if (cancelled) return;
+        const d = res.ok ? res.payload.data : undefined;
+        const resolved =
+          computeDeliveryDurationLabel(d?.lastDelivered?.summary, d?.lastDelivered?.duration) ??
+          computeDeliveryDurationLabel(d?.fastLane?.summary, d?.fastLane?.duration) ??
+          computeDeliveryDurationLabel(d?.standardQueue?.summary, d?.standardQueue?.duration);
+        if (resolved) {
+          setLiveDurationLabel(resolved);
+        }
+      })
+      .catch(() => {
+        // Keep passed trackerDurationLabel on network hiccups
+      })
+      .finally(() => {
+        if (!cancelled) setTrackerChecked(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [network]);
 
   const networkDisplayName = network === 'ATigo' ? 'AirtelTigo' : network;
   const bundlePrice = Number(plan.price.toFixed(2));
@@ -156,11 +195,13 @@ export function BundlePaymentModal({
     );
 
   const estimatedDeliveryText =
-    network === 'MTN'
-      ? 'Yello portal is processing orders steadily. Estimated: 1–2 hours.'
-      : network === 'Telecel'
-      ? 'Telecel orders usually deliver quickly (2–15 minutes during active hours).'
-      : 'AirtelTigo iShare delivers almost instantly after confirmation.';
+    network === 'ATigo'
+      ? 'Instant delivery (under 1 minute).'
+      : liveDurationLabel
+      ? liveDurationLabel
+      : trackerChecked
+      ? 'A few minutes'
+      : 'Checking live delivery tracker...';
 
   const handleWalletPay = async () => {
     if (!hasEnoughBalance || submittingWallet) return;

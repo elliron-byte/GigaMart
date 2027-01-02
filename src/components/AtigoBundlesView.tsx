@@ -44,6 +44,7 @@ interface AtigoBundlesViewProps {
   }>;
   onCustomerOrderFulfilled?: (summary: CustomerOrderSummary) => void;
   onViewOrders?: (info?: { paused?: boolean; message?: string }) => void;
+  onOpenInfoPolicies?: () => void;
   depositsFrozen?: boolean;
 }
 
@@ -63,6 +64,7 @@ export function AtigoBundlesView({
   onSubmitOrder,
   onCustomerOrderFulfilled,
   onViewOrders,
+  onOpenInfoPolicies,
   depositsFrozen = false,
 }: AtigoBundlesViewProps) {
   const [refreshing, setRefreshing] = useState(false);
@@ -262,6 +264,18 @@ export function AtigoBundlesView({
         >
           Details
         </button>
+        {onOpenInfoPolicies && (
+          <>
+            {' · '}
+            <button
+              type="button"
+              onClick={onOpenInfoPolicies}
+              className="underline font-extrabold text-amber-100 hover:text-white cursor-pointer"
+            >
+              Info &amp; Policies
+            </button>
+          </>
+        )}
       </div>
 
       {/* 4. White AT iShare Bundle Cards Grid with Inline Dropdown */}
@@ -376,7 +390,19 @@ export function AtigoBundlesView({
                 ? 'AirtelTigo iShare bundles deliver instantaneously to valid AirtelTigo Ghana numbers (026, 027, 056, 057) and do not expire.'
                 : 'Always confirm the recipient balance before placing an order. In some cases SMS confirmation may not arrive immediately—have the client dial *124# or check the AT app to confirm receipt. Ordering the exact same data size/package to the same number within 10 minutes will be automatically flagged as a duplicate and paused before processing.'}
             </p>
-            <div className="mt-4 flex justify-end">
+            <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
+              {onOpenInfoPolicies && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInfoModal(null);
+                    onOpenInfoPolicies();
+                  }}
+                  className="px-4 py-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] border border-white/10 text-white text-xs font-bold cursor-pointer"
+                >
+                  Info &amp; Policies
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setInfoModal(null)}
