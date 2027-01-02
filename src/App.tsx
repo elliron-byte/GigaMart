@@ -61,6 +61,7 @@ import {
   subscribeGlobalPricing,
   subscribeNetworkAvailability,
   subscribeOwnOrders,
+  subscribeOwnUserSettings,
   testFirestoreConnection,
   DEFAULT_NETWORK_AVAILABILITY,
   type BroadcastNotification,
@@ -478,6 +479,8 @@ export default function App() {
   const [liveAccountOrders, setLiveAccountOrders] = useState<OrderRecord[]>([]);
   const [livePlans, setLivePlans] = useState<BundlePlan[]>(BUNDLE_PLANS);
   const [retailPriceMap, setRetailPriceMap] = useState<Record<string, number>>({});
+  const [vipWholesalePriceMap, setVipWholesalePriceMap] = useState<Record<string, number>>({});
+  const [isVipUser, setIsVipUser] = useState(false);
   const [checkerPriceMap, setCheckerPriceMap] = useState<Record<string, number>>({});
   const [fbBundlePriceMap, setFbBundlePriceMap] = useState<Record<string, number>>({});
   const [fbCheckerPriceMap, setFbCheckerPriceMap] = useState<Record<string, number>>({});
@@ -727,6 +730,11 @@ export default function App() {
       if (pricingRes.data.prices) {
         setRetailPriceMap(pricingRes.data.prices);
       }
+      if (pricingRes.data.isVip && pricingRes.data.wholesalePrices) {
+        setVipWholesalePriceMap(pricingRes.data.wholesalePrices);
+      } else if (pricingRes.data.isVip === false) {
+        setVipWholesalePriceMap({});
+      }
       if (pricingRes.data.checkerPrices) {
         setCheckerPriceMap(pricingRes.data.checkerPrices);
       }
@@ -832,6 +840,11 @@ export default function App() {
       if (pricingRes.data.prices) {
         setRetailPriceMap(pricingRes.data.prices);
       }
+      if (pricingRes.data.isVip && pricingRes.data.wholesalePrices) {
+        setVipWholesalePriceMap(pricingRes.data.wholesalePrices);
+      } else if (pricingRes.data.isVip === false) {
+        setVipWholesalePriceMap({});
+      }
       setCheckerPriceMap(pricingRes.data.checkerPrices ?? {});
     }
     if (chkRes?.ok && Array.isArray(chkRes.payload.data) && chkRes.payload.data.length > 0) {
@@ -855,10 +868,15 @@ export default function App() {
   };
 
   useEffect(() => {
-    fetchRetailPricing().then((pricingRes) => {
+    fetchRetailPricing(activeAuthUid ?? undefined).then((pricingRes) => {
       if (pricingRes.ok && pricingRes.data) {
         if (pricingRes.data.prices) {
           setRetailPriceMap(pricingRes.data.prices);
+        }
+        if (pricingRes.data.isVip && pricingRes.data.wholesalePrices) {
+          setVipWholesalePriceMap(pricingRes.data.wholesalePrices);
+        } else {
+          setVipWholesalePriceMap({});
         }
         if (pricingRes.data.checkerPrices) {
           setCheckerPriceMap(pricingRes.data.checkerPrices);
@@ -986,6 +1004,8 @@ export default function App() {
       localStorage.removeItem(ACTIVE_UID_HINT_KEY);
       setLiveAccountOrders([]);
       setCloudAccountCreatedAt(null);
+      setIsVipUser(false);
+      setVipWholesalePriceMap({});
       setState(DEFAULT_STATE);
       return;
     }
@@ -996,6 +1016,8 @@ export default function App() {
     lastSyncRef.current = '';
     setLiveAccountOrders([]);
     setCloudAccountCreatedAt(null);
+    setIsVipUser(false);
+    setVipWholesalePriceMap({});
     setState(loadUserLocalCache(uid));
 
     const loadCloudData = async () => {
@@ -1009,6 +1031,7 @@ export default function App() {
 
         setFirebaseSyncError(null);
         setCloudAccountCreatedAt(cloudSettings?.createdAtIso ?? null);
+        setIsVipUser(Boolean(cloudSettings?.isVip));
         const pendingSignup = pendingSignupProfileRef.current;
         pendingSignupProfileRef.current = null;
         const resolvedFallbackName =
@@ -1088,6 +1111,7 @@ export default function App() {
               email: cloudSettings.email || resolvedFallbackEmail,
               phone: cloudSettings.phone || baseLocal.profile.phone,
               greetingStyle: cloudSettings.greetingStyle ?? baseLocal.profile.greetingStyle,
+              avatarId: cloudSettings.avatarId ?? baseLocal.profile.avatarId,
             }
           : {
               ...baseLocal.profile,
@@ -1209,13 +1233,47 @@ export default function App() {
         }
       }
     });
+    const unsubProfile = subscribeOwnUserSettings(uid, (cloudSettings) => {
+      if (cancelled) return;
+      setIsVipUser(Boolean(cloudSettings.isVip));
+      if (cloudSettings.avatarId) {
+        setState((prev) =>
+          prev.profile.avatarId === cloudSettings.avatarId
+            ? prev
+            : { ...prev, profile: { ...prev.profile, avatarId: cloudSettings.avatarId } }
+        );
+      }
+    });
 
     return () => {
       cancelled = true;
       unsubOrders();
+      unsubProfile();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeAuthUid]);
+
+  useEffect(() => {
+    if (!activeAuthUid) {
+      setVipWholesalePriceMap({});
+      return;
+    }
+    let cancelled = false;
+    void fetchRetailPricing(activeAuthUid).then((pricingRes) => {
+      if (cancelled || !pricingRes.ok || !pricingRes.data) return;
+      if (pricingRes.data.prices) {
+        setRetailPriceMap(pricingRes.data.prices);
+      }
+      if (pricingRes.data.isVip && pricingRes.data.wholesalePrices) {
+        setVipWholesalePriceMap(pricingRes.data.wholesalePrices);
+      } else if (!isVipUser) {
+        setVipWholesalePriceMap({});
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeAuthUid, isVipUser]);
 
   // Verify Paystack redirect callbacks only after Firebase Auth is ready so deposits
   // are guaranteed to save to the signed-in user's Firestore ledger and balance.
@@ -1511,7 +1569,7 @@ export default function App() {
   const customerDisplayPlans = useMemo(() => {
     const hasBundleOverrides = Object.keys(mergedRetailPriceMap).length > 0;
     const hasCheckerOverrides = Object.keys(mergedCheckerPriceMap).length > 0;
-    if (!hasBundleOverrides && !hasCheckerOverrides) return livePlans;
+    if (!isVipUser && !hasBundleOverrides && !hasCheckerOverrides) return livePlans;
     return livePlans.map((plan) => {
       if (plan.network === 'Checkers') {
         if (!hasCheckerOverrides) return plan;
@@ -1530,13 +1588,21 @@ export default function App() {
         return plan;
       }
       const prefix = plan.network === 'ATigo' ? 'ATIGO' : plan.network.toUpperCase();
-      const retail = mergedRetailPriceMap[`${prefix}:${plan.gb}`];
+      const key = `${prefix}:${plan.gb}`;
+      if (isVipUser) {
+        const vipWholesale = vipWholesalePriceMap[key];
+        if (typeof vipWholesale === 'number' && Number.isFinite(vipWholesale) && vipWholesale > 0) {
+          return { ...plan, price: vipWholesale };
+        }
+        return plan;
+      }
+      const retail = mergedRetailPriceMap[key];
       if (typeof retail === 'number' && Number.isFinite(retail) && retail > 0) {
         return { ...plan, price: retail };
       }
       return plan;
     });
-  }, [livePlans, mergedRetailPriceMap, mergedCheckerPriceMap]);
+  }, [livePlans, isVipUser, vipWholesalePriceMap, mergedRetailPriceMap, mergedCheckerPriceMap]);
 
   const handleCustomerOrderFulfilled = (summary: CustomerOrderSummary) => {
     const isPaused =
@@ -2267,6 +2333,15 @@ export default function App() {
     void syncSettingsToCloud(profile, state.theme);
   };
 
+  const handleSelectAvatar = (avatarId: string) => {
+    const nextProfile: UserProfile = { ...state.profile, avatarId };
+    setState((prev) => ({
+      ...prev,
+      profile: { ...prev.profile, avatarId },
+    }));
+    void syncSettingsToCloud(nextProfile, state.theme);
+  };
+
   const resolvedAccountCreatedAt = useMemo(() => {
     if (cloudAccountCreatedAt) {
       const parsed = parseTimestampMs(cloudAccountCreatedAt);
@@ -2543,6 +2618,8 @@ export default function App() {
         notifications={combinedNotifications}
         balance={state.balance}
         userName={state.profile.name}
+        isVip={isVipUser}
+        avatarId={state.profile.avatarId}
         onSignOut={() => void handleFirebaseSignOut()}
       />
 
@@ -2797,6 +2874,7 @@ export default function App() {
         {activeView === 'profile' && (
           <ProfileSettingsView
             profile={state.profile}
+            isVip={isVipUser}
             colorMode={colorMode}
             onChangeColorMode={setColorMode}
             onBack={() => {
@@ -2804,6 +2882,7 @@ export default function App() {
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
             onSave={handleSaveProfile}
+            onSelectAvatar={handleSelectAvatar}
             onResetDemoData={handleResetDemoData}
             firebaseUser={
               firebaseUser

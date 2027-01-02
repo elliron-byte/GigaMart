@@ -25,6 +25,8 @@
           "type": "string",
           "enum": ["gold", "pink", "rose", "crimson", "orange", "purple", "indigo", "ocean", "cyan", "teal", "emerald", "lime"]
         },
+        "isVip": { "type": "boolean" },
+        "avatarId": { "type": "string", "maxLength": 40 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -188,6 +190,42 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "phone", "network", "verifiedBy", "source", "verifiedAtIso", "verifiedAtMs", "updatedAt"]
+    },
+    "RecentlyDeletedAccount": {
+      "title": "RecentlyDeletedAccount",
+      "description": "Soft-deleted customer account retained for 48 hours so admins can restore it before permanent purge",
+      "type": "object",
+      "properties": {
+        "accountId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "email": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 24 },
+        "greetingStyle": { "type": "string", "enum": ["twi", "english"] },
+        "theme": {
+          "type": "string",
+          "enum": ["gold", "pink", "rose", "crimson", "orange", "purple", "indigo", "ocean", "cyan", "teal", "emerald", "lime"]
+        },
+        "isVip": { "type": "boolean" },
+        "avatarId": { "type": "string", "maxLength": 40 },
+        "deletedAtIso": { "type": "string", "maxLength": 40 },
+        "deletedAtMs": { "type": "number" },
+        "expiresAtMs": { "type": "number" },
+        "ordersCount": { "type": "number" },
+        "transactionsCount": { "type": "number" },
+        "totalDeposited": { "type": "number" },
+        "totalGbSold": { "type": "number" },
+        "messagesCount": { "type": "number" },
+        "supportThreadLastMessage": { "type": "string", "maxLength": 1000 },
+        "supportThreadLastSender": { "type": "string", "enum": ["user", "admin"] },
+        "supportThreadUnreadForAdmin": { "type": "number" },
+        "supportThreadCreatedAtIso": { "type": "string", "maxLength": 40 },
+        "supportThreadUpdatedAtIso": { "type": "string", "maxLength": 40 },
+        "originalCreatedAtIso": { "type": "string", "maxLength": 40 },
+        "deletedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["accountId", "ownerId", "name", "isVip", "deletedAtIso", "deletedAtMs", "expiresAtMs", "ordersCount", "transactionsCount", "totalDeposited", "totalGbSold", "messagesCount", "deletedBy", "updatedAt"]
     }
   },
   "firestore": {
@@ -197,7 +235,7 @@
     },
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserSettings" },
-      "description": "Per-user private profile settings and accent theme preference"
+      "description": "Per-user private profile settings, VIP status, and accent theme preference"
     },
     "/users/{userId}/orders/{orderDocId}": {
       "schema": { "$ref": "#/entities/UserOrder" },
@@ -234,6 +272,22 @@
     "/verifiedNumbers/{entryId}": {
       "schema": { "$ref": "#/entities/VerifiedNumber" },
       "description": "Admin-verified customer recipient phone numbers directory"
+    },
+    "/recentlyDeleted/{accountId}": {
+      "schema": { "$ref": "#/entities/RecentlyDeletedAccount" },
+      "description": "Admin-only 48-hour recycle bin for deleted customer accounts"
+    },
+    "/recentlyDeleted/{accountId}/orders/{orderDocId}": {
+      "schema": { "$ref": "#/entities/UserOrder" },
+      "description": "Archived order records belonging to a recently deleted account"
+    },
+    "/recentlyDeleted/{accountId}/transactions/{txDocId}": {
+      "schema": { "$ref": "#/entities/UserTransaction" },
+      "description": "Archived wallet transaction records belonging to a recently deleted account"
+    },
+    "/recentlyDeleted/{accountId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/SupportMessage" },
+      "description": "Archived live support messages belonging to a recently deleted account"
     }
   }
 }

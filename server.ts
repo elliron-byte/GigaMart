@@ -1195,9 +1195,13 @@ app.post('/api/purchase', async (req, res) => {
   if (displayNetwork) {
     const dupMatch = findRecentDuplicateOrder(displayNetwork, capacityNum, normalizedPhone);
     if (dupMatch) {
-      const [wholesaleMap, fbPricing] = await Promise.all([
+      const [wholesaleMap, fbPricing, isVip] = await Promise.all([
         getWholesalePricesMap(),
         getFirebaseGlobalPricing(true),
+        resolveAccountVipStatus(
+          req.body?.accountId,
+          req.headers['x-firebase-id-token'] || req.headers.authorization
+        ),
       ]);
       const priceKey = `${displayNetwork === 'ATigo' ? 'ATIGO' : displayNetwork.toUpperCase()}:${capacityNum}`;
       const effectiveWholesale = wholesaleMap.get(priceKey) ?? 0;
@@ -1208,6 +1212,8 @@ app.post('/api/purchase', async (req, res) => {
         getRetailPriceOverrides(),
         fbPricing.bundlePrices
       );
+      const customerPrice =
+        isVip && effectiveWholesale > 0 ? Number(effectiveWholesale.toFixed(2)) : retailPrice;
       const flaggedRef = `FLAG-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
       recordFlaggedOrder({
         id: flaggedRef,
@@ -1216,7 +1222,7 @@ app.post('/api/purchase', async (req, res) => {
         apiNetwork: mappedNetwork,
         capacity: capacityNum,
         phoneNumber: normalizedPhone,
-        amount: retailPrice,
+        amount: customerPrice,
         wholesaleCost: effectiveWholesale > 0 ? effectiveWholesale : undefined,
         paymentMethod: 'wallet',
         status: 'paused',
@@ -1239,8 +1245,9 @@ app.post('/api/purchase', async (req, res) => {
           transactionReference: flaggedRef,
           network: mappedNetwork,
           capacity: capacityNum,
-          price: retailPrice,
-          retailPrice,
+          price: customerPrice,
+          retailPrice: customerPrice,
+          isVip,
           wholesalePrice: effectiveWholesale > 0 ? effectiveWholesale : undefined,
           balanceBefore: 0,
           balanceAfter: 0,
@@ -1277,8 +1284,8 @@ app.post('/api/purchase', async (req, res) => {
     recordNetworkPurchaseOutcome(displayNetwork, result.status, result.data, capacityNum);
   }
 
-  // Attach authoritative admin-configured retail price from Firestore appConfig/pricing
-  // so GigaMart Wallet deducts the exact price shown on the bundle card (never raw wholesale).
+  // Attach authoritative price: live DataMart wholesale price for verified VIP accounts,
+  // or admin-configured retail price for standard accounts.
   if (
     displayNetwork &&
     result.status >= 200 &&
@@ -1291,9 +1298,13 @@ app.post('/api/purchase', async (req, res) => {
     const orderRef = String(dmData.orderReference || dmData.purchaseId || clientKey);
     recordOrderFingerprint(displayNetwork, capacityNum, normalizedPhone, orderRef);
     const dmWholesale = Number(dmData.price);
-    const [wholesaleMap, fbPricing] = await Promise.all([
+    const [wholesaleMap, fbPricing, isVip] = await Promise.all([
       getWholesalePricesMap(),
       getFirebaseGlobalPricing(true),
+      resolveAccountVipStatus(
+        req.body?.accountId,
+        req.headers['x-firebase-id-token'] || req.headers.authorization
+      ),
     ]);
     const priceKey = `${displayNetwork === 'ATigo' ? 'ATIGO' : displayNetwork.toUpperCase()}:${capacityNum}`;
     const effectiveWholesale =
@@ -1307,13 +1318,16 @@ app.post('/api/purchase', async (req, res) => {
       getRetailPriceOverrides(),
       fbPricing.bundlePrices
     );
+    const customerPrice =
+      isVip && effectiveWholesale > 0 ? Number(effectiveWholesale.toFixed(2)) : retailPrice;
     const enrichedResponse = {
       ...result.data,
       data: {
         ...dmData,
         wholesalePrice: effectiveWholesale > 0 ? effectiveWholesale : dmData.price,
-        retailPrice,
-        price: retailPrice,
+        retailPrice: customerPrice,
+        price: customerPrice,
+        isVip,
       },
     };
     res.status(result.status).json(enrichedResponse);
@@ -2916,6 +2930,58 @@ async function getFirebaseGlobalPricing(forceFresh = false): Promise<{
   }
 }
 
+async function resolveAccountVipStatus(
+  accountIdRaw: unknown,
+  authHeaderRaw: unknown
+): Promise<boolean> {
+  const accountId = sanitizeAccountId(accountIdRaw);
+  if (!accountId) return false;
+
+  if (adminStore.accounts[accountId]?.isVip === true) {
+    return true;
+  }
+
+  const headerStr = typeof authHeaderRaw === 'string' ? authHeaderRaw.trim() : '';
+  const bearerToken = headerStr.toLowerCase().startsWith('bearer ')
+    ? headerStr.slice(7).trim()
+    : headerStr;
+
+  // Ignore local Express admin tokens; require a Firebase ID token (JWT has 2 dots)
+  if (bearerToken && bearerToken.split('.').length === 3) {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FIREBASE_PROJECT_ID
+    )}/databases/(default)/documents/users/${encodeURIComponent(accountId)}`;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4000);
+      const res = await fetch(url, {
+        method: 'GET',
+        signal: controller.signal,
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${bearerToken}`,
+        },
+      }).finally(() => clearTimeout(timer));
+
+      if (res.ok) {
+        const json = (await res.json()) as {
+          fields?: Record<string, { booleanValue?: boolean }>;
+        };
+        const isVip = json.fields?.isVip?.booleanValue === true;
+        if (adminStore.accounts[accountId]) {
+          adminStore.accounts[accountId].isVip = isVip;
+          saveAdminStore();
+        }
+        return isVip;
+      }
+    } catch {
+      // Fall back to server store if Firestore check fails transiently
+    }
+  }
+
+  return Boolean(adminStore.accounts[accountId]?.isVip);
+}
+
 function lookupBundleOverridePrice(
   priceKey: string,
   source: Record<string, number>
@@ -3385,15 +3451,20 @@ async function fulfillCustomerOrder(reference: string): Promise<{
   };
 }
 
-// GET /api/customer-orders/pricing — public server-enforced retail prices (never leaks wholesale)
-app.get('/api/customer-orders/pricing', async (_req, res) => {
-  const [wholesaleMap, fbPricing] = await Promise.all([
+// GET /api/customer-orders/pricing — public server-enforced retail prices (returns wholesalePrices ONLY to verified VIP accounts)
+app.get('/api/customer-orders/pricing', async (req, res) => {
+  const [wholesaleMap, fbPricing, isVip] = await Promise.all([
     getWholesalePricesMap(),
     getFirebaseGlobalPricing(false),
+    resolveAccountVipStatus(
+      req.query.accountId,
+      req.headers['x-firebase-id-token'] || req.headers.authorization
+    ),
   ]);
   const markupPercent = getRetailMarkupPercent();
   const overrides = getRetailPriceOverrides();
   const retailPrices: Record<string, number> = {};
+  const wholesalePrices: Record<string, number> = {};
 
   for (const [key, wholesale] of wholesaleMap.entries()) {
     retailPrices[key] = computeRetailFromWholesale(
@@ -3403,6 +3474,9 @@ app.get('/api/customer-orders/pricing', async (_req, res) => {
       overrides,
       fbPricing.bundlePrices
     );
+    if (isVip) {
+      wholesalePrices[key] = Number(wholesale.toFixed(2));
+    }
   }
   for (const [key, overridePrice] of overrides.entries()) {
     if (!(key in retailPrices)) {
@@ -3429,6 +3503,7 @@ app.get('/api/customer-orders/pricing', async (_req, res) => {
         Object.keys(mergedCheckerPrices).length > 0,
       prices: retailPrices,
       checkerPrices: mergedCheckerPrices,
+      ...(isVip ? { isVip: true, wholesalePrices } : { isVip: false }),
     },
   });
 });
@@ -3501,10 +3576,14 @@ app.post('/api/customer-orders/initialize', async (req, res) => {
   }
 
   // Always force-fetch the latest admin-configured prices from Firestore appConfig/pricing
-  // so Paystack ALWAYS charges the exact price shown on the bundle card after an Admin update.
-  const [wholesaleMap, fbPricing] = await Promise.all([
+  // and check whether this customer is verified as VIP for wholesale pricing.
+  const [wholesaleMap, fbPricing, isVip] = await Promise.all([
     getWholesalePricesMap(),
     getFirebaseGlobalPricing(true),
+    resolveAccountVipStatus(
+      req.body?.accountId,
+      req.headers['x-firebase-id-token'] || req.headers.authorization
+    ),
   ]);
   const priceKey = `${displayNetwork === 'ATigo' ? 'ATIGO' : displayNetwork.toUpperCase()}:${capacityNum}`;
   const wholesalePrice = wholesaleMap.get(priceKey);
@@ -3535,9 +3614,11 @@ app.post('/api/customer-orders/initialize', async (req, res) => {
     overrides,
     fbPricing.bundlePrices
   );
+  const unitPrice =
+    isVip && effectiveWholesale > 0 ? Number(effectiveWholesale.toFixed(2)) : retailPrice;
   const includeFee = Boolean(req.body?.includeFee);
-  const feeAmount = includeFee ? Number((retailPrice * 0.03).toFixed(2)) : 0;
-  const chargeAmount = Number((retailPrice + feeAmount).toFixed(2));
+  const feeAmount = includeFee ? Number((unitPrice * 0.03).toFixed(2)) : 0;
+  const chargeAmount = Number((unitPrice + feeAmount).toFixed(2));
   const channel: 'mobile_money' | 'card' = req.body?.channel === 'card' ? 'card' : 'mobile_money';
   const reference = `DM-ORD-${Date.now()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
   const datamartIdempotencyKey = crypto.randomUUID();
@@ -3555,7 +3636,8 @@ app.post('/api/customer-orders/initialize', async (req, res) => {
       api_network: mappedNetwork,
       capacity_gb: capacityNum,
       phone_number: normalizedPhone,
-      bundle_price: retailPrice,
+      bundle_price: unitPrice,
+      is_vip: isVip,
       fee_amount: feeAmount,
       expected_wholesale: effectiveWholesale,
       idempotency_key: datamartIdempotencyKey,
@@ -3594,7 +3676,8 @@ app.post('/api/customer-orders/initialize', async (req, res) => {
         accessCode: String(paystackData.access_code ?? ''),
         reference: finalRef,
         amount: chargeAmount,
-        bundlePrice: retailPrice,
+        bundlePrice: unitPrice,
+        isVip,
         feeAmount,
         currency: 'GHS',
         network: displayNetwork,
@@ -3752,11 +3835,20 @@ interface StoredAccountRecord {
   name: string;
   email: string;
   phone: string;
+  isVip?: boolean;
   createdAt: string;
   lastSeenAt: string;
   orders: StoredOrder[];
   transactions: StoredTransaction[];
   orderStatusOverrides: Record<string, string>;
+}
+
+interface StoredDeletedAccountRecord {
+  account: StoredAccountRecord;
+  messages: StoredSupportMessage[];
+  deletedAt: string;
+  deletedAtMs: number;
+  expiresAtMs: number;
 }
 
 interface StoredSupportMessage {
@@ -3837,6 +3929,7 @@ interface OrderFingerprintRecord {
 }
 
 const DUPLICATE_ORDER_WINDOW_MS = 10 * 60 * 1000;
+const RETENTION_48H_MS = 48 * 60 * 60 * 1000;
 
 interface AdminStoreData {
   adminCredential: AdminCredentialHash | null;
@@ -3845,6 +3938,7 @@ interface AdminStoreData {
   checkerPriceOverrides: Record<string, number>;
   networkAvailability: Record<ServiceNetworkKey, boolean>;
   accounts: Record<string, StoredAccountRecord>;
+  recentlyDeleted: Record<string, StoredDeletedAccountRecord>;
   messages: Record<string, StoredSupportMessage[]>;
   supportTickets: StoredSupportTicket[];
   emailSupportRequests: StoredEmailSupportRequest[];
@@ -3889,6 +3983,10 @@ function loadAdminStore(): AdminStoreData {
         networkAvailability: sanitizeNetworkAvailability(parsed.networkAvailability),
         accounts:
           parsed.accounts && typeof parsed.accounts === 'object' ? parsed.accounts : {},
+        recentlyDeleted:
+          parsed.recentlyDeleted && typeof parsed.recentlyDeleted === 'object'
+            ? parsed.recentlyDeleted
+            : {},
         messages:
           parsed.messages && typeof parsed.messages === 'object' ? parsed.messages : {},
         supportTickets: Array.isArray(parsed.supportTickets) ? parsed.supportTickets : [],
@@ -3919,6 +4017,7 @@ function loadAdminStore(): AdminStoreData {
     checkerPriceOverrides: {},
     networkAvailability: { MTN: true, ATigo: true, Telecel: true },
     accounts: {},
+    recentlyDeleted: {},
     messages: {},
     supportTickets: [],
     emailSupportRequests: [],
@@ -4272,6 +4371,7 @@ app.post('/api/accounts/sync', (req, res) => {
     name,
     email,
     phone,
+    isVip: Boolean(existing?.isVip),
     createdAt: existing?.createdAt ?? nowIso,
     lastSeenAt: nowIso,
     orders: mergedOrders,
@@ -4284,6 +4384,7 @@ app.post('/api/accounts/sync', (req, res) => {
     status: 'success',
     data: {
       orderStatusOverrides: overrides,
+      isVip: Boolean(existing?.isVip),
     },
   });
 });
@@ -4327,6 +4428,7 @@ app.post('/api/support/messages', (req, res) => {
     name: senderName,
     email: senderEmail,
     phone: senderPhone,
+    isVip: Boolean(existingAcc?.isVip),
     createdAt: existingAcc?.createdAt ?? nowIso,
     lastSeenAt: nowIso,
     orders: existingAcc?.orders ?? [],
@@ -4410,6 +4512,7 @@ app.post('/api/support/tickets', (req, res) => {
     name: senderName,
     email: senderEmail,
     phone: senderPhone,
+    isVip: Boolean(existingAcc?.isVip),
     createdAt: existingAcc?.createdAt ?? nowIso,
     lastSeenAt: nowIso,
     orders: existingAcc?.orders ?? [],
@@ -4526,6 +4629,7 @@ app.post('/api/support/email-request', (req, res) => {
       name: String(req.body?.name ?? existingAcc?.name ?? 'Customer').trim().slice(0, 100) || 'Customer',
       email: email || existingAcc?.email || '',
       phone: String(req.body?.phone ?? existingAcc?.phone ?? '').trim().slice(0, 24),
+      isVip: Boolean(existingAcc?.isVip),
       createdAt: existingAcc?.createdAt ?? nowIso,
       lastSeenAt: nowIso,
       orders: existingAcc?.orders ?? [],
@@ -4989,8 +5093,23 @@ app.patch('/api/admin/security/password', requireAdmin, (req, res) => {
   });
 });
 
+function pruneExpiredRecentlyDeleted(nowMs = Date.now()): boolean {
+  let changed = false;
+  for (const [id, entry] of Object.entries(adminStore.recentlyDeleted)) {
+    if (!entry || !Number.isFinite(entry.expiresAtMs) || nowMs >= entry.expiresAtMs) {
+      delete adminStore.recentlyDeleted[id];
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveAdminStore();
+  }
+  return changed;
+}
+
 // Admin: list every account with totals
 app.get('/api/admin/accounts', requireAdmin, (_req, res) => {
+  pruneExpiredRecentlyDeleted();
   const accounts = Object.values(adminStore.accounts)
     .map((acc) => {
       const msgs = adminStore.messages[acc.accountId] ?? [];
@@ -5000,6 +5119,7 @@ app.get('/api/admin/accounts', requireAdmin, (_req, res) => {
         name: acc.name,
         email: acc.email,
         phone: acc.phone,
+        isVip: Boolean(acc.isVip),
         createdAt: acc.createdAt,
         lastSeenAt: acc.lastSeenAt,
         totalDeposited: stats.totalDeposited,
@@ -5033,6 +5153,7 @@ app.get('/api/admin/accounts/:accountId', requireAdmin, (req, res) => {
       name: acc.name,
       email: acc.email,
       phone: acc.phone,
+      isVip: Boolean(acc.isVip),
       createdAt: acc.createdAt,
       lastSeenAt: acc.lastSeenAt,
       totalDeposited: stats.totalDeposited,
@@ -5047,14 +5168,43 @@ app.get('/api/admin/accounts/:accountId', requireAdmin, (req, res) => {
   });
 });
 
-// Admin: permanently delete an account and its chat messages from server store
+// Admin: toggle VIP wholesale status for a single account
+app.patch('/api/admin/accounts/:accountId/vip', requireAdmin, (req, res) => {
+  const accountId = sanitizeAccountId(req.params.accountId);
+  const acc = adminStore.accounts[accountId];
+  if (!acc) {
+    res.status(404).json({ status: 'error', message: 'Account not found.' });
+    return;
+  }
+  acc.isVip = Boolean(req.body?.isVip);
+  saveAdminStore();
+  res.json({
+    status: 'success',
+    data: { accountId, isVip: acc.isVip },
+  });
+});
+
+// Admin: move an account to Recently Deleted (48h retention), or permanently delete when ?permanent=true
 app.delete('/api/admin/accounts/:accountId', requireAdmin, (req, res) => {
   const accountId = sanitizeAccountId(req.params.accountId);
   if (!accountId) {
     res.status(400).json({ status: 'error', message: 'Invalid account ID.' });
     return;
   }
-  const existed = Boolean(adminStore.accounts[accountId] || adminStore.messages[accountId]);
+  const acc = adminStore.accounts[accountId];
+  const msgs = adminStore.messages[accountId] ?? [];
+  const permanent = String(req.query.permanent ?? '').toLowerCase() === 'true';
+  if (!permanent && acc) {
+    const nowMs = Date.now();
+    adminStore.recentlyDeleted[accountId] = {
+      account: acc,
+      messages: msgs,
+      deletedAt: new Date(nowMs).toISOString(),
+      deletedAtMs: nowMs,
+      expiresAtMs: nowMs + RETENTION_48H_MS,
+    };
+  }
+  const existed = Boolean(acc || adminStore.messages[accountId]);
   delete adminStore.accounts[accountId];
   delete adminStore.messages[accountId];
   if (existed) {
@@ -5062,7 +5212,78 @@ app.delete('/api/admin/accounts/:accountId', requireAdmin, (req, res) => {
   }
   res.json({
     status: 'success',
-    data: { accountId, deleted: true },
+    data: { accountId, deleted: true, movedToRecentlyDeleted: !permanent && Boolean(acc) },
+  });
+});
+
+// Admin: list accounts currently inside the 48-hour Recently Deleted bin
+app.get('/api/admin/recently-deleted', requireAdmin, (_req, res) => {
+  pruneExpiredRecentlyDeleted();
+  const list = Object.values(adminStore.recentlyDeleted)
+    .map((entry) => {
+      const stats = computeAccountStats(entry.account, entry.messages);
+      return {
+        accountId: entry.account.accountId,
+        name: entry.account.name,
+        email: entry.account.email,
+        phone: entry.account.phone,
+        isVip: Boolean(entry.account.isVip),
+        deletedAt: entry.deletedAt,
+        deletedAtMs: entry.deletedAtMs,
+        expiresAtMs: entry.expiresAtMs,
+        ordersCount: stats.ordersCount,
+        messagesCount: stats.messagesCount,
+        totalDeposited: stats.totalDeposited,
+        totalGbSold: stats.totalGbSold,
+      };
+    })
+    .sort((a, b) => b.deletedAtMs - a.deletedAtMs);
+
+  res.json({ status: 'success', data: list });
+});
+
+// Admin: restore a soft-deleted account back to active accounts
+app.post('/api/admin/recently-deleted/:accountId/restore', requireAdmin, (req, res) => {
+  const accountId = sanitizeAccountId(req.params.accountId);
+  pruneExpiredRecentlyDeleted();
+  const entry = adminStore.recentlyDeleted[accountId];
+  if (!entry) {
+    res.status(404).json({
+      status: 'error',
+      message: 'This account is no longer in Recently Deleted (48h window may have expired).',
+    });
+    return;
+  }
+  adminStore.accounts[accountId] = {
+    ...entry.account,
+    lastSeenAt: new Date().toISOString(),
+  };
+  if (entry.messages.length > 0) {
+    adminStore.messages[accountId] = entry.messages;
+  }
+  delete adminStore.recentlyDeleted[accountId];
+  saveAdminStore();
+
+  res.json({
+    status: 'success',
+    data: { accountId, restored: true },
+  });
+});
+
+// Admin: permanently purge an account from Recently Deleted
+app.delete('/api/admin/recently-deleted/:accountId', requireAdmin, (req, res) => {
+  const accountId = sanitizeAccountId(req.params.accountId);
+  if (!accountId) {
+    res.status(400).json({ status: 'error', message: 'Invalid account ID.' });
+    return;
+  }
+  if (adminStore.recentlyDeleted[accountId]) {
+    delete adminStore.recentlyDeleted[accountId];
+    saveAdminStore();
+  }
+  res.json({
+    status: 'success',
+    data: { accountId, deletedForever: true },
   });
 });
 

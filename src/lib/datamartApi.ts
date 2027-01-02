@@ -1,4 +1,22 @@
 import type { ServiceAvailabilitySnapshot } from '../types';
+import { auth } from '../../firebase';
+
+async function getCustomerAuthContext(explicitAccountId?: string): Promise<{
+  accountId?: string;
+  idToken?: string;
+}> {
+  const user = auth.currentUser;
+  const accountId = explicitAccountId || user?.uid;
+  if (!user) {
+    return accountId ? { accountId } : {};
+  }
+  try {
+    const idToken = await user.getIdToken();
+    return { accountId, idToken };
+  } catch {
+    return { accountId };
+  }
+}
 
 export interface VerifyNumberData {
   phoneNumber: string;
@@ -183,18 +201,20 @@ export async function purchaseDataBundle(payload: {
   customerName?: string;
   customerEmail?: string;
 }): Promise<{ ok: boolean; status: number; payload: PurchaseDataResponse }> {
+  const authCtx = await getCustomerAuthContext(payload.accountId);
   const res = await fetch('/api/purchase', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       'X-Idempotency-Key': payload.idempotencyKey,
+      ...(authCtx.idToken ? { 'X-Firebase-Id-Token': authCtx.idToken } : {}),
     },
     body: JSON.stringify({
       phoneNumber: payload.phoneNumber,
       network: payload.network,
       capacity: String(payload.capacity),
       gateway: 'wallet',
-      ...(payload.accountId ? { accountId: payload.accountId } : {}),
+      ...(authCtx.accountId ? { accountId: authCtx.accountId } : {}),
       ...(payload.customerName ? { customerName: payload.customerName } : {}),
       ...(payload.customerEmail ? { customerEmail: payload.customerEmail } : {}),
     }),
@@ -1455,6 +1475,8 @@ export interface RetailPricingData {
   hasCustomOverrides: boolean;
   prices: Record<string, number>;
   checkerPrices?: Record<string, number>;
+  isVip?: boolean;
+  wholesalePrices?: Record<string, number>;
 }
 
 export interface CustomerOrderInitData {
@@ -1463,6 +1485,7 @@ export interface CustomerOrderInitData {
   reference: string;
   amount: number;
   bundlePrice?: number;
+  isVip?: boolean;
   feeAmount?: number;
   currency: string;
   network: 'MTN' | 'ATigo' | 'Telecel';
@@ -1493,12 +1516,16 @@ export interface CustomerOrderSummary {
   matchedOrderRef?: string;
 }
 
-export async function fetchRetailPricing(): Promise<{
+export async function fetchRetailPricing(accountIdOverride?: string): Promise<{
   ok: boolean;
   data?: RetailPricingData;
 }> {
   try {
-    const res = await fetch('/api/customer-orders/pricing');
+    const authCtx = await getCustomerAuthContext(accountIdOverride);
+    const qs = authCtx.accountId ? `?accountId=${encodeURIComponent(authCtx.accountId)}` : '';
+    const res = await fetch(`/api/customer-orders/pricing${qs}`, {
+      headers: authCtx.idToken ? { 'X-Firebase-Id-Token': authCtx.idToken } : undefined,
+    });
     if (!res.ok) return { ok: false };
     const json = (await res.json()) as { status: 'success' | 'error'; data?: RetailPricingData };
     return { ok: json.status === 'success' && Boolean(json.data), data: json.data };
@@ -1514,6 +1541,7 @@ export async function initializeCustomerOrder(payload: {
   email: string;
   channel: 'mobile_money' | 'card';
   includeFee?: boolean;
+  accountId?: string;
 }): Promise<{
   ok: boolean;
   status: number;
@@ -1524,10 +1552,17 @@ export async function initializeCustomerOrder(payload: {
     data?: CustomerOrderInitData;
   };
 }> {
+  const authCtx = await getCustomerAuthContext(payload.accountId);
   const res = await fetch('/api/customer-orders/initialize', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    headers: {
+      'Content-Type': 'application/json',
+      ...(authCtx.idToken ? { 'X-Firebase-Id-Token': authCtx.idToken } : {}),
+    },
+    body: JSON.stringify({
+      ...payload,
+      ...(authCtx.accountId ? { accountId: authCtx.accountId } : {}),
+    }),
   });
   let data: {
     status: 'success' | 'error';

@@ -200,6 +200,8 @@ export interface CloudUserSettings {
   phone: string;
   greetingStyle: 'twi' | 'english';
   theme: AccentTheme;
+  isVip?: boolean;
+  avatarId?: string;
   createdAtIso?: string;
 }
 
@@ -223,6 +225,30 @@ function sanitizeDocId(raw: string): string {
   return cleaned || `id_${Date.now()}`;
 }
 
+function parseCloudUserSettingsDoc(data: Record<string, unknown>): CloudUserSettings {
+  const rawTheme = String(data.theme ?? 'gold') as AccentTheme;
+  const rawCreated = data.createdAt as { toDate?: () => Date } | string | undefined;
+  let createdAtIso: string | undefined;
+  if (rawCreated && typeof rawCreated === 'object' && typeof rawCreated.toDate === 'function') {
+    createdAtIso = rawCreated.toDate().toISOString();
+  } else if (typeof rawCreated === 'string' && rawCreated.trim()) {
+    const parsed = Date.parse(rawCreated);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      createdAtIso = new Date(parsed).toISOString();
+    }
+  }
+  return {
+    name: String(data.name ?? '').slice(0, 100),
+    email: String(data.email ?? '').slice(0, 160),
+    phone: String(data.phone ?? '').slice(0, 20),
+    greetingStyle: data.greetingStyle === 'english' ? 'english' : 'twi',
+    theme: VALID_THEMES.has(rawTheme) ? rawTheme : 'gold',
+    isVip: data.isVip === true,
+    avatarId: typeof data.avatarId === 'string' && data.avatarId.trim() ? data.avatarId.trim().slice(0, 40) : undefined,
+    createdAtIso,
+  };
+}
+
 export async function loadCloudUserSettings(uid: string): Promise<CloudUserSettings | null> {
   const currentUid = auth.currentUser?.uid;
   if (!currentUid || currentUid !== uid) return null;
@@ -230,29 +256,28 @@ export async function loadCloudUserSettings(uid: string): Promise<CloudUserSetti
   try {
     const snap = await getDoc(doc(db, 'users', uid));
     if (!snap.exists()) return null;
-    const data = snap.data() as Record<string, unknown>;
-    const rawTheme = String(data.theme ?? 'gold') as AccentTheme;
-    const rawCreated = data.createdAt as { toDate?: () => Date } | string | undefined;
-    let createdAtIso: string | undefined;
-    if (rawCreated && typeof rawCreated === 'object' && typeof rawCreated.toDate === 'function') {
-      createdAtIso = rawCreated.toDate().toISOString();
-    } else if (typeof rawCreated === 'string' && rawCreated.trim()) {
-      const parsed = Date.parse(rawCreated);
-      if (Number.isFinite(parsed) && parsed > 0) {
-        createdAtIso = new Date(parsed).toISOString();
-      }
-    }
-    return {
-      name: String(data.name ?? '').slice(0, 100),
-      email: String(data.email ?? '').slice(0, 160),
-      phone: String(data.phone ?? '').slice(0, 20),
-      greetingStyle: data.greetingStyle === 'english' ? 'english' : 'twi',
-      theme: VALID_THEMES.has(rawTheme) ? rawTheme : 'gold',
-      createdAtIso,
-    };
+    return parseCloudUserSettingsDoc(snap.data() as Record<string, unknown>);
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
   }
+}
+
+export function subscribeOwnUserSettings(
+  uid: string,
+  onChange: (settings: CloudUserSettings) => void
+): () => void {
+  const currentUid = auth.currentUser?.uid;
+  if (!currentUid || currentUid !== uid) return () => {};
+  return onSnapshot(
+    doc(db, 'users', uid),
+    (snap) => {
+      if (!snap.exists()) return;
+      onChange(parseCloudUserSettingsDoc(snap.data() as Record<string, unknown>));
+    },
+    () => {
+      // Non-fatal if snapshot stream interrupts momentarily
+    }
+  );
 }
 
 export async function saveCloudUserSettings(
@@ -266,7 +291,13 @@ export async function saveCloudUserSettings(
   const path = `users/${uid}`;
   try {
     const existing = await getDoc(docRef);
-    const basePayload = {
+    const existingData = existing.exists() ? (existing.data() as Record<string, unknown>) : undefined;
+    const cleanAvatarId =
+      typeof profile.avatarId === 'string' && profile.avatarId.trim()
+        ? profile.avatarId.trim().slice(0, 40)
+        : '';
+
+    const corePayload = {
       ownerId: uid,
       name: String(profile.name || '').trim().slice(0, 100) || 'User',
       email: String(profile.email || '').trim().slice(0, 160),
@@ -275,13 +306,35 @@ export async function saveCloudUserSettings(
       theme: VALID_THEMES.has(theme) ? theme : 'gold',
       updatedAt: serverTimestamp(),
     };
-    if (existing.exists()) {
-      await setDoc(docRef, basePayload, { merge: true });
-    } else {
-      await setDoc(docRef, {
-        ...basePayload,
-        createdAt: serverTimestamp(),
-      });
+
+    const shouldIncludeAvatar =
+      Boolean(cleanAvatarId) || Boolean(existingData && 'avatarId' in existingData);
+    const fullPayload = shouldIncludeAvatar
+      ? { ...corePayload, avatarId: cleanAvatarId }
+      : corePayload;
+
+    try {
+      if (existing.exists()) {
+        await setDoc(docRef, fullPayload, { merge: true });
+      } else {
+        await setDoc(docRef, {
+          ...fullPayload,
+          createdAt: serverTimestamp(),
+        });
+      }
+    } catch (writeErr) {
+      if (shouldIncludeAvatar && isPermissionDeniedError(writeErr)) {
+        if (existing.exists()) {
+          await setDoc(docRef, corePayload, { merge: true });
+        } else {
+          await setDoc(docRef, {
+            ...corePayload,
+            createdAt: serverTimestamp(),
+          });
+        }
+        return;
+      }
+      throw writeErr;
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);

@@ -99,6 +99,7 @@ export interface UserProfile {
   email: string;
   phone: string;
   greetingStyle: 'twi' | 'english';
+  avatarId?: string;
 }
 
 export interface AgentStoreConfig {

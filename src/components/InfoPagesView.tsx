@@ -101,6 +101,11 @@ const FAQ_ITEMS: FaqItem[] = [
     answer:
       'Payments are processed through our available payment gateway. GigaMart does not ask customers to share their payment passwords, PINs or other confidential banking credentials.',
   },
+  {
+    question: '11. What happens if I place a duplicate order for the same data package?',
+    answer:
+      'To protect you from accidental double charges, placing a repeat order for the same network, data size/package, and recipient phone number within 10 minutes is automatically flagged as a duplicate and paused before delivery. Do not reorder again—contact customer support right away so we can verify whether to dispatch the second order or refund it.',
+  },
 ];
 
 interface PolicySection {
@@ -128,20 +133,33 @@ const TERMS_SECTIONS: PolicySection[] = [
   },
   {
     number: 3,
-    title: 'Delivery',
+    title: 'Duplicate Orders Policy',
     paragraphs: [
-      'We aim to process and deliver purchased data bundles promptly. However, delivery times may vary due to network issues, technical difficulties or service-provider delays.',
+      'To prevent accidental double charges and repeated network submissions, orders placed with the same network, data size/package, and recipient phone number within 10 minutes of an existing order are automatically flagged as duplicate orders and paused before processing.',
+    ],
+    bullets: [
+      'Flagged duplicate orders are NOT sent to the network automatically; the payment amount is held safely in a paused state.',
+      'Please avoid tapping Buy or resubmitting the same data package to the same number within 10 minutes while an earlier order is still processing.',
+      'If you intentionally want to send the exact same package to the same number twice, or if you placed a repeat order by mistake, please contact customer support with your order reference for manual confirmation or a refund.',
     ],
   },
   {
     number: 4,
+    title: 'Delivery',
+    paragraphs: [
+      'We aim to process and deliver purchased data bundles promptly. However, delivery times may vary due to network issues, technical difficulties or service-provider delays.',
+      'While an order is in queue, please wait rather than placing the same package again within 10 minutes, as repeat same-size orders to the same number will be flagged automatically.',
+    ],
+  },
+  {
+    number: 5,
     title: 'Customer Responsibility',
     paragraphs: [
       'Customers are responsible for ensuring that the selected network, data package and recipient phone number are correct before completing payment.',
     ],
   },
   {
-    number: 5,
+    number: 6,
     title: 'Refunds and Cancellations',
     paragraphs: [
       'Refunds and cancellations are handled according to our Refund Policy. Successful deliveries to incorrectly provided phone numbers are not eligible for refunds.',
@@ -149,21 +167,21 @@ const TERMS_SECTIONS: PolicySection[] = [
     linkRefundPolicy: true,
   },
   {
-    number: 6,
+    number: 7,
     title: 'Service Availability',
     paragraphs: [
       'GigaMart reserves the right to temporarily suspend services for maintenance, technical updates or circumstances beyond our control.',
     ],
   },
   {
-    number: 7,
+    number: 8,
     title: 'Changes to These Terms',
     paragraphs: [
       'We may update these terms when necessary. Any changes will be published on this page.',
     ],
   },
   {
-    number: 8,
+    number: 9,
     title: 'Contact',
     paragraphs: [
       'For questions or concerns regarding these terms, please contact GigaMart through our website’s support channels.',
@@ -270,9 +288,9 @@ const REFUND_SECTIONS: PolicySection[] = [
   },
   {
     number: 4,
-    title: 'Pending or Failed Transactions',
+    title: 'Pending, Paused (Duplicate) or Failed Transactions',
     paragraphs: [
-      'If payment is deducted but an order remains unsuccessful or undelivered, the customer should contact support for verification and assistance.',
+      'If payment is deducted but an order remains unsuccessful, undelivered, or automatically paused as a duplicate (same network, data package size, and recipient number within 10 minutes), the customer should contact support for verification and either manual dispatch or a refund.',
     ],
   },
   {

@@ -38,7 +38,7 @@ service cloud.firestore {
 
     function isValidUserSettings(data, userId) {
       return data.keys().hasAll(['ownerId', 'name', 'greetingStyle', 'theme', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'name', 'email', 'phone', 'greetingStyle', 'theme', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'email', 'phone', 'greetingStyle', 'theme', 'isVip', 'avatarId', 'createdAt', 'updatedAt'])
         && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
         && data.ownerId == userId
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
@@ -46,6 +46,8 @@ service cloud.firestore {
         && (!('phone' in data) || (data.phone is string && data.phone.size() <= 15))
         && data.greetingStyle is string && data.greetingStyle in ['twi', 'english']
         && data.theme is string && data.theme in ['gold', 'pink', 'rose', 'crimson', 'orange', 'purple', 'indigo', 'ocean', 'cyan', 'teal', 'emerald', 'lime']
+        && (!('isVip' in data) || data.isVip is bool)
+        && (!('avatarId' in data) || (data.avatarId is string && data.avatarId.size() <= 40))
         && data.updatedAt == request.time;
     }
 
@@ -163,7 +165,7 @@ service cloud.firestore {
         && data.accountId == accountId
         && data.sender is string && data.sender in ['user', 'admin']
         && data.senderUid is string && data.senderUid.size() >= 1 && data.senderUid.size() <= 128
-        && data.senderUid == request.auth.uid
+        && (data.senderUid == request.auth.uid || isAdmin())
         && data.text is string && data.text.size() >= 1 && data.text.size() <= 1500
         && data.createdAtIso is string && data.createdAtIso.size() <= 40
         && data.createdAtMs is number && data.createdAtMs > 0
@@ -205,6 +207,49 @@ service cloud.firestore {
         && data.updatedAt == request.time;
     }
 
+    function isValidRecentlyDeletedAccount(data, accountId) {
+      return data.keys().hasAll([
+          'accountId', 'ownerId', 'name', 'isVip', 'deletedAtIso', 'deletedAtMs', 'expiresAtMs',
+          'ordersCount', 'transactionsCount', 'totalDeposited', 'totalGbSold', 'messagesCount',
+          'deletedBy', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'accountId', 'ownerId', 'name', 'email', 'phone', 'greetingStyle', 'theme', 'isVip', 'avatarId',
+          'deletedAtIso', 'deletedAtMs', 'expiresAtMs', 'ordersCount', 'transactionsCount',
+          'totalDeposited', 'totalGbSold', 'messagesCount', 'supportThreadLastMessage',
+          'supportThreadLastSender', 'supportThreadUnreadForAdmin', 'supportThreadCreatedAtIso',
+          'supportThreadUpdatedAtIso', 'originalCreatedAtIso', 'deletedBy', 'updatedAt'
+        ])
+        && data.accountId is string && data.accountId.size() >= 1 && data.accountId.size() <= 128
+        && data.accountId == accountId
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.ownerId == accountId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && (!('email' in data) || (data.email is string && data.email.size() <= 160))
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 24))
+        && (!('greetingStyle' in data) || (data.greetingStyle is string && data.greetingStyle in ['twi', 'english']))
+        && (!('theme' in data) || (data.theme is string && data.theme in ['gold', 'pink', 'rose', 'crimson', 'orange', 'purple', 'indigo', 'ocean', 'cyan', 'teal', 'emerald', 'lime']))
+        && data.isVip is bool
+        && (!('avatarId' in data) || (data.avatarId is string && data.avatarId.size() <= 40))
+        && data.deletedAtIso is string && data.deletedAtIso.size() <= 40
+        && data.deletedAtMs is number && data.deletedAtMs > 0
+        && data.expiresAtMs is number && data.expiresAtMs > data.deletedAtMs
+        && data.ordersCount is number && data.ordersCount >= 0
+        && data.transactionsCount is number && data.transactionsCount >= 0
+        && data.totalDeposited is number && data.totalDeposited >= 0
+        && data.totalGbSold is number && data.totalGbSold >= 0
+        && data.messagesCount is number && data.messagesCount >= 0
+        && (!('supportThreadLastMessage' in data) || (data.supportThreadLastMessage is string && data.supportThreadLastMessage.size() <= 1000))
+        && (!('supportThreadLastSender' in data) || (data.supportThreadLastSender is string && data.supportThreadLastSender in ['user', 'admin']))
+        && (!('supportThreadUnreadForAdmin' in data) || (data.supportThreadUnreadForAdmin is number && data.supportThreadUnreadForAdmin >= 0))
+        && (!('supportThreadCreatedAtIso' in data) || (data.supportThreadCreatedAtIso is string && data.supportThreadCreatedAtIso.size() <= 40))
+        && (!('supportThreadUpdatedAtIso' in data) || (data.supportThreadUpdatedAtIso is string && data.supportThreadUpdatedAtIso.size() <= 40))
+        && (!('originalCreatedAtIso' in data) || (data.originalCreatedAtIso is string && data.originalCreatedAtIso.size() <= 40))
+        && data.deletedBy is string && data.deletedBy.size() >= 1 && data.deletedBy.size() <= 128
+        && data.deletedBy == request.auth.uid
+        && data.updatedAt == request.time;
+    }
+
     // Admin roster: managed exclusively in Firebase Console (never writable from clients)
     match /admins/{uid} {
       allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
@@ -237,14 +282,29 @@ service cloud.firestore {
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();
-      allow create: if isValidId(userId) && isOwner(userId)
+      allow create: if isValidId(userId)
         && isValidUserSettings(incoming(), userId)
-        && (!('createdAt' in incoming()) || incoming().createdAt == request.time);
-      allow update: if isValidId(userId) && isOwner(userId)
+        && (!('createdAt' in incoming()) || incoming().createdAt == request.time)
+        && (
+          (isOwner(userId) && (!('isVip' in incoming()) || incoming().isVip == false))
+          || isAdmin()
+        );
+      allow update: if isValidId(userId)
         && isValidUserSettings(incoming(), userId)
-        && incoming().ownerId == existing().ownerId
+        && (!('ownerId' in existing()) || incoming().ownerId == existing().ownerId)
         && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
-        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'phone', 'greetingStyle', 'theme', 'updatedAt']);
+        && (
+          (isOwner(userId)
+            && (!('isVip' in existing()) ? (!('isVip' in incoming()) || incoming().isVip == false) : incoming().isVip == existing().isVip)
+            && (
+              ('ownerId' in existing()
+                && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'phone', 'greetingStyle', 'theme', 'avatarId', 'updatedAt']))
+              || (!('ownerId' in existing())
+                && incoming().diff(existing()).affectedKeys().hasOnly(['ownerId', 'name', 'email', 'phone', 'greetingStyle', 'theme', 'avatarId', 'updatedAt']))
+            ))
+          || (isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['isVip', 'updatedAt']))
+        );
       allow delete: if isValidId(userId) && isAdmin();
 
       match /orders/{orderDocId} {
@@ -253,7 +313,7 @@ service cloud.firestore {
           isAdmin()
           || (isOwner(userId) && resource.data.ownerId == request.auth.uid)
         );
-        allow create: if isValidId(userId) && isValidId(orderDocId) && isOwner(userId)
+        allow create: if isValidId(userId) && isValidId(orderDocId) && (isOwner(userId) || isAdmin())
           && isValidUserOrder(incoming(), userId);
         allow update: if isValidId(userId) && isValidId(orderDocId)
           && isValidUserOrder(incoming(), userId)
@@ -283,7 +343,7 @@ service cloud.firestore {
           isAdmin()
           || (isOwner(userId) && resource.data.ownerId == request.auth.uid)
         );
-        allow create: if isValidId(userId) && isValidId(txDocId) && isOwner(userId)
+        allow create: if isValidId(userId) && isValidId(txDocId) && (isOwner(userId) || isAdmin())
           && isValidUserTransaction(incoming(), userId);
         allow update: if isValidId(userId) && isValidId(txDocId) && isOwner(userId)
           && isValidUserTransaction(incoming(), userId)
@@ -305,7 +365,7 @@ service cloud.firestore {
       allow create: if isValidId(accountId) && isValidSupportThread(incoming(), accountId)
         && (
           (isOwner(accountId) && incoming().lastSender == 'user')
-          || (isAdmin() && incoming().lastSender == 'admin')
+          || isAdmin()
         );
       allow update: if isValidId(accountId) && isValidSupportThread(incoming(), accountId)
         && incoming().accountId == existing().accountId
@@ -335,7 +395,7 @@ service cloud.firestore {
           && existsAfter(/databases/$(database)/documents/supportThreads/$(accountId))
           && (
             (isOwner(accountId) && incoming().sender == 'user')
-            || (isAdmin() && incoming().sender == 'admin')
+            || isAdmin()
           );
         allow update: if false;
         allow delete: if isValidId(accountId) && isValidId(messageId) && isAdmin();
@@ -369,6 +429,44 @@ service cloud.firestore {
           'customerName', 'lastPlan', 'verifiedAtIso', 'verifiedAtMs', 'updatedAt'
         ]);
       allow delete: if isValidId(entryId) && isAdmin();
+    }
+
+    // Admin 48-hour Recently Deleted accounts recycle bin (admin-only)
+    match /recentlyDeleted/{accountId} {
+      allow get: if isValidId(accountId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(accountId)
+        && isAdmin()
+        && isValidRecentlyDeletedAccount(incoming(), accountId);
+      allow update: if false;
+      allow delete: if isValidId(accountId) && isAdmin();
+
+      match /orders/{orderDocId} {
+        allow get: if isValidId(accountId) && isValidId(orderDocId) && isAdmin();
+        allow list: if isValidId(accountId) && isAdmin();
+        allow create: if isValidId(accountId) && isValidId(orderDocId) && isAdmin()
+          && isValidUserOrder(incoming(), accountId);
+        allow update: if false;
+        allow delete: if isValidId(accountId) && isValidId(orderDocId) && isAdmin();
+      }
+
+      match /transactions/{txDocId} {
+        allow get: if isValidId(accountId) && isValidId(txDocId) && isAdmin();
+        allow list: if isValidId(accountId) && isAdmin();
+        allow create: if isValidId(accountId) && isValidId(txDocId) && isAdmin()
+          && isValidUserTransaction(incoming(), accountId);
+        allow update: if false;
+        allow delete: if isValidId(accountId) && isValidId(txDocId) && isAdmin();
+      }
+
+      match /messages/{messageId} {
+        allow get: if isValidId(accountId) && isValidId(messageId) && isAdmin();
+        allow list: if isValidId(accountId) && isAdmin();
+        allow create: if isValidId(accountId) && isValidId(messageId) && isAdmin()
+          && isValidSupportMessage(incoming(), accountId);
+        allow update: if false;
+        allow delete: if isValidId(accountId) && isValidId(messageId) && isAdmin();
+      }
     }
   }
 }

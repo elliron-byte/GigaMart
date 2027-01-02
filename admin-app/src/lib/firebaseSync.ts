@@ -468,6 +468,7 @@ export interface FirebaseAdminAccountSummary {
   name: string;
   email: string;
   phone: string;
+  isVip?: boolean;
   createdAt: string;
   lastSeenAt: string;
   totalDeposited: number;
@@ -482,6 +483,22 @@ export interface FirebaseAdminAccountDetail extends FirebaseAdminAccountSummary 
   orders: (OrderRecord & { docId: string })[];
   transactions: TransactionRecord[];
   messages: FirebaseSupportMessage[];
+}
+
+export interface FirebaseRecentlyDeletedAccount {
+  accountId: string;
+  name: string;
+  email: string;
+  phone: string;
+  isVip: boolean;
+  deletedAtIso: string;
+  deletedAtMs: number;
+  expiresAtMs: number;
+  ordersCount: number;
+  transactionsCount: number;
+  totalDeposited: number;
+  totalGbSold: number;
+  messagesCount: number;
 }
 
 function isPermissionDeniedError(err: unknown): boolean {
@@ -1029,12 +1046,273 @@ async function deleteSubcollectionDocs(pathSegments: [string, ...string[]]): Pro
   }
 }
 
-export async function deleteFirebaseAccount(accountId: string): Promise<FirebaseOpResult> {
+const RETENTION_48H_MS = 48 * 60 * 60 * 1000;
+
+async function writeBatchedPayloads(
+  items: Array<{ refPath: [string, ...string[]]; data: Record<string, unknown> }>
+): Promise<void> {
+  for (let i = 0; i < items.length; i += 350) {
+    const chunk = items.slice(i, i + 350);
+    const batch = writeBatch(db);
+    for (const item of chunk) {
+      const [first, ...rest] = item.refPath;
+      batch.set(doc(db, first, ...rest), item.data);
+    }
+    await batch.commit();
+  }
+}
+
+export async function setFirebaseAccountVip(
+  accountId: string,
+  isVip: boolean,
+  fallbackProfile?: { name?: string; email?: string; phone?: string }
+): Promise<FirebaseOpResult<{ accountId: string; isVip: boolean }>> {
+  const safeId = sanitizeDocId(accountId);
+  if (!auth.currentUser || !safeId) {
+    return { ok: false, error: 'Sign in with your Firebase admin account first.' };
+  }
+  try {
+    const userRef = doc(db, 'users', safeId);
+    const snap = await getDoc(userRef);
+    if (snap.exists()) {
+      await updateDoc(userRef, {
+        isVip: Boolean(isVip),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(userRef, {
+        ownerId: safeId,
+        name: String(fallbackProfile?.name || 'Customer').trim().slice(0, 100) || 'Customer',
+        email: String(fallbackProfile?.email || '').trim().slice(0, 160),
+        phone: String(fallbackProfile?.phone || '').replace(/\D/g, '').slice(0, 15),
+        greetingStyle: 'english',
+        theme: 'gold',
+        isVip: Boolean(isVip),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return { ok: true, data: { accountId: safeId, isVip: Boolean(isVip) } };
+  } catch (err) {
+    return {
+      ok: false,
+      permissionDenied: isPermissionDeniedError(err),
+      error: formatFsError(err, 'Could not update VIP status in Firebase.'),
+    };
+  }
+}
+
+export async function permanentlyDeleteAccountFromFirebase(
+  accountId: string
+): Promise<FirebaseOpResult> {
   const safeId = sanitizeDocId(accountId);
   if (!auth.currentUser || !safeId) {
     return { ok: false, error: 'Invalid account ID.' };
   }
   try {
+    await deleteSubcollectionDocs(['recentlyDeleted', safeId, 'orders']).catch(() => undefined);
+    await deleteSubcollectionDocs(['recentlyDeleted', safeId, 'transactions']).catch(() => undefined);
+    await deleteSubcollectionDocs(['recentlyDeleted', safeId, 'messages']).catch(() => undefined);
+    await deleteDoc(doc(db, 'recentlyDeleted', safeId));
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      permissionDenied: isPermissionDeniedError(err),
+      error: formatFsError(err, 'Could not permanently delete account from Firebase.'),
+    };
+  }
+}
+
+export async function deleteFirebaseAccount(accountId: string): Promise<FirebaseOpResult> {
+  const uid = auth.currentUser?.uid;
+  const safeId = sanitizeDocId(accountId);
+  if (!uid || !safeId) {
+    return { ok: false, error: 'Invalid account ID.' };
+  }
+  try {
+    const [userSnap, ordersSnap, txSnap, threadSnap, msgsSnap] = await Promise.all([
+      getDoc(doc(db, 'users', safeId)),
+      getDocs(query(collection(db, 'users', safeId, 'orders'), limit(400))).catch(() => null),
+      getDocs(query(collection(db, 'users', safeId, 'transactions'), limit(400))).catch(() => null),
+      getDoc(doc(db, 'supportThreads', safeId)).catch(() => null),
+      getDocs(query(collection(db, 'supportThreads', safeId, 'messages'), limit(400))).catch(() => null),
+    ]);
+
+    const userData = userSnap.exists() ? (userSnap.data() as Record<string, unknown>) : null;
+    const threadData =
+      threadSnap && threadSnap.exists() ? (threadSnap.data() as Record<string, unknown>) : null;
+
+    if (userData || threadData) {
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const expiresAtMs = nowMs + RETENTION_48H_MS;
+
+      let totalDeposited = 0;
+      let totalGbSold = 0;
+      const orderPayloads: Array<{ refPath: [string, ...string[]]; data: Record<string, unknown> }> = [];
+      if (ordersSnap) {
+        for (const od of ordersSnap.docs) {
+          const o = od.data() as Record<string, unknown>;
+          const st = String(o.status ?? 'Pending');
+          const stLower = st.toLowerCase();
+          if (stLower !== 'failed' && stLower !== 'cancelled' && stLower !== 'refunded') {
+            totalGbSold += Number(o.gb ?? 0);
+          }
+          const createdAtMs =
+            Number(o.createdAtMs) > 0
+              ? Number(o.createdAtMs)
+              : Date.parse(String(o.createdAtIso || '')) || nowMs;
+          const netRaw = String(o.network ?? 'MTN');
+          const net = ['MTN', 'ATigo', 'Telecel', 'Checkers'].includes(netRaw) ? netRaw : 'MTN';
+          const status = ALLOWED_ORDER_STATUSES.has(st) ? st : 'Pending';
+          const cleanOrder: Record<string, unknown> = {
+            ownerId: safeId,
+            orderId: String(o.orderId ?? od.id).slice(0, 120) || od.id,
+            network: net,
+            recipient: String(o.recipient ?? '—').slice(0, 24) || '—',
+            amount: Math.max(0, Number(o.amount ?? 0)),
+            status,
+            createdAtMs,
+            updatedAt: serverTimestamp(),
+          };
+          if (o.planLabel) cleanOrder.planLabel = String(o.planLabel).slice(0, 60);
+          if (typeof o.gb === 'number' && Number.isFinite(o.gb)) cleanOrder.gb = Math.max(0, o.gb);
+          if (o.source) cleanOrder.source = String(o.source).slice(0, 24);
+          if (o.orderReference) cleanOrder.orderReference = String(o.orderReference).slice(0, 120);
+          if (o.purchaseId) cleanOrder.purchaseId = String(o.purchaseId).slice(0, 120);
+          if (o.transactionReference) cleanOrder.transactionReference = String(o.transactionReference).slice(0, 120);
+          if (o.paystackReference) cleanOrder.paystackReference = String(o.paystackReference).slice(0, 120);
+          if (o.createdAtIso) cleanOrder.createdAtIso = String(o.createdAtIso).slice(0, 40);
+          if (o.updatedAtIso) cleanOrder.updatedAtIso = String(o.updatedAtIso).slice(0, 40);
+          orderPayloads.push({
+            refPath: ['recentlyDeleted', safeId, 'orders', sanitizeDocId(od.id)],
+            data: cleanOrder,
+          });
+        }
+      }
+
+      const txPayloads: Array<{ refPath: [string, ...string[]]; data: Record<string, unknown> }> = [];
+      if (txSnap) {
+        for (const td of txSnap.docs) {
+          const t = td.data() as Record<string, unknown>;
+          const rawType = String(t.type ?? 'order').toLowerCase();
+          const txType = ['deposit', 'order', 'refund', 'withdrawal'].includes(rawType)
+            ? rawType
+            : 'order';
+          const amt = Math.max(0, Number(t.amount ?? 0));
+          if (txType === 'deposit') totalDeposited += amt;
+          const createdAtMs =
+            Number(t.createdAtMs) > 0
+              ? Number(t.createdAtMs)
+              : Date.parse(String(t.createdAtIso || '')) || nowMs;
+          const cleanTx: Record<string, unknown> = {
+            ownerId: safeId,
+            txId: String(t.txId ?? td.id).slice(0, 120) || td.id,
+            type: txType,
+            amount: amt,
+            reference: String(t.reference ?? td.id).slice(0, 120) || td.id,
+            createdAtMs,
+            updatedAt: serverTimestamp(),
+          };
+          if (t.method) cleanTx.method = String(t.method).slice(0, 60);
+          if (t.description) cleanTx.description = String(t.description).slice(0, 200);
+          if (typeof t.balanceAfter === 'number' && Number.isFinite(t.balanceAfter)) {
+            cleanTx.balanceAfter = Math.max(0, t.balanceAfter);
+          }
+          if (t.createdAtIso) cleanTx.createdAtIso = String(t.createdAtIso).slice(0, 40);
+          txPayloads.push({
+            refPath: ['recentlyDeleted', safeId, 'transactions', sanitizeDocId(td.id)],
+            data: cleanTx,
+          });
+        }
+      }
+
+      const msgPayloads: Array<{ refPath: [string, ...string[]]; data: Record<string, unknown> }> = [];
+      if (msgsSnap) {
+        for (const md of msgsSnap.docs) {
+          const m = md.data() as Record<string, unknown>;
+          const text = String(m.text ?? '').trim().slice(0, 1500);
+          if (!text) continue;
+          const createdAtMs =
+            Number(m.createdAtMs) > 0
+              ? Number(m.createdAtMs)
+              : Date.parse(String(m.createdAtIso || '')) || nowMs;
+          msgPayloads.push({
+            refPath: ['recentlyDeleted', safeId, 'messages', sanitizeDocId(md.id)],
+            data: {
+              messageId: String(m.messageId ?? md.id).slice(0, 120) || md.id,
+              accountId: safeId,
+              sender: m.sender === 'admin' ? 'admin' : 'user',
+              senderUid: String(m.senderUid ?? safeId).slice(0, 128) || safeId,
+              text,
+              createdAtIso: String(m.createdAtIso ?? nowIso).slice(0, 40),
+              createdAtMs,
+              updatedAt: serverTimestamp(),
+            },
+          });
+        }
+      }
+
+      const createdAtRaw = userData?.createdAt as { toDate?: () => Date } | string | undefined;
+      let originalCreatedAtIso = '';
+      if (createdAtRaw && typeof createdAtRaw === 'object' && typeof createdAtRaw.toDate === 'function') {
+        originalCreatedAtIso = createdAtRaw.toDate().toISOString().slice(0, 40);
+      } else if (typeof createdAtRaw === 'string') {
+        originalCreatedAtIso = createdAtRaw.slice(0, 40);
+      }
+
+      const rawTheme = String(userData?.theme ?? 'gold') as AccentTheme;
+      const cleanAvatarId =
+        typeof userData?.avatarId === 'string' ? userData.avatarId.trim().slice(0, 40) : '';
+      const archiveDoc: Record<string, unknown> = {
+        accountId: safeId,
+        ownerId: safeId,
+        name: String(userData?.name ?? threadData?.name ?? 'Customer').trim().slice(0, 100) || 'Customer',
+        email: String(userData?.email ?? threadData?.email ?? '').slice(0, 160),
+        phone: String(userData?.phone ?? threadData?.phone ?? '').slice(0, 24),
+        greetingStyle: userData?.greetingStyle === 'english' ? 'english' : 'twi',
+        theme: VALID_THEMES.has(rawTheme) ? rawTheme : 'gold',
+        isVip: userData?.isVip === true,
+        ...(cleanAvatarId ? { avatarId: cleanAvatarId } : {}),
+        deletedAtIso: nowIso,
+        deletedAtMs: nowMs,
+        expiresAtMs,
+        ordersCount: orderPayloads.length,
+        transactionsCount: txPayloads.length,
+        totalDeposited: Number(totalDeposited.toFixed(2)),
+        totalGbSold: Number(totalGbSold.toFixed(2)),
+        messagesCount: msgPayloads.length,
+        deletedBy: uid,
+        updatedAt: serverTimestamp(),
+      };
+      if (originalCreatedAtIso) archiveDoc.originalCreatedAtIso = originalCreatedAtIso;
+      if (threadData) {
+        archiveDoc.supportThreadLastMessage = String(threadData.lastMessage ?? '').slice(0, 1000);
+        archiveDoc.supportThreadLastSender = threadData.lastSender === 'admin' ? 'admin' : 'user';
+        archiveDoc.supportThreadUnreadForAdmin = Math.max(0, Number(threadData.unreadForAdmin ?? 0));
+        if (threadData.createdAtIso) {
+          archiveDoc.supportThreadCreatedAtIso = String(threadData.createdAtIso).slice(0, 40);
+        }
+        if (threadData.updatedAtIso) {
+          archiveDoc.supportThreadUpdatedAtIso = String(threadData.updatedAtIso).slice(0, 40);
+        }
+      }
+
+      try {
+        await setDoc(doc(db, 'recentlyDeleted', safeId), archiveDoc);
+      } catch (archiveErr) {
+        if ('avatarId' in archiveDoc && isPermissionDeniedError(archiveErr)) {
+          const fallbackArchive = { ...archiveDoc };
+          delete fallbackArchive.avatarId;
+          await setDoc(doc(db, 'recentlyDeleted', safeId), fallbackArchive);
+        } else {
+          throw archiveErr;
+        }
+      }
+      await writeBatchedPayloads([...orderPayloads, ...txPayloads, ...msgPayloads]);
+    }
+
     await deleteSubcollectionDocs(['users', safeId, 'orders']);
     await deleteSubcollectionDocs(['users', safeId, 'transactions']);
     await deleteSubcollectionDocs(['supportThreads', safeId, 'messages']).catch(() => undefined);
@@ -1045,7 +1323,168 @@ export async function deleteFirebaseAccount(accountId: string): Promise<Firebase
     return {
       ok: false,
       permissionDenied: isPermissionDeniedError(err),
-      error: formatFsError(err, 'Could not delete account from Firebase.'),
+      error: formatFsError(err, 'Could not move account to Recently Deleted.'),
+    };
+  }
+}
+
+export async function loadRecentlyDeletedFromFirebase(): Promise<
+  FirebaseOpResult<FirebaseRecentlyDeletedAccount[]>
+> {
+  if (!auth.currentUser) {
+    return { ok: false, error: 'Sign in with your Firebase account first.' };
+  }
+  try {
+    const snap = await getDocs(query(collection(db, 'recentlyDeleted'), limit(150)));
+    const nowMs = Date.now();
+    const active: FirebaseRecentlyDeletedAccount[] = [];
+    const expiredIds: string[] = [];
+
+    for (const d of snap.docs) {
+      const data = d.data() as Record<string, unknown>;
+      const expiresAtMs = Number(data.expiresAtMs ?? 0);
+      if (!Number.isFinite(expiresAtMs) || nowMs >= expiresAtMs) {
+        expiredIds.push(d.id);
+        continue;
+      }
+      active.push({
+        accountId: String(data.accountId ?? d.id),
+        name: String(data.name ?? 'Customer'),
+        email: String(data.email ?? ''),
+        phone: String(data.phone ?? ''),
+        isVip: data.isVip === true,
+        deletedAtIso: String(data.deletedAtIso ?? new Date().toISOString()),
+        deletedAtMs: Number(data.deletedAtMs ?? 0),
+        expiresAtMs,
+        ordersCount: Number(data.ordersCount ?? 0),
+        transactionsCount: Number(data.transactionsCount ?? 0),
+        totalDeposited: Number(data.totalDeposited ?? 0),
+        totalGbSold: Number(data.totalGbSold ?? 0),
+        messagesCount: Number(data.messagesCount ?? 0),
+      });
+    }
+
+    if (expiredIds.length > 0) {
+      void Promise.all(expiredIds.map((id) => permanentlyDeleteAccountFromFirebase(id)));
+    }
+
+    active.sort((a, b) => b.deletedAtMs - a.deletedAtMs);
+    return { ok: true, data: active };
+  } catch (err) {
+    return {
+      ok: false,
+      permissionDenied: isPermissionDeniedError(err),
+      error: formatFsError(err, 'Could not load Recently Deleted accounts from Firebase.'),
+    };
+  }
+}
+
+export async function restoreDeletedAccountFromFirebase(
+  accountId: string
+): Promise<FirebaseOpResult> {
+  const safeId = sanitizeDocId(accountId);
+  if (!auth.currentUser || !safeId) {
+    return { ok: false, error: 'Invalid account ID.' };
+  }
+  try {
+    const archiveSnap = await getDoc(doc(db, 'recentlyDeleted', safeId));
+    if (!archiveSnap.exists()) {
+      return { ok: false, error: 'This account is no longer in Recently Deleted.' };
+    }
+    const data = archiveSnap.data() as Record<string, unknown>;
+    const expiresAtMs = Number(data.expiresAtMs ?? 0);
+    if (!Number.isFinite(expiresAtMs) || Date.now() >= expiresAtMs) {
+      await permanentlyDeleteAccountFromFirebase(safeId).catch(() => undefined);
+      return { ok: false, error: '48-hour recovery window has expired and this account was purged.' };
+    }
+
+    const rawTheme = String(data.theme ?? 'gold') as AccentTheme;
+    const restoredAvatarId =
+      typeof data.avatarId === 'string' ? data.avatarId.trim().slice(0, 40) : '';
+    const restoredUserPayload: Record<string, unknown> = {
+      ownerId: safeId,
+      name: String(data.name ?? 'Customer').slice(0, 100) || 'Customer',
+      email: String(data.email ?? '').slice(0, 160),
+      phone: String(data.phone ?? '').replace(/\D/g, '').slice(0, 15),
+      greetingStyle: data.greetingStyle === 'english' ? 'english' : 'twi',
+      theme: VALID_THEMES.has(rawTheme) ? rawTheme : 'gold',
+      isVip: data.isVip === true,
+      ...(restoredAvatarId ? { avatarId: restoredAvatarId } : {}),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    try {
+      await setDoc(doc(db, 'users', safeId), restoredUserPayload);
+    } catch (restoreErr) {
+      if ('avatarId' in restoredUserPayload && isPermissionDeniedError(restoreErr)) {
+        const fallbackUser = { ...restoredUserPayload };
+        delete fallbackUser.avatarId;
+        await setDoc(doc(db, 'users', safeId), fallbackUser);
+      } else {
+        throw restoreErr;
+      }
+    }
+
+    const [ordersSnap, txSnap, msgsSnap] = await Promise.all([
+      getDocs(query(collection(db, 'recentlyDeleted', safeId, 'orders'), limit(400))).catch(() => null),
+      getDocs(query(collection(db, 'recentlyDeleted', safeId, 'transactions'), limit(400))).catch(() => null),
+      getDocs(query(collection(db, 'recentlyDeleted', safeId, 'messages'), limit(400))).catch(() => null),
+    ]);
+
+    const restoreWrites: Array<{ refPath: [string, ...string[]]; data: Record<string, unknown> }> = [];
+    if (ordersSnap) {
+      for (const od of ordersSnap.docs) {
+        const o = { ...(od.data() as Record<string, unknown>), ownerId: safeId, updatedAt: serverTimestamp() };
+        restoreWrites.push({ refPath: ['users', safeId, 'orders', od.id], data: o });
+      }
+    }
+    if (txSnap) {
+      for (const td of txSnap.docs) {
+        const t = { ...(td.data() as Record<string, unknown>), ownerId: safeId, updatedAt: serverTimestamp() };
+        restoreWrites.push({ refPath: ['users', safeId, 'transactions', td.id], data: t });
+      }
+    }
+    if (restoreWrites.length > 0) {
+      await writeBatchedPayloads(restoreWrites);
+    }
+
+    const msgDocs = msgsSnap ? msgsSnap.docs : [];
+    if (msgDocs.length > 0 || typeof data.supportThreadLastMessage === 'string') {
+      await setDoc(doc(db, 'supportThreads', safeId), {
+        accountId: safeId,
+        ownerId: safeId,
+        name: String(data.name ?? 'Customer').slice(0, 100) || 'Customer',
+        email: String(data.email ?? '').slice(0, 160),
+        phone: String(data.phone ?? '').slice(0, 24),
+        lastMessage: String(data.supportThreadLastMessage ?? ''),
+        lastSender: data.supportThreadLastSender === 'admin' ? 'admin' : 'user',
+        unreadForAdmin: Number(data.supportThreadUnreadForAdmin ?? 0),
+        messageCount: msgDocs.length,
+        createdAtIso: String(data.supportThreadCreatedAtIso ?? new Date().toISOString()),
+        updatedAtIso: String(data.supportThreadUpdatedAtIso ?? new Date().toISOString()),
+        updatedAt: serverTimestamp(),
+      });
+      if (msgDocs.length > 0) {
+        await writeBatchedPayloads(
+          msgDocs.map((md) => ({
+            refPath: ['supportThreads', safeId, 'messages', md.id],
+            data: {
+              ...(md.data() as Record<string, unknown>),
+              accountId: safeId,
+              updatedAt: serverTimestamp(),
+            },
+          }))
+        );
+      }
+    }
+
+    await permanentlyDeleteAccountFromFirebase(safeId);
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      permissionDenied: isPermissionDeniedError(err),
+      error: formatFsError(err, 'Could not restore account from Firebase.'),
     };
   }
 }
@@ -1125,6 +1564,7 @@ export async function loadAllFirebaseAccounts(): Promise<
           name: String(data.name ?? 'Customer'),
           email: String(data.email ?? ''),
           phone: String(data.phone ?? ''),
+          isVip: data.isVip === true,
           createdAt,
           lastSeenAt,
           totalDeposited: Number(totalDeposited.toFixed(2)),
@@ -1338,6 +1778,7 @@ export async function loadFirebaseAccountDetail(
         name: String(userData.name ?? 'Customer'),
         email: String(userData.email ?? ''),
         phone: String(userData.phone ?? ''),
+        isVip: userData.isVip === true,
         createdAt,
         lastSeenAt,
         totalDeposited: Number(totalDeposited.toFixed(2)),

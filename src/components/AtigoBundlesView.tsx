@@ -254,7 +254,7 @@ export function AtigoBundlesView({
       {/* 3. Amber Notice Bar */}
       <div className="dm-keep-dark rounded-[12px] bg-[#211912] border border-amber-500/45 px-4 py-2.5 text-center text-[12.5px] text-amber-300">
         <AlertTriangle className="w-3.5 h-3.5 inline-block mr-1.5 -mt-0.5 text-amber-400" />
-        Always check client balance before placing · SMS may not be received after delivery ·{' '}
+        Always check client balance before placing · Same-size duplicate orders to the same number within 10 min are flagged &amp; paused · SMS may delay ·{' '}
         <button
           type="button"
           onClick={() => setInfoModal('details')}
@@ -374,7 +374,7 @@ export function AtigoBundlesView({
             <p className="text-xs text-slate-300 leading-relaxed">
               {infoModal === 'info'
                 ? 'AirtelTigo iShare bundles deliver instantaneously to valid AirtelTigo Ghana numbers (026, 027, 056, 057) and do not expire.'
-                : 'Always confirm the recipient balance before placing an order. In some cases SMS confirmation may not arrive immediately—have the client dial *124# or check the AT app to confirm receipt.'}
+                : 'Always confirm the recipient balance before placing an order. In some cases SMS confirmation may not arrive immediately—have the client dial *124# or check the AT app to confirm receipt. Ordering the exact same data size/package to the same number within 10 minutes will be automatically flagged as a duplicate and paused before processing.'}
             </p>
             <div className="mt-4 flex justify-end">
               <button

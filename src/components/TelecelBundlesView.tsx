@@ -413,7 +413,7 @@ export function TelecelBundlesView({
 
       {/* 3. Red Refund Notice Strip */}
       <div className="dm-keep-dark rounded-[12px] bg-[#26141a]/80 border border-[#ef4444]/40 px-4 py-2.5 text-center text-[12.5px] text-rose-200/90">
-        No refunds for wrong numbers ·{' '}
+        Delivery times vary • Duplicate same-size orders to the same number within 10 min are flagged &amp; paused • No refunds for wrong numbers ·{' '}
         <button
           type="button"
           onClick={() => setInfoModal('terms')}
@@ -551,8 +551,8 @@ export function TelecelBundlesView({
               {infoModal === 'info'
                 ? 'Telecel Ghana bundles support data rollover with a 60-day duration on valid Telecel SIMs (020 and 050).'
                 : infoModal === 'delay'
-                ? 'During busy network periods or carrier updates, Telecel deliveries may move from the fast lane (2 min) into the standard queue. Avoid placing duplicate orders while one is processing.'
-                : 'Double-check Telecel recipient numbers before confirming—wrong numbers cannot be refunded once dispatched.'}
+                ? 'During busy network periods or carrier updates, Telecel deliveries may move from the fast lane (2 min) into the standard queue. Avoid placing duplicate orders while one is processing—same-size orders to the same number within 10 minutes are flagged and paused.'
+                : 'Delivery times vary depending on network load. Double-check Telecel recipient numbers before confirming—wrong numbers cannot be refunded once dispatched. Ordering the exact same data size/package to the same number again within 10 minutes will be automatically flagged as a duplicate and paused before processing.'}
             </p>
             <div className="mt-4 flex justify-end">
               <button

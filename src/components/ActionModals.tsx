@@ -341,9 +341,14 @@ export function InfoDocModal({
         </div>
       )}
       {doc === 'terms' && (
-        <p className="text-xs text-slate-300 leading-relaxed">
-          GigaMart Ghana provides wholesale data bundles and WAEC result checkers for personal and reseller use. Always verify recipient numbers before confirming orders, as delivered network bundles cannot be reversed.
-        </p>
+        <div className="space-y-2.5 text-xs text-slate-300 leading-relaxed">
+          <p>
+            GigaMart Ghana provides wholesale and retail data bundles and WAEC result checkers for personal and reseller use. Always verify recipient numbers before confirming orders, as delivered network bundles cannot be reversed.
+          </p>
+          <p>
+            <strong className="text-white">Duplicate Orders Policy:</strong> Ordering the same network, data package size, and recipient phone number again within 10 minutes is automatically flagged as a duplicate and paused before processing to prevent double charges. Contact customer support for verification or a refund rather than reordering.
+          </p>
+        </div>
       )}
       {doc === 'privacy' && (
         <p className="text-xs text-slate-300 leading-relaxed">

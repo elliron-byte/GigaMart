@@ -8,7 +8,9 @@ import {
   Check,
   CheckCircle2,
   ChevronRight,
+  Clock,
   Coins,
+  Crown,
   Database,
   KeyRound,
   Loader2,
@@ -20,6 +22,7 @@ import {
   PauseCircle,
   Phone,
   PlayCircle,
+  Plus,
   RefreshCw,
   RotateCcw,
   Save,
@@ -53,20 +56,25 @@ import {
   deleteVerifiedNumberFromFirebase,
   DEFAULT_NETWORK_AVAILABILITY,
   FirebaseAdminAuthConfig,
+  FirebaseRecentlyDeletedAccount,
   getCurrentFirebaseUid,
   loadAdminAuthConfigFromFirebase,
   loadAllFirebaseAccounts,
   loadAllFlaggedOrdersFromFirebase,
   loadFirebaseAccountDetail,
   loadGlobalPricingFromFirebase,
+  loadRecentlyDeletedFromFirebase,
   loadVerifiedNumbersFromFirebase,
   markSupportThreadReadInFirebase,
   NetworkAvailabilitySnapshot,
+  permanentlyDeleteAccountFromFirebase,
+  restoreDeletedAccountFromFirebase,
   saveAdminAuthConfigToFirebase,
   saveGlobalPricingToFirebase,
   saveNetworkAvailabilityToFirebase,
   saveVerifiedNumberInFirebase,
   sendSupportMessageToFirebase,
+  setFirebaseAccountVip,
   subscribeAllSupportThreads,
   subscribeBroadcastNotifications,
   subscribeNetworkAvailability,
@@ -94,6 +102,7 @@ interface AdminAccountSummary {
   name: string;
   email: string;
   phone: string;
+  isVip?: boolean;
   createdAt: string;
   lastSeenAt: string;
   totalDeposited: number;
@@ -191,6 +200,7 @@ function isConversationEndedMessage(text: string): boolean {
 
 export type AdminTab =
   | 'accounts'
+  | 'vip'
   | 'flagged'
   | 'pause-deposits'
   | 'messages'
@@ -199,10 +209,12 @@ export type AdminTab =
   | 'availability'
   | 'tracker'
   | 'verify'
+  | 'recently-deleted'
   | 'security';
 
 export const ADMIN_TAB_ORDER: AdminTab[] = [
   'accounts',
+  'vip',
   'flagged',
   'pause-deposits',
   'messages',
@@ -211,11 +223,14 @@ export const ADMIN_TAB_ORDER: AdminTab[] = [
   'availability',
   'tracker',
   'verify',
+  'recently-deleted',
   'security',
 ];
 
 export interface AdminPanelMeta {
   accountsCount: number;
+  vipCount: number;
+  recentlyDeletedCount: number;
   unreadMessages: number;
   notificationsCount: number;
   verifiedCount: number;
@@ -232,6 +247,7 @@ interface AdminPanelViewProps {
   activeTab?: AdminTab;
   onTabChange?: (tab: AdminTab) => void;
   onMetaChange?: (meta: AdminPanelMeta) => void;
+  onPanelAuthChange?: (authenticated: boolean) => void;
 }
 
 function normalizeGhanaPhoneInput(raw: string): string {
@@ -261,6 +277,17 @@ function formatWholesale(val: number) {
   return `₵${val.toFixed(2)}`;
 }
 
+function formatRetentionRemaining(expiresAtMs: number, currentNowMs: number): string {
+  const remainingMs = Math.max(0, expiresAtMs - currentNowMs);
+  if (remainingMs <= 0) return 'Expiring';
+  const totalMinutes = Math.floor(remainingMs / 60_000);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours > 0) return `${hours}h ${minutes}m left`;
+  if (minutes > 0) return `${minutes}m left`;
+  return '< 1m left';
+}
+
 export function AdminPanelView({
   onBack,
   onPricingChanged,
@@ -269,6 +296,7 @@ export function AdminPanelView({
   activeTab: controlledTab,
   onTabChange,
   onMetaChange,
+  onPanelAuthChange,
 }: AdminPanelViewProps) {
   // Token kept strictly in React memory (never persisted in browser storage)
   const [token, setToken] = useState<string | null>(null);
@@ -377,6 +405,14 @@ export function AdminPanelView({
   const [endingChatId, setEndingChatId] = useState<string | null>(null);
   const [confirmDeleteAccountId, setConfirmDeleteAccountId] = useState<string | null>(null);
   const [deletingAccountId, setDeletingAccountId] = useState<string | null>(null);
+  const [recentlyDeleted, setRecentlyDeleted] = useState<FirebaseRecentlyDeletedAccount[]>([]);
+  const [recentlyDeletedLoading, setRecentlyDeletedLoading] = useState(false);
+  const [restoringAccountId, setRestoringAccountId] = useState<string | null>(null);
+  const [purgingAccountId, setPurgingAccountId] = useState<string | null>(null);
+  const [confirmPurgeAccountId, setConfirmPurgeAccountId] = useState<string | null>(null);
+  const [togglingVipId, setTogglingVipId] = useState<string | null>(null);
+  const [vipAddOpen, setVipAddOpen] = useState(false);
+  const [vipAddSearch, setVipAddSearch] = useState('');
 
   // Verified numbers directory & verification form state
   const [verifiedNumbers, setVerifiedNumbers] = useState<VerifiedNumberRecord[]>([]);
@@ -627,6 +663,13 @@ export function AdminPanelView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  useEffect(() => {
+    onPanelAuthChange?.(!authLoading && Boolean(token));
+    return () => {
+      onPanelAuthChange?.(false);
+    };
+  }, [authLoading, token, onPanelAuthChange]);
+
   const loadAccounts = async () => {
     if (!tokenRef.current) return;
     const [serverRes, fbRes] = await Promise.all([
@@ -642,7 +685,7 @@ export function AdminPanelView({
       const json = (await serverRes.json()) as { status: string; data?: AdminAccountSummary[] };
       if (json.status === 'success' && Array.isArray(json.data)) {
         for (const a of json.data) {
-          merged.set(a.accountId, a);
+          merged.set(a.accountId, { ...a, isVip: Boolean(a.isVip) });
         }
       }
     }
@@ -653,6 +696,7 @@ export function AdminPanelView({
         const prev = merged.get(fa.accountId);
         merged.set(fa.accountId, {
           ...fa,
+          isVip: Boolean(fa.isVip || prev?.isVip),
           ordersCount: Math.max(fa.ordersCount, prev?.ordersCount ?? 0),
           totalDeposited: Math.max(fa.totalDeposited, prev?.totalDeposited ?? 0),
           totalGbSold: Math.max(fa.totalGbSold, prev?.totalGbSold ?? 0),
@@ -670,6 +714,64 @@ export function AdminPanelView({
         (a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt)
       )
     );
+  };
+
+  const loadRecentlyDeleted = async () => {
+    if (!tokenRef.current) return;
+    setRecentlyDeletedLoading(true);
+    try {
+      const [fbRes, srvRes] = await Promise.all([
+        loadRecentlyDeletedFromFirebase().catch(() => ({
+          ok: false as const,
+          permissionDenied: true,
+        })),
+        isServerSessionActive()
+          ? adminFetch('/api/admin/recently-deleted').catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
+      const merged = new Map<string, FirebaseRecentlyDeletedAccount>();
+      const cutoff = Date.now();
+
+      if (srvRes && srvRes.ok) {
+        const json = (await srvRes.json().catch(() => null)) as {
+          status?: string;
+          data?: FirebaseRecentlyDeletedAccount[];
+        } | null;
+        if (json?.status === 'success' && Array.isArray(json.data)) {
+          for (const item of json.data) {
+            if (Number(item.expiresAtMs ?? 0) > cutoff) {
+              merged.set(item.accountId, { ...item, isVip: Boolean(item.isVip) });
+            }
+          }
+        }
+      }
+
+      if (fbRes.ok && Array.isArray(fbRes.data)) {
+        setFbAdminStatus('connected');
+        for (const item of fbRes.data) {
+          if (item.expiresAtMs > cutoff) {
+            const prev = merged.get(item.accountId);
+            merged.set(item.accountId, {
+              ...item,
+              ordersCount: Math.max(item.ordersCount, prev?.ordersCount ?? 0),
+              transactionsCount: Math.max(item.transactionsCount, prev?.transactionsCount ?? 0),
+              totalDeposited: Math.max(item.totalDeposited, prev?.totalDeposited ?? 0),
+              totalGbSold: Math.max(item.totalGbSold, prev?.totalGbSold ?? 0),
+              messagesCount: Math.max(item.messagesCount, prev?.messagesCount ?? 0),
+            });
+          }
+        }
+      } else if ('permissionDenied' in fbRes && fbRes.permissionDenied) {
+        setFbAdminStatus('needs_setup');
+      }
+
+      setRecentlyDeleted(
+        Array.from(merged.values()).sort((a, b) => b.deletedAtMs - a.deletedAtMs)
+      );
+    } finally {
+      setRecentlyDeletedLoading(false);
+    }
   };
 
   const loadAccountDetail = async (id: string, silent = false) => {
@@ -751,6 +853,7 @@ export function AdminPanelView({
           name: fd.name || serverData?.name || 'Customer',
           email: fd.email || serverData?.email || '',
           phone: fd.phone || serverData?.phone || '',
+          isVip: Boolean(fd.isVip || serverData?.isVip),
           createdAt: fd.createdAt || serverData?.createdAt || new Date().toISOString(),
           lastSeenAt: fd.lastSeenAt || serverData?.lastSeenAt || new Date().toISOString(),
           totalDeposited: Number(totalDeposited.toFixed(2)),
@@ -1201,6 +1304,7 @@ export function AdminPanelView({
     try {
       await Promise.all([
         loadAccounts(),
+        loadRecentlyDeleted(),
         loadFlaggedOrders(),
         loadMessages(),
         loadPricing(),
@@ -1307,7 +1411,8 @@ export function AdminPanelView({
       if (!document.hidden) {
         setNowMs(Date.now());
         void loadMessages();
-        if (activeTab === 'accounts') void loadAccounts();
+        if (activeTab === 'accounts' || activeTab === 'vip') void loadAccounts();
+        if (activeTab === 'recently-deleted') void loadRecentlyDeleted();
         if (activeTab === 'flagged') void loadFlaggedOrders();
         if (activeTab === 'tracker') void loadTracker();
         if (activeTab === 'verify') void loadVerifiedNumbers();
@@ -1899,10 +2004,153 @@ export function AdminPanelView({
       setConfirmDeleteAccountId(null);
       flashNotice(
         'ok',
-        `Account "${accountName || accountId}" and all its records have been deleted.`
+        `Account "${accountName || accountId}" moved to Recently Deleted — recoverable for 48 hours.`
       );
+      void loadRecentlyDeleted();
     } finally {
       setDeletingAccountId(null);
+    }
+  };
+
+  const handleToggleAccountVip = async (
+    accountId: string,
+    nextVip: boolean,
+    fallbackProfile?: { name?: string; email?: string; phone?: string }
+  ) => {
+    setTogglingVipId(accountId);
+    try {
+      const targetMeta =
+        accounts.find((a) => a.accountId === accountId) ??
+        (accountDetail?.accountId === accountId ? accountDetail : undefined);
+      const profile = {
+        name: fallbackProfile?.name || targetMeta?.name,
+        email: fallbackProfile?.email || targetMeta?.email,
+        phone: fallbackProfile?.phone || targetMeta?.phone,
+      };
+
+      const [fbRes, srvRes] = await Promise.all([
+        setFirebaseAccountVip(accountId, nextVip, profile),
+        isServerSessionActive()
+          ? adminFetch(`/api/admin/accounts/${encodeURIComponent(accountId)}/vip`, {
+              method: 'PATCH',
+              body: JSON.stringify({
+                isVip: nextVip,
+                name: profile.name,
+                email: profile.email,
+                phone: profile.phone,
+              }),
+            }).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
+      if (!fbRes.ok && fbRes.permissionDenied) {
+        setFbAdminStatus('needs_setup');
+        flashNotice(
+          'err',
+          'Publish the updated firestore.rules (allowing admin VIP updates on /users) in Firebase Console.'
+        );
+        return;
+      }
+
+      if (!fbRes.ok && !(srvRes && srvRes.ok)) {
+        flashNotice('err', fbRes.error || 'Could not update VIP status right now.');
+        return;
+      }
+
+      if (fbRes.ok) {
+        setFbAdminStatus('connected');
+      }
+
+      setAccounts((prev) =>
+        prev.map((a) => (a.accountId === accountId ? { ...a, isVip: nextVip } : a))
+      );
+      setAccountDetail((prev) =>
+        prev && prev.accountId === accountId ? { ...prev, isVip: nextVip } : prev
+      );
+      flashNotice(
+        'ok',
+        nextVip
+          ? `VIP turned ON for ${profile.name || accountId} — they now get live DataMart wholesale prices.`
+          : `VIP turned OFF for ${profile.name || accountId} — restored to standard prices.`
+      );
+    } finally {
+      setTogglingVipId(null);
+    }
+  };
+
+  const handleRestoreDeletedAccount = async (accountId: string, accountName?: string) => {
+    setRestoringAccountId(accountId);
+    try {
+      const [fbRes, srvRes] = await Promise.all([
+        restoreDeletedAccountFromFirebase(accountId),
+        isServerSessionActive()
+          ? adminFetch(
+              `/api/admin/recently-deleted/${encodeURIComponent(accountId)}/restore`,
+              { method: 'POST' }
+            ).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
+      if (!fbRes.ok && fbRes.permissionDenied) {
+        setFbAdminStatus('needs_setup');
+        flashNotice(
+          'err',
+          'Publish the updated firestore.rules (including /recentlyDeleted restore rules) in Firebase Console.'
+        );
+        return;
+      }
+
+      if (!fbRes.ok && !(srvRes && srvRes.ok)) {
+        flashNotice('err', fbRes.error || 'Could not restore this account right now.');
+        return;
+      }
+
+      setRecentlyDeleted((prev) => prev.filter((item) => item.accountId !== accountId));
+      setConfirmPurgeAccountId(null);
+      await Promise.all([loadAccounts(), loadRecentlyDeleted()]);
+      flashNotice(
+        'ok',
+        `Account "${accountName || accountId}" and its records have been restored.`
+      );
+    } finally {
+      setRestoringAccountId(null);
+    }
+  };
+
+  const handlePurgeDeletedAccount = async (accountId: string, accountName?: string) => {
+    setPurgingAccountId(accountId);
+    try {
+      const [fbRes, srvRes] = await Promise.all([
+        permanentlyDeleteAccountFromFirebase(accountId),
+        isServerSessionActive()
+          ? adminFetch(`/api/admin/recently-deleted/${encodeURIComponent(accountId)}`, {
+              method: 'DELETE',
+            }).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
+      if (!fbRes.ok && fbRes.permissionDenied) {
+        setFbAdminStatus('needs_setup');
+        flashNotice(
+          'err',
+          'Publish the updated firestore.rules in Firebase Console to delete archived accounts.'
+        );
+        return;
+      }
+
+      if (!fbRes.ok && !(srvRes && srvRes.ok)) {
+        flashNotice('err', fbRes.error || 'Could not permanently delete this account.');
+        return;
+      }
+
+      setRecentlyDeleted((prev) => prev.filter((item) => item.accountId !== accountId));
+      setConfirmPurgeAccountId(null);
+      flashNotice(
+        'ok',
+        `Account "${accountName || accountId}" was permanently deleted.`
+      );
+    } finally {
+      setPurgingAccountId(null);
     }
   };
 
@@ -2141,6 +2389,23 @@ export function AdminPanelView({
     [flaggedOrders]
   );
 
+  const vipAccounts = useMemo(
+    () => accounts.filter((a) => Boolean(a.isVip)),
+    [accounts]
+  );
+
+  const nonVipAccounts = useMemo(() => {
+    const q = vipAddSearch.trim().toLowerCase();
+    const list = accounts.filter((a) => !a.isVip);
+    if (!q) return list;
+    return list.filter(
+      (a) =>
+        a.name.toLowerCase().includes(q) ||
+        a.email.toLowerCase().includes(q) ||
+        a.phone.toLowerCase().includes(q)
+    );
+  }, [accounts, vipAddSearch]);
+
   const [depositFreezeSaving, setDepositFreezeSaving] = useState(false);
   const depositsFrozen = fbCheckerOverrides['DEPOSITS_FROZEN'] === 1;
 
@@ -2148,6 +2413,8 @@ export function AdminPanelView({
     if (!token) return;
     onMetaChange?.({
       accountsCount: accounts.length,
+      vipCount: vipAccounts.length,
+      recentlyDeletedCount: recentlyDeleted.length,
       unreadMessages: totalUnreadMessages,
       notificationsCount: broadcastNotifications.length,
       verifiedCount: verifiedNumbers.length,
@@ -2158,6 +2425,8 @@ export function AdminPanelView({
   }, [
     token,
     accounts.length,
+    vipAccounts.length,
+    recentlyDeleted.length,
     totalUnreadMessages,
     broadcastNotifications.length,
     verifiedNumbers.length,
@@ -2736,6 +3005,7 @@ export function AdminPanelView({
           {(
             [
               { id: 'accounts', label: 'Accounts', icon: Users, badge: accounts.length },
+              { id: 'vip', label: 'VIP', icon: Crown, badge: vipAccounts.length },
               { id: 'flagged', label: 'Flagged Orders', icon: ShieldAlert, badge: pausedFlaggedCount },
               {
                 id: 'pause-deposits',
@@ -2759,6 +3029,12 @@ export function AdminPanelView({
               },
               { id: 'tracker', label: 'Delivery Tracker', icon: Activity, badge: 0 },
               { id: 'verify', label: 'Verify Numbers', icon: BadgeCheck, badge: verifiedNumbers.length },
+              {
+                id: 'recently-deleted',
+                label: 'Recently Deleted',
+                icon: RotateCcw,
+                badge: recentlyDeleted.length,
+              },
               { id: 'security', label: 'Security', icon: KeyRound, badge: 0 },
             ] as const
           ).map((tab) => {
@@ -2791,6 +3067,10 @@ export function AdminPanelView({
                           : tab.id === 'flagged'
                           ? 'bg-orange-500 text-white'
                           : 'bg-rose-500 text-white'
+                        : tab.id === 'vip'
+                        ? active
+                          ? 'bg-[#0c1424] text-[#ffc107]'
+                          : 'bg-[#ffc107]/20 text-[#ffc107]'
                         : tab.id === 'verify'
                         ? active
                           ? 'bg-[#0c1424] text-emerald-300'
@@ -3154,6 +3434,12 @@ export function AdminPanelView({
                         <div className="min-w-0">
                           <div className="flex flex-wrap items-center gap-2">
                             <p className="text-sm font-bold text-white truncate">{acc.name}</p>
+                            {acc.isVip && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#ffc107]/20 border border-[#ffc107]/45 text-[#ffc107] text-[10px] font-extrabold">
+                                <Crown className="w-3 h-3" />
+                                VIP
+                              </span>
+                            )}
                             {acc.phone && verifiedPhoneSet.has(normalizeGhanaPhoneInput(acc.phone)) && (
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-[10px] font-extrabold">
                                 <CheckCircle2 className="w-3 h-3 text-emerald-400" />
@@ -3315,6 +3601,34 @@ export function AdminPanelView({
                       Joined {formatDateTime(accountDetail.createdAt)} · Last active{' '}
                       {formatDateTime(accountDetail.lastSeenAt)}
                     </p>
+                    <button
+                      type="button"
+                      disabled={togglingVipId === accountDetail.accountId}
+                      onClick={() =>
+                        void handleToggleAccountVip(
+                          accountDetail.accountId,
+                          !accountDetail.isVip,
+                          {
+                            name: accountDetail.name,
+                            email: accountDetail.email,
+                            phone: accountDetail.phone,
+                          }
+                        )
+                      }
+                      aria-pressed={Boolean(accountDetail.isVip)}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-extrabold transition-colors disabled:opacity-60 cursor-pointer ${
+                        accountDetail.isVip
+                          ? 'bg-[#ffc107] border-[#ffc107] text-[#0c1424] hover:brightness-105'
+                          : 'bg-[#ffc107]/12 border-[#ffc107]/40 text-[#ffc107] hover:bg-[#ffc107]/22'
+                      }`}
+                    >
+                      {togglingVipId === accountDetail.accountId ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Crown className="w-3.5 h-3.5" />
+                      )}
+                      {accountDetail.isVip ? 'VIP: ON' : 'VIP'}
+                    </button>
                     {confirmDeleteAccountId === accountDetail.accountId ? (
                       <div className="flex items-center gap-1.5">
                         <button
@@ -3353,6 +3667,17 @@ export function AdminPanelView({
                     )}
                   </div>
                 </div>
+
+                {accountDetail.isVip && (
+                  <div className="rounded-xl bg-[#ffc107]/10 border border-[#ffc107]/35 px-3.5 py-2.5 text-xs text-amber-100 flex items-center gap-2">
+                    <Crown className="w-4 h-4 text-[#ffc107] shrink-0" />
+                    <span>
+                      <strong className="text-[#ffc107]">VIP Wholesale Active:</strong> Only this
+                      account sees and pays live DataMart wholesale prices instead of your listed
+                      retail prices.
+                    </span>
+                  </div>
+                )}
 
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2">
                   <div className="rounded-xl bg-[#0c1526] border border-white/[0.07] p-3.5">
@@ -5147,6 +5472,344 @@ export function AdminPanelView({
                           <span>Remove</span>
                         </button>
                       )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* ================================ VIP TAB ================================= */}
+      {activeTab === 'vip' && (
+        <div className="space-y-4">
+          <section className="rounded-[20px] bg-[#141d2e] border border-[#ffc107]/25 overflow-hidden shadow-xl">
+            <div className="p-4 sm:p-5 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-[#ffc107]/15 border border-[#ffc107]/35 flex items-center justify-center text-[#ffc107] shrink-0">
+                  <Crown className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 className="text-sm sm:text-base font-extrabold text-white">
+                    VIP Wholesale Accounts ({vipAccounts.length})
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    VIP members get live DataMart wholesale prices automatically instead of your
+                    standard listed prices.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setVipAddOpen((prev) => !prev);
+                  setVipAddSearch('');
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#ffc107] hover:brightness-105 text-[#0c1424] text-xs font-extrabold cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                {vipAddOpen ? 'Close Add' : 'Add'}
+              </button>
+            </div>
+
+            {vipAddOpen && (
+              <div className="p-4 sm:p-5 bg-[#0c1526]/80 border-b border-white/[0.08] space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs font-extrabold text-white">
+                    Add Customer to VIP
+                  </p>
+                  <div className="relative w-full sm:w-[260px]">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={vipAddSearch}
+                      onChange={(e) => setVipAddSearch(e.target.value)}
+                      placeholder="Search account to add..."
+                      className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-[#141d2e] border border-white/10 text-xs text-white placeholder:text-slate-500 focus:border-[#ffc107] focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {nonVipAccounts.length === 0 ? (
+                  <p className="text-xs text-slate-400 py-3 text-center">
+                    {accounts.length === 0
+                      ? 'No customer accounts found yet.'
+                      : 'All matching accounts already have VIP enabled.'}
+                  </p>
+                ) : (
+                  <div className="max-h-[280px] overflow-y-auto divide-y divide-white/[0.06] rounded-xl border border-white/[0.07] bg-[#141d2e]">
+                    {nonVipAccounts.map((acc) => {
+                      const busy = togglingVipId === acc.accountId;
+                      return (
+                        <div
+                          key={acc.accountId}
+                          className="p-3 flex items-center justify-between gap-3"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs sm:text-sm font-bold text-white truncate">
+                              {acc.name}
+                            </p>
+                            <p className="text-[11px] text-slate-400 truncate">
+                              {acc.email || 'No email'} {acc.phone ? `· ${acc.phone}` : ''}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void handleToggleAccountVip(acc.accountId, true, {
+                                name: acc.name,
+                                email: acc.email,
+                                phone: acc.phone,
+                              })
+                            }
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#ffc107] hover:brightness-105 text-[#0c1424] text-xs font-extrabold disabled:opacity-60 cursor-pointer shrink-0"
+                          >
+                            {busy ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Crown className="w-3.5 h-3.5" />
+                            )}
+                            Turn On VIP
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {vipAccounts.length === 0 ? (
+              <div className="p-10 text-center space-y-2">
+                <Crown className="w-8 h-8 text-slate-500 mx-auto" />
+                <p className="text-sm font-bold text-slate-300">No VIP accounts yet</p>
+                <p className="text-xs text-slate-400">
+                  Tap <strong className="text-white">Add</strong> above or open any customer
+                  account and switch on their <strong className="text-white">VIP</strong> button.
+                </p>
+              </div>
+            ) : (
+              <div className="divide-y divide-white/[0.06]">
+                {vipAccounts.map((acc) => {
+                  const busy = togglingVipId === acc.accountId;
+                  return (
+                    <div
+                      key={acc.accountId}
+                      className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedAccountId(acc.accountId);
+                          if (controlledTab === undefined) {
+                            setInternalTab('accounts');
+                          }
+                          onTabChange?.('accounts');
+                        }}
+                        className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
+                      >
+                        <span className="w-10 h-10 rounded-xl bg-[#ffc107]/20 border border-[#ffc107]/45 flex items-center justify-center text-[#ffc107] shrink-0">
+                          <Crown className="w-5 h-5" />
+                        </span>
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="text-sm font-bold text-white truncate">{acc.name}</p>
+                            <span className="px-2 py-0.5 rounded-md bg-[#ffc107]/20 border border-[#ffc107]/40 text-[#ffc107] text-[10px] font-extrabold">
+                              VIP Wholesale
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-400 truncate">
+                            {acc.email || 'No email'} {acc.phone ? `· ${acc.phone}` : ''}
+                          </p>
+                        </div>
+                      </button>
+
+                      <div className="flex flex-wrap items-center justify-between sm:justify-end gap-3 text-xs shrink-0">
+                        <div className="flex items-center gap-4">
+                          <div>
+                            <p className="text-[10px] text-slate-400 uppercase font-semibold">
+                              Orders
+                            </p>
+                            <p className="font-extrabold text-white tabular-nums">
+                              {acc.ordersCount}
+                            </p>
+                          </div>
+                          <div>
+                            <p className="text-[10px] text-slate-400 uppercase font-semibold">
+                              GB Sold
+                            </p>
+                            <p className="font-extrabold text-[#ffc107] tabular-nums">
+                              {acc.totalGbSold} GB
+                            </p>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            void handleToggleAccountVip(acc.accountId, false, {
+                              name: acc.name,
+                              email: acc.email,
+                              phone: acc.phone,
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-rose-500/20 border border-white/10 hover:border-rose-500/35 text-slate-200 hover:text-rose-200 text-xs font-bold disabled:opacity-60 cursor-pointer"
+                        >
+                          {busy ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Crown className="w-3.5 h-3.5 text-[#ffc107]" />
+                          )}
+                          Turn Off VIP
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* ======================== RECENTLY DELETED TAB ========================= */}
+      {activeTab === 'recently-deleted' && (
+        <div className="space-y-4">
+          <section className="rounded-[20px] bg-[#141d2e] border border-white/[0.08] overflow-hidden shadow-xl">
+            <div className="p-4 sm:p-5 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-300 shrink-0">
+                  <RotateCcw className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 className="text-sm sm:text-base font-extrabold text-white">
+                    Recently Deleted ({recentlyDeleted.length})
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Deleted accounts remain recoverable here for 48 hours before they are deleted
+                    permanently.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={recentlyDeletedLoading}
+                onClick={() => void loadRecentlyDeleted()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] border border-white/10 text-xs font-bold text-slate-100 disabled:opacity-60 cursor-pointer"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${recentlyDeletedLoading ? 'animate-spin' : ''}`}
+                />
+                Refresh
+              </button>
+            </div>
+
+            {recentlyDeletedLoading && recentlyDeleted.length === 0 ? (
+              <div className="p-10 text-center">
+                <Loader2 className="w-6 h-6 animate-spin mx-auto text-[#ffc107]" />
+                <p className="text-xs text-slate-400 mt-2">Checking recently deleted accounts...</p>
+              </div>
+            ) : recentlyDeleted.length === 0 ? (
+              <div className="p-10 text-center space-y-2">
+                <Clock className="w-8 h-8 text-slate-500 mx-auto" />
+                <p className="text-sm font-bold text-slate-300">No recently deleted accounts</p>
+                <p className="text-xs text-slate-400">
+                  Any account deleted within the last 48 hours appears here so you can restore it.
+                </p>
+              </div>
+            ) : (
+              <div className="divide-y divide-white/[0.06]">
+                {recentlyDeleted.map((item) => {
+                  const isRestoring = restoringAccountId === item.accountId;
+                  const isPurging = purgingAccountId === item.accountId;
+                  const isConfirmingPurge = confirmPurgeAccountId === item.accountId;
+                  return (
+                    <div
+                      key={item.accountId}
+                      className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="text-sm font-bold text-white truncate">{item.name}</p>
+                          {item.isVip && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#ffc107]/20 border border-[#ffc107]/40 text-[#ffc107] text-[10px] font-extrabold">
+                              <Crown className="w-3 h-3" />
+                              VIP
+                            </span>
+                          )}
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/35 text-amber-200 text-[10.5px] font-bold tabular-nums">
+                            <Clock className="w-3 h-3" />
+                            {formatRetentionRemaining(item.expiresAtMs, nowMs)}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-400 truncate">
+                          {item.email || 'No email'} {item.phone ? `· ${item.phone}` : ''}
+                        </p>
+                        <p className="text-[11px] text-slate-500 tabular-nums">
+                          Deleted {formatDateTime(item.deletedAtIso)} · {item.ordersCount} orders ·{' '}
+                          {item.transactionsCount} transactions · ₵{item.totalDeposited.toFixed(2)}{' '}
+                          deposited
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={isRestoring || isPurging}
+                          onClick={() =>
+                            void handleRestoreDeletedAccount(item.accountId, item.name)
+                          }
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-[#34d399] text-xs font-extrabold disabled:opacity-60 cursor-pointer"
+                        >
+                          {isRestoring ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          )}
+                          Restore
+                        </button>
+
+                        {isConfirmingPurge ? (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isPurging || isRestoring}
+                              onClick={() =>
+                                void handlePurgeDeletedAccount(item.accountId, item.name)
+                              }
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-500 text-white text-xs font-extrabold hover:bg-rose-600 disabled:opacity-60 cursor-pointer"
+                            >
+                              {isPurging ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Trash2 className="w-3.5 h-3.5" />
+                              )}
+                              Confirm Forever
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isPurging}
+                              onClick={() => setConfirmPurgeAccountId(null)}
+                              className="px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.1] text-slate-300 text-xs font-bold cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isRestoring}
+                            onClick={() => setConfirmPurgeAccountId(item.accountId)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs font-bold disabled:opacity-60 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Delete Forever
+                          </button>
+                        )}
+                      </div>
                     </div>
                   );
                 })}

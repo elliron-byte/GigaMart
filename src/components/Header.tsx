@@ -21,6 +21,7 @@ import {
   Lock,
 } from 'lucide-react';
 import { GigaMartLogo, WhatsAppGlyph } from './BrandLogos';
+import { ProfileAvatar, VipBadge } from './ProfileAvatar';
 import { ActiveView, ColorMode, NotificationItem } from '../types';
 
 interface HeaderProps {
@@ -36,6 +37,8 @@ interface HeaderProps {
   notifications: NotificationItem[];
   balance: number;
   userName: string;
+  isVip?: boolean;
+  avatarId?: string;
   onSignOut?: () => void;
   depositsFrozen?: boolean;
 }
@@ -87,6 +90,8 @@ export function Header({
   notifications,
   balance,
   userName,
+  isVip = false,
+  avatarId,
   onSignOut,
   depositsFrozen = false,
 }: HeaderProps) {
@@ -257,7 +262,13 @@ export function Header({
 
             <div className="px-5 py-4 border-b border-white/[0.08]">
               <p className="text-xs text-slate-400 font-medium">Signed in as</p>
-              <p className="text-sm font-bold text-white truncate mt-0.5">{userName}</p>
+              <div className="mt-1.5 flex items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <ProfileAvatar avatarId={avatarId} name={userName} size="sm" />
+                  <p className="text-sm font-bold text-white truncate">{userName}</p>
+                </div>
+                {isVip && <VipBadge variant="compact" />}
+              </div>
               <div className="mt-3 flex items-center justify-between bg-[#162238] rounded-xl px-3.5 py-2.5 border border-white/[0.07]">
                 <div>
                   <p className="text-[11px] text-slate-400">Wallet Balance</p>

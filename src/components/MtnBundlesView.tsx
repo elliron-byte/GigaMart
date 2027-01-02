@@ -621,7 +621,7 @@ export function MtnBundlesView({
 
       {/* 5. Warning Strip */}
       <div className="dm-keep-dark rounded-[12px] bg-[#26141a]/80 border border-[#ef4444]/40 px-4 py-2.5 text-center text-[12.5px] text-rose-200/90">
-        Delivery times vary • No refunds for wrong numbers •{' '}
+        Delivery times vary • Duplicate same-size orders to the same number within 10 min are flagged &amp; paused • No refunds for wrong numbers •{' '}
         <button
           type="button"
           onClick={() => setInfoModal('terms')}
@@ -791,8 +791,8 @@ export function MtnBundlesView({
               {infoModal === 'info'
                 ? 'MTN Data Bundles listed here do not expire and work on standard MTN Ghana consumer SIM cards. Always verify new numbers before placing orders.'
                 : infoModal === 'delay'
-                ? 'During peak network hours or carrier maintenance, orders move from the fast lane (2–5 min) into the standard queue (10–25 min). Please avoid placing duplicate orders while processing.'
-                : 'Delivery times vary depending on network load. Double-check recipient numbers carefully—wrong numbers cannot be refunded once dispatched.'}
+                ? 'During peak network hours or carrier maintenance, orders move from the fast lane (2–5 min) into the standard queue (10–25 min). Please avoid placing duplicate orders while processing—same-size orders to the same number within 10 minutes are flagged and paused.'
+                : 'Delivery times vary depending on network load. Double-check recipient numbers carefully—wrong numbers cannot be refunded once dispatched. Ordering the same network, data package size, and recipient number again within 10 minutes will be automatically flagged as a duplicate and paused before processing.'}
             </p>
             <div className="mt-4 flex justify-end">
               <button

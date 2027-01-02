@@ -8,6 +8,7 @@ import {
   Check,
   Coins,
   Copy,
+  Crown,
   Database,
   KeyRound,
   Loader2,
@@ -17,6 +18,7 @@ import {
   MessageSquare,
   Palette,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
   Users,
   Wifi,
@@ -94,10 +96,13 @@ export function App() {
 
   const [activeTab, setActiveTab] = useState<AdminTab>('accounts');
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [panelAuthenticated, setPanelAuthenticated] = useState(false);
   const [bgPickerOpen, setBgPickerOpen] = useState(false);
   const [bgTheme, setBgTheme] = useState<AdminBgThemeId>(loadSavedAdminBgTheme);
   const [panelMeta, setPanelMeta] = useState<AdminPanelMeta>({
     accountsCount: 0,
+    vipCount: 0,
+    recentlyDeletedCount: 0,
     unreadMessages: 0,
     notificationsCount: 0,
     verifiedCount: 0,
@@ -120,6 +125,8 @@ export function App() {
   const verifyAdminRole = useCallback(async (user: User | null) => {
     if (!user) {
       setIsAdmin(false);
+      setPanelAuthenticated(false);
+      setDrawerOpen(false);
       setCheckingAdmin(false);
       return;
     }
@@ -127,6 +134,10 @@ export function App() {
     try {
       const ok = await checkIsFirebaseAdmin(user.uid);
       setIsAdmin(ok);
+      if (!ok) {
+        setPanelAuthenticated(false);
+        setDrawerOpen(false);
+      }
     } finally {
       setCheckingAdmin(false);
     }
@@ -173,6 +184,7 @@ export function App() {
     setAuthBusy(true);
     setAuthError('');
     setDrawerOpen(false);
+    setPanelAuthenticated(false);
     try {
       await signOutFirebaseAccount();
       setIsAdmin(false);
@@ -188,6 +200,7 @@ export function App() {
     badge: number;
   }> = [
     { id: 'accounts', label: 'Accounts', icon: Users, badge: panelMeta.accountsCount },
+    { id: 'vip', label: 'VIP', icon: Crown, badge: panelMeta.vipCount },
     { id: 'flagged', label: 'Flagged Orders', icon: ShieldAlert, badge: panelMeta.flaggedCount },
     {
       id: 'pause-deposits',
@@ -206,6 +219,12 @@ export function App() {
     { id: 'availability', label: 'Availability', icon: Wifi, badge: panelMeta.outOfStockCount },
     { id: 'tracker', label: 'Delivery Tracker', icon: Activity, badge: 0 },
     { id: 'verify', label: 'Verify Numbers', icon: BadgeCheck, badge: panelMeta.verifiedCount },
+    {
+      id: 'recently-deleted',
+      label: 'Recently Deleted',
+      icon: RotateCcw,
+      badge: panelMeta.recentlyDeletedCount,
+    },
     { id: 'security', label: 'Security', icon: KeyRound, badge: 0 },
   ];
 
@@ -306,7 +325,7 @@ export function App() {
               )}
             </div>
 
-            {authUser && (
+            {authUser && isAdmin && panelAuthenticated && (
               <>
                 <span className="hidden md:inline-block text-xs text-slate-400 truncate max-w-[200px]">
                   {authUser.email || authUser.uid}
@@ -320,21 +339,19 @@ export function App() {
                   <LogOut className="w-3.5 h-3.5" />
                   <span className="hidden sm:inline">Sign Out</span>
                 </button>
-                {isAdmin && (
-                  <button
-                    type="button"
-                    onClick={() => setDrawerOpen(true)}
-                    aria-label="Open admin menu"
-                    className="relative p-2 rounded-xl bg-white/[0.07] hover:bg-white/[0.13] border border-white/12 text-white cursor-pointer"
-                  >
-                    <Menu className="w-5 h-5" />
-                    {(panelMeta.unreadMessages > 0 ||
-                      panelMeta.outOfStockCount > 0 ||
-                      panelMeta.depositsFrozen) && (
-                      <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-rose-500 ring-2 ring-[#0c1424]" />
-                    )}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => setDrawerOpen(true)}
+                  aria-label="Open admin menu"
+                  className="relative p-2 rounded-xl bg-white/[0.07] hover:bg-white/[0.13] border border-white/12 text-white cursor-pointer"
+                >
+                  <Menu className="w-5 h-5" />
+                  {(panelMeta.unreadMessages > 0 ||
+                    panelMeta.outOfStockCount > 0 ||
+                    panelMeta.depositsFrozen) && (
+                    <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-rose-500 ring-2 ring-[#0c1424]" />
+                  )}
+                </button>
               </>
             )}
           </div>
@@ -342,7 +359,7 @@ export function App() {
       </header>
 
       {/* Top-corner Three-Bar Menu Drawer */}
-      {drawerOpen && authUser && isAdmin && (
+      {drawerOpen && authUser && isAdmin && panelAuthenticated && (
         <div className="fixed inset-0 z-50 flex justify-end">
           <div
             className="fixed inset-0 bg-black/65 backdrop-blur-xs"
@@ -404,6 +421,10 @@ export function App() {
                             ? active
                               ? 'bg-[#0c1424] text-[#ffc107]'
                               : 'bg-rose-500 text-white'
+                            : item.id === 'vip'
+                            ? active
+                              ? 'bg-[#0c1424] text-[#ffc107]'
+                              : 'bg-[#ffc107]/20 text-[#ffc107]'
                             : item.id === 'verify'
                             ? active
                               ? 'bg-[#0c1424] text-emerald-300'
@@ -690,6 +711,7 @@ export function App() {
             activeTab={activeTab}
             onTabChange={setActiveTab}
             onMetaChange={setPanelMeta}
+            onPanelAuthChange={setPanelAuthenticated}
           />
         )}
       </main>
